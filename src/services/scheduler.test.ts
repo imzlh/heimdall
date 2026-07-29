@@ -1,0 +1,479 @@
+import { assertEquals, assertLess, assertRejects, assertStrictEquals } from "@std/assert"
+import { deleteChannel, getCheckinState, upsertChannel } from "../store/channels.ts"
+import { closeKv, setKvForTesting } from "../store/kv.ts"
+import type { Channel } from "../types/channel.ts"
+import {
+	CHECKIN_CONCURRENCY,
+	createCheckinSchedulerRunner,
+	MAX_ACTIVE_CHECKIN_GENERATIONS,
+	runCheckinForChannel,
+	runDueCheckins,
+	scheduledCheckinsDue,
+} from "./scheduler.ts"
+
+Deno.test("scheduled check-ins catch up after the configured hour once per day", () => {
+	const morning = new Date(2026, 6, 16, 7, 59)
+	const late = new Date(2026, 6, 16, 12, 30)
+	assertEquals(scheduledCheckinsDue(morning, 8, ""), false)
+	assertEquals(scheduledCheckinsDue(late, 8, ""), true)
+	assertEquals(scheduledCheckinsDue(late, 8, "2026-7-16"), false)
+})
+
+function checkinChannel(id: string): Channel {
+	return {
+		id,
+		name: "check-in channel",
+		enabled: true,
+		priority: 1,
+		apiKey: "sk-test",
+		compat: { openai: { baseUrl: "https://example.com", models: ["m"] } },
+		pluginId: "generic-checkin",
+		pluginExtra: {
+			checkin_url: "https://example.com/checkin",
+			checkin_method: "POST",
+			cookie: "session=test",
+			success_keyword: "success",
+		},
+		checkinEnabled: true,
+		createdAt: "2026-01-01T00:00:00.000Z",
+		updatedAt: "2026-01-01T00:00:00.000Z",
+	}
+}
+
+Deno.test({
+	name: "an in-flight check-in cannot recreate state after channel deletion",
+	permissions: { env: true, read: true, write: true },
+	fn: async () => {
+		const kv = await Deno.openKv(":memory:")
+		setKvForTesting(kv)
+		const channel = checkinChannel("deleted-during-checkin")
+		await upsertChannel(channel)
+
+		const originalFetch = globalThis.fetch
+		let markFetchStarted!: () => void
+		let releaseFetch!: (response: Response) => void
+		const fetchStarted = new Promise<void>((resolve) => markFetchStarted = resolve)
+		const fetchResult = new Promise<Response>((resolve) => releaseFetch = resolve)
+		globalThis.fetch = (() => {
+			markFetchStarted()
+			return fetchResult
+		}) as typeof fetch
+
+		try {
+			const pending = runCheckinForChannel(channel.id)
+			await fetchStarted
+			await deleteChannel(channel.id)
+			releaseFetch(new Response("success: reward 5"))
+
+			assertEquals((await pending).success, true)
+			assertEquals(await getCheckinState(channel.id), null)
+		} finally {
+			globalThis.fetch = originalFetch
+			closeKv()
+		}
+	},
+})
+
+Deno.test({
+	name: "concurrent manual and scheduled check-ins share one provider operation",
+	permissions: { env: true, read: true, write: true },
+	fn: async () => {
+		const kv = await Deno.openKv(":memory:")
+		setKvForTesting(kv)
+		const channel = checkinChannel("checkin-singleflight")
+		await upsertChannel(channel)
+		let releaseFetch!: (response: Response) => void
+		let markFetchStarted!: () => void
+		const fetchStarted = new Promise<void>((resolve) => markFetchStarted = resolve)
+		const fetchResult = new Promise<Response>((resolve) => releaseFetch = resolve)
+		const originalFetch = globalThis.fetch
+		let fetches = 0
+		globalThis.fetch = (() => {
+			fetches++
+			markFetchStarted()
+			return fetchResult
+		}) as typeof fetch
+
+		try {
+			const options = { notify: () => Promise.resolve(false) }
+			const first = runCheckinForChannel(channel.id, options)
+			const second = runCheckinForChannel(channel.id, options)
+			assertStrictEquals(second, first)
+			await fetchStarted
+			assertEquals(fetches, 1)
+			releaseFetch(new Response("success"))
+			const results = await Promise.all([first, second])
+			assertEquals(results.map((result) => result.success), [true, true])
+		} finally {
+			releaseFetch?.(new Response("success"))
+			globalThis.fetch = originalFetch
+			closeKv()
+		}
+	},
+})
+
+Deno.test({
+	name: "a stalled notification does not delay or change a check-in result",
+	permissions: { env: true, read: true, write: true },
+	fn: async () => {
+		const kv = await Deno.openKv(":memory:")
+		setKvForTesting(kv)
+		const channel = checkinChannel("checkin-notification-stall")
+		await upsertChannel(channel)
+		const originalFetch = globalThis.fetch
+		globalThis.fetch = (() => Promise.resolve(new Response("success"))) as typeof fetch
+
+		try {
+			const started = performance.now()
+			const result = await runCheckinForChannel(channel.id, {
+				notify: () => new Promise<boolean>(() => {}),
+			})
+			assertEquals(result.success, true)
+			assertLess(performance.now() - started, 100)
+			assertEquals((await getCheckinState(channel.id))?.lastCheckinAt !== undefined, true)
+		} finally {
+			globalThis.fetch = originalFetch
+			closeKv()
+		}
+	},
+})
+
+Deno.test({
+	name: "daily check-ins use a fixed worker pool instead of serially blocking on one channel",
+	permissions: { env: true, read: true, write: true },
+	fn: async () => {
+		const kv = await Deno.openKv(":memory:")
+		setKvForTesting(kv)
+		const channels = Array.from(
+			{ length: CHECKIN_CONCURRENCY + 2 },
+			(_, i) => checkinChannel(`checkin-worker-${i}`),
+		)
+		let active = 0
+		let maxActive = 0
+		let started = 0
+		let markPoolFull!: () => void
+		let release!: () => void
+		const poolFull = new Promise<void>((resolve) => markPoolFull = resolve)
+		const gate = new Promise<void>((resolve) => release = resolve)
+
+		try {
+			for (const channel of channels) await upsertChannel(channel)
+			const pending = runDueCheckins({
+				runCheckin: async () => {
+					active++
+					maxActive = Math.max(maxActive, active)
+					started++
+					if (started === CHECKIN_CONCURRENCY) markPoolFull()
+					await gate
+					active--
+					return { success: true }
+				},
+			})
+			await poolFull
+			assertEquals(maxActive, CHECKIN_CONCURRENCY)
+			assertEquals(started, CHECKIN_CONCURRENCY)
+			release()
+			const result = await pending
+			assertEquals(result, {
+				eligible: channels.length,
+				attempted: channels.length,
+				succeeded: channels.length,
+				failed: 0,
+			})
+			assertEquals(active, 0)
+		} finally {
+			release?.()
+			closeKv()
+		}
+	},
+})
+
+Deno.test("scheduler retries KV and channel failures with backoff before marking the day", async () => {
+	let current = new Date(2026, 6, 16, 12, 0, 0)
+	let calls = 0
+	const runner = createCheckinSchedulerRunner({
+		loadSettings: () => Promise.resolve({ checkinSchedulerEnabled: true, checkinHour: 8 }),
+		runDue: () => {
+			calls++
+			if (calls === 1) return Promise.reject(new Error("transient KV outage"))
+			if (calls === 2) {
+				return Promise.resolve({ eligible: 2, attempted: 2, succeeded: 1, failed: 1 })
+			}
+			return Promise.resolve({ eligible: 2, attempted: 1, succeeded: 1, failed: 0 })
+		},
+		now: () => current,
+		retryDelayMs: 60_000,
+	})
+
+	await assertRejects(() => runner.tick(), Error, "transient KV outage")
+	assertEquals(runner.snapshot().lastFiredDay, "")
+	current = new Date(current.getTime() + 15_000)
+	await runner.tick()
+	assertEquals(calls, 1)
+
+	current = new Date(current.getTime() + 45_000)
+	await runner.tick()
+	assertEquals(calls, 2)
+	assertEquals(runner.snapshot().lastFiredDay, "")
+	current = new Date(current.getTime() + 30_000)
+	await runner.tick()
+	assertEquals(calls, 2)
+
+	current = new Date(current.getTime() + 30_000)
+	await runner.tick()
+	assertEquals(calls, 3)
+	assertEquals(runner.snapshot().lastFiredDay, "2026-7-16")
+	await runner.tick()
+	assertEquals(calls, 3)
+})
+
+Deno.test("scheduler deadlines cap stalled runDue generations and recover capacity", async () => {
+	let current = new Date(2026, 6, 16, 12, 0, 0)
+	let settingsCalls = 0
+	let runDueCalls = 0
+	const releases: Array<
+		(result: {
+			eligible: number
+			attempted: number
+			succeeded: number
+			failed: number
+		}) => void
+	> = []
+	const runner = createCheckinSchedulerRunner({
+		loadSettings: () => {
+			settingsCalls++
+			return Promise.resolve({ checkinSchedulerEnabled: true, checkinHour: 8 })
+		},
+		runDue: () => {
+			runDueCalls++
+			if (runDueCalls > MAX_ACTIVE_CHECKIN_GENERATIONS) {
+				return Promise.resolve({ eligible: 1, attempted: 1, succeeded: 1, failed: 0 })
+			}
+			return new Promise((resolve) => releases.push(resolve))
+		},
+		now: () => current,
+		retryDelayMs: 10,
+		timeoutMs: 5,
+	})
+
+	await assertRejects(() => runner.tick(), Error, "timed out after 5ms")
+	assertEquals(runner.snapshot().activeGenerations, 1)
+	current = new Date(current.getTime() + 10)
+	await assertRejects(() => runner.tick(), Error, "timed out after 5ms")
+	assertEquals(runner.snapshot().activeGenerations, MAX_ACTIVE_CHECKIN_GENERATIONS)
+
+	current = new Date(current.getTime() + 10)
+	await runner.tick()
+	assertEquals(settingsCalls, MAX_ACTIVE_CHECKIN_GENERATIONS)
+	assertEquals(runDueCalls, MAX_ACTIVE_CHECKIN_GENERATIONS)
+	assertEquals(runner.snapshot().activeGenerations, MAX_ACTIVE_CHECKIN_GENERATIONS)
+	assertEquals(runner.snapshot().lastFiredDay, "")
+
+	releases[0]({ eligible: 1, attempted: 1, succeeded: 1, failed: 0 })
+	await new Promise<void>((resolve) => setTimeout(resolve, 0))
+	assertEquals(runner.snapshot().activeGenerations, MAX_ACTIVE_CHECKIN_GENERATIONS - 1)
+	assertEquals(runner.snapshot().lastFiredDay, "")
+
+	current = new Date(current.getTime() + 10)
+	await runner.tick()
+	assertEquals(settingsCalls, MAX_ACTIVE_CHECKIN_GENERATIONS + 1)
+	assertEquals(runDueCalls, MAX_ACTIVE_CHECKIN_GENERATIONS + 1)
+	assertEquals(runner.snapshot().lastFiredDay, "2026-7-16")
+	assertEquals(runner.snapshot().activeGenerations, 1)
+
+	releases[1]({ eligible: 1, attempted: 1, succeeded: 1, failed: 0 })
+	await new Promise<void>((resolve) => setTimeout(resolve, 0))
+	assertEquals(runner.snapshot().activeGenerations, 0)
+	assertEquals(runner.snapshot().lastFiredDay, "2026-7-16")
+})
+
+Deno.test("scheduler applies the same deadline and generation cap to stalled settings", async () => {
+	let current = new Date(2026, 6, 16, 12, 0, 0)
+	let settingsCalls = 0
+	let runDueCalls = 0
+	const releases: Array<
+		(settings: {
+			checkinSchedulerEnabled: boolean
+			checkinHour: number
+		}) => void
+	> = []
+	const runner = createCheckinSchedulerRunner({
+		loadSettings: () => {
+			settingsCalls++
+			return new Promise((resolve) => releases.push(resolve))
+		},
+		runDue: () => {
+			runDueCalls++
+			return Promise.resolve({ eligible: 0, attempted: 0, succeeded: 0, failed: 0 })
+		},
+		now: () => current,
+		retryDelayMs: 10,
+		timeoutMs: 5,
+	})
+
+	await assertRejects(() => runner.tick(), Error, "timed out after 5ms")
+	assertEquals(runner.snapshot().activeGenerations, 1)
+	current = new Date(current.getTime() + 10)
+	await assertRejects(() => runner.tick(), Error, "timed out after 5ms")
+	assertEquals(runner.snapshot().activeGenerations, MAX_ACTIVE_CHECKIN_GENERATIONS)
+
+	current = new Date(current.getTime() + 10)
+	await runner.tick()
+	assertEquals(settingsCalls, MAX_ACTIVE_CHECKIN_GENERATIONS)
+	assertEquals(runDueCalls, 0)
+	assertEquals(runner.snapshot().activeGenerations, MAX_ACTIVE_CHECKIN_GENERATIONS)
+
+	for (const release of releases) {
+		release({ checkinSchedulerEnabled: true, checkinHour: 8 })
+	}
+	await new Promise<void>((resolve) => setTimeout(resolve, 0))
+	assertEquals(runner.snapshot().activeGenerations, 0)
+	assertEquals(runDueCalls, 0)
+	assertEquals(runner.snapshot().lastFiredDay, "")
+})
+
+interface NotifyCall {
+	channel: string
+	success: boolean
+	msg: string
+}
+
+/** Collect notification calls and let the test drive each check-in's outcome. */
+function notificationHarness(bodies: () => string) {
+	const calls: NotifyCall[] = []
+	const notify = (channel: string, success: boolean, msg: string) => {
+		calls.push({ channel, success, msg })
+		return Promise.resolve(true)
+	}
+	const originalFetch = globalThis.fetch
+	globalThis.fetch = (() => Promise.resolve(new Response(bodies()))) as typeof fetch
+	const restore = () => {
+		globalThis.fetch = originalFetch
+	}
+	return { calls, notify, restore }
+}
+
+Deno.test({
+	name: "repeated check-in failures notify only once until the outcome changes",
+	permissions: { env: true, read: true, write: true },
+	fn: async () => {
+		const kv = await Deno.openKv(":memory:")
+		setKvForTesting(kv)
+		const channel = checkinChannel("checkin-failure-suppression")
+		await upsertChannel(channel)
+		const { calls, notify, restore } = notificationHarness(() => "denied")
+
+		try {
+			for (let i = 0; i < 3; i++) {
+				const result = await runCheckinForChannel(channel.id, { notify })
+				assertEquals(result.success, false)
+			}
+			assertEquals(calls.length, 1)
+			assertEquals(calls[0].success, false)
+			assertEquals((await getCheckinState(channel.id))?.lastOutcome, "failure")
+			// A failing channel never advances the last-successful timestamp.
+			assertEquals((await getCheckinState(channel.id))?.lastCheckinAt, undefined)
+		} finally {
+			restore()
+			closeKv()
+		}
+	},
+})
+
+Deno.test({
+	name: "a check-in that recovers after failing notifies on the transition back to success",
+	permissions: { env: true, read: true, write: true },
+	fn: async () => {
+		const kv = await Deno.openKv(":memory:")
+		setKvForTesting(kv)
+		const channel = checkinChannel("checkin-recovery")
+		await upsertChannel(channel)
+		let body = "denied"
+		const { calls, notify, restore } = notificationHarness(() => body)
+
+		try {
+			await runCheckinForChannel(channel.id, { notify })
+			await runCheckinForChannel(channel.id, { notify })
+			assertEquals(calls.length, 1)
+			assertEquals(calls[0].success, false)
+
+			body = "success"
+			const recovered = await runCheckinForChannel(channel.id, { notify })
+			assertEquals(recovered.success, true)
+			assertEquals(calls.length, 2)
+			assertEquals(calls[1].success, true)
+			const state = await getCheckinState(channel.id)
+			assertEquals(state?.lastOutcome, "success")
+			assertEquals(typeof state?.lastCheckinAt, "number")
+		} finally {
+			restore()
+			closeKv()
+		}
+	},
+})
+
+Deno.test({
+	name: "repeated successful check-ins do not re-notify while the outcome is unchanged",
+	permissions: { env: true, read: true, write: true },
+	fn: async () => {
+		const kv = await Deno.openKv(":memory:")
+		setKvForTesting(kv)
+		const channel = checkinChannel("checkin-success-suppression")
+		await upsertChannel(channel)
+		const { calls, notify, restore } = notificationHarness(() => "success")
+
+		try {
+			for (let i = 0; i < 3; i++) {
+				const result = await runCheckinForChannel(channel.id, { notify })
+				assertEquals(result.success, true)
+			}
+			assertEquals(calls.length, 1)
+			assertEquals(calls[0].success, true)
+			assertEquals((await getCheckinState(channel.id))?.lastOutcome, "success")
+		} finally {
+			restore()
+			closeKv()
+		}
+	},
+})
+
+Deno.test({
+	name: "an in-flight failing check-in cannot recreate state after channel deletion",
+	permissions: { env: true, read: true, write: true },
+	fn: async () => {
+		const kv = await Deno.openKv(":memory:")
+		setKvForTesting(kv)
+		const channel = checkinChannel("deleted-during-failing-checkin")
+		await upsertChannel(channel)
+		const calls: NotifyCall[] = []
+		const notify = (channel: string, success: boolean, msg: string) => {
+			calls.push({ channel, success, msg })
+			return Promise.resolve(true)
+		}
+
+		const originalFetch = globalThis.fetch
+		let markFetchStarted!: () => void
+		let releaseFetch!: (response: Response) => void
+		const fetchStarted = new Promise<void>((resolve) => markFetchStarted = resolve)
+		const fetchResult = new Promise<Response>((resolve) => releaseFetch = resolve)
+		globalThis.fetch = (() => {
+			markFetchStarted()
+			return fetchResult
+		}) as typeof fetch
+
+		try {
+			const pending = runCheckinForChannel(channel.id, { notify })
+			await fetchStarted
+			await deleteChannel(channel.id)
+			releaseFetch(new Response("denied"))
+
+			assertEquals((await pending).success, false)
+			assertEquals(await getCheckinState(channel.id), null)
+			// The stale write is dropped, so no notification fires either.
+			assertEquals(calls.length, 0)
+		} finally {
+			globalThis.fetch = originalFetch
+			closeKv()
+		}
+	},
+})

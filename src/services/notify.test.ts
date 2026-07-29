@@ -1,0 +1,95 @@
+import { assertEquals, assertLess } from "@std/assert"
+import { createNotificationSendLimiter, sendEmail } from "./notify.ts"
+
+const enabledSettings = () =>
+	Promise.resolve({
+		email: { enabled: true, host: "smtp.invalid", to: ["ops@example.com"] },
+	})
+
+Deno.test("email settings failures are contained as best-effort notification failures", async () => {
+	const result = await sendEmail("subject", "body", {
+		timeoutMs: 50,
+		loadSettings: () => Promise.reject(new Error("KV unavailable")),
+	})
+	assertEquals(result, false)
+})
+
+Deno.test("email deadline covers a stalled settings read", async () => {
+	const started = performance.now()
+	const result = await sendEmail("subject", "body", {
+		timeoutMs: 5,
+		loadSettings: () => new Promise(() => {}),
+	})
+	assertEquals(result, false)
+	assertLess(performance.now() - started, 100)
+})
+
+Deno.test("email deadline closes a stalled SMTP transport", async () => {
+	let closed = 0
+	const started = performance.now()
+	const result = await sendEmail("subject", "body", {
+		timeoutMs: 5,
+		loadSettings: enabledSettings,
+		transport: {
+			sendMail: () => new Promise(() => {}),
+			close: () => closed++,
+		},
+	})
+	assertEquals(result, false)
+	assertEquals(closed, 1)
+	assertLess(performance.now() - started, 100)
+})
+
+Deno.test("email send limiter bounds cancellation-ignoring SMTP operations", async () => {
+	const limiter = createNotificationSendLimiter(2)
+	let sends = 0
+	const transport = {
+		sendMail: () => {
+			sends++
+			return new Promise(() => {})
+		},
+		close: () => {},
+	}
+	const results = await Promise.all(
+		Array.from(
+			{ length: 5 },
+			(_, index) =>
+				sendEmail(`subject-${index}`, "body", {
+					timeoutMs: 5,
+					loadSettings: enabledSettings,
+					transport,
+					limiter,
+				}),
+		),
+	)
+	assertEquals(results, [false, false, false, false, false])
+	assertEquals(sends, 2)
+	assertEquals(limiter.snapshot(), { active: 2, rejected: 3 })
+})
+
+Deno.test("email send capacity recovers after a late SMTP settlement", async () => {
+	const limiter = createNotificationSendLimiter(1)
+	let resolveFirst!: () => void
+	let sends = 0
+	const transport = {
+		sendMail: () => {
+			sends++
+			return sends === 1
+				? new Promise<void>((resolve) => resolveFirst = resolve)
+				: Promise.resolve()
+		},
+		close: () => {},
+	}
+	const options = { timeoutMs: 5, loadSettings: enabledSettings, transport, limiter }
+	assertEquals(await sendEmail("first", "body", options), false)
+	assertEquals(limiter.snapshot(), { active: 1, rejected: 0 })
+	assertEquals(await sendEmail("blocked", "body", options), false)
+	assertEquals(limiter.snapshot(), { active: 1, rejected: 1 })
+
+	resolveFirst()
+	await new Promise<void>((resolve) => setTimeout(resolve, 0))
+	assertEquals(limiter.snapshot(), { active: 0, rejected: 1 })
+	assertEquals(await sendEmail("recovered", "body", options), true)
+	assertEquals(sends, 2)
+	assertEquals(limiter.snapshot(), { active: 0, rejected: 1 })
+})

@@ -17,7 +17,12 @@
     cursor: pointer;
     font-size: 14px;
     font-weight: 600;
-    transition: all 0.2s cubic-bezier(0.4, 0, 0.2, 1);
+    /* 只过渡视觉属性，避免 all 连带过渡尺寸/布局属性造成抖动 */
+    transition: background 0.2s cubic-bezier(0.4, 0, 0.2, 1),
+        color 0.2s cubic-bezier(0.4, 0, 0.2, 1),
+        border-color 0.2s cubic-bezier(0.4, 0, 0.2, 1),
+        box-shadow 0.2s cubic-bezier(0.4, 0, 0.2, 1),
+        transform 0.2s cubic-bezier(0.4, 0, 0.2, 1);
     box-shadow: 0 4px 12px rgba(59, 130, 246, 0.18);
     display: inline-flex;
     align-items: center;
@@ -33,9 +38,27 @@
     transform: scale(0.98);
 }
 .btn:disabled {
-    opacity: 0.45;
+    opacity: 0.5;
     cursor: not-allowed;
     box-shadow: none;
+}
+/* aria-disabled 与 :disabled 视觉保持一致：Alpine 在部分按钮上只切换 aria 属性 */
+.btn[aria-disabled="true"],
+.btn-sm[aria-disabled="true"],
+.preset-btn[aria-disabled="true"],
+.modal-tab[aria-disabled="true"],
+.import-format-tab[aria-disabled="true"],
+.combo-item[aria-disabled="true"] {
+    opacity: 0.5;
+    cursor: not-allowed;
+    box-shadow: none;
+}
+/* aria-disabled 时抑制位移反馈，避免"看起来还能点" */
+.btn[aria-disabled="true"]:hover,
+.btn-sm[aria-disabled="true"]:hover,
+.preset-btn[aria-disabled="true"]:hover,
+.icon-btn[aria-disabled="true"]:hover {
+    transform: none;
 }
 .btn.danger {
     background: rgba(239, 68, 68, 0.12);
@@ -80,6 +103,15 @@
     background: var(--border);
     color: var(--text);
     transform: translateY(-0.5px);
+}
+.btn-sm:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+}
+.btn-sm:disabled:hover {
+    transform: none;
+    background: var(--surface-2);
+    color: var(--text-secondary);
 }
 .btn-sm.warn {
     color: var(--warn);
@@ -208,10 +240,30 @@ textarea {
     box-sizing: border-box;
 }
 input:focus, select:focus, textarea:focus {
-    outline: none;
     border-color: var(--accent);
     box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.18);
     background: var(--surface);
+}
+/* 键盘聚焦补一层实心焦点环：软阴影在深色背景上对比度不足 */
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+}
+/* 禁用/只读态：明确的视觉区分，避免用户以为可编辑 */
+input:disabled,
+select:disabled,
+textarea:disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
+    background: var(--surface-2);
+}
+input[readonly],
+textarea[readonly] {
+    color: var(--text-secondary);
+    background: var(--surface-2);
+    cursor: default;
 }
 input[type="checkbox"] {
     width: auto;
@@ -258,6 +310,15 @@ input[type="checkbox"] {
 }
 .switch input:focus + .slider {
     box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.22);
+}
+/* 输入框被 opacity:0 隐藏，焦点环必须画在可见的 slider 上 */
+.switch input:focus-visible + .slider {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+}
+.switch input:disabled + .slider {
+    opacity: 0.5;
+    cursor: not-allowed;
 }
 
 .key-row {
@@ -317,7 +378,9 @@ input[type="checkbox"] {
 .table-wrap {
     border: 1px solid var(--border);
     border-radius: var(--radius);
-    overflow: hidden;
+    /* 窄屏允许横向滚动，避免密集数据表被挤压；内容够宽时不会出现滚动条 */
+    overflow-x: auto;
+    overflow-y: hidden;
     box-shadow: var(--shadow);
 }
 .table-scroll {
@@ -329,10 +392,13 @@ input[type="checkbox"] {
     border-collapse: collapse;
     background: var(--surface);
 }
-.table hostilities {
+/* 定高滚动区内表头吸顶，长表格滚动时列名始终可见 */
+.table-scroll .table thead th {
     position: sticky;
     top: 0;
     z-index: 2;
+    background: var(--surface-2);
+    box-shadow: inset 0 -1px 0 var(--border);
 }
 .table th {
     background: var(--surface-2);
@@ -343,6 +409,11 @@ input[type="checkbox"] {
     color: var(--text-secondary);
     border-bottom: 1px solid var(--border);
 }
+/* 表头文字用 secondary 而非 muted：muted 在 surface-2 上不足 4.5:1 */
+.table-wrap .table th {
+    color: var(--text-secondary);
+    font-size: 12px;
+}
 .table th.sortable {
     cursor: pointer;
     user-select: none;
@@ -351,6 +422,12 @@ input[type="checkbox"] {
 .table th.sortable:hover {
     color: var(--text);
     background: var(--surface-hover);
+}
+/* 可排序表头带 tabindex，焦点环用 inset 以免被 table-wrap 裁掉 */
+.table th.sortable:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -3px;
+    color: var(--text);
 }
 .sort-indicator {
     display: inline-block;
@@ -368,8 +445,11 @@ input[type="checkbox"] {
 .table tr:hover td {
     background: var(--surface-hover);
 }
-.table tr.disabled td {
-    opacity: 0.45;
+/* 停用行的透明度只在 .channel-row.disabled 一处定义（style.css）。
+   此前 tr 与 td 各降一次，实际叠乘到 0.375，文字远低于 4.5:1。 */
+/* 日志消息可能含超长 URL/堆栈，必须允许任意位置断行 */
+.log-table td {
+    overflow-wrap: anywhere;
 }
 .table-actions {
     white-space: nowrap;
@@ -401,14 +481,9 @@ input[type="checkbox"] {
     max-height: 96vh;
     box-sizing: border-box;
     overflow-y: auto;
+    /* h3::before 向两侧溢出 32px 做吸顶底衬，这里裁掉以免出现横向滚动条 */
+    overflow-x: hidden;
     box-shadow: var(--shadow-lg);
-    /* background:
-        radial-gradient(
-            circle at top right,
-            rgba(59, 130, 246, 0.08),
-            transparent 35%
-        ),
-        var(--surface); */
     position: relative;
 }
 .modal h3 {
@@ -496,6 +571,11 @@ input[type="checkbox"] {
     border-color: var(--accent);
     background: var(--surface-hover);
 }
+/* 卡片本身不可聚焦，把内部 radio 的焦点态提升到整卡，键盘选择时位置明确 */
+.template-option:focus-within {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.18);
+}
 .template-option input[type="radio"] {
     width: 16px;
     height: 16px;
@@ -567,6 +647,48 @@ input[type="checkbox"] {
 .manual-models-editor {
     display: block;
     width: 100%;
+}
+/* 手动模型标签此前无任何样式，remove 按钮是裸 <button>，可读性与热区都不足 */
+.manual-models-tags {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-top: 10px;
+}
+.manual-model-tag {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    max-width: 100%;
+    padding: 4px 6px 4px 12px;
+    border-radius: 999px;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    color: var(--text);
+    font-size: 12.5px;
+    overflow-wrap: anywhere;
+}
+.manual-model-tag-remove {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    /* 24px 是桌面下限；移动端在下方触摸目标媒体查询里放大到 40px */
+    width: 24px;
+    height: 24px;
+    flex-shrink: 0;
+    padding: 0;
+    border: none;
+    border-radius: 50%;
+    background: transparent;
+    color: var(--text-muted);
+    font-size: 15px;
+    line-height: 1;
+    cursor: pointer;
+    transition: background 0.15s ease, color 0.15s ease;
+}
+.manual-model-tag-remove:hover {
+    background: rgba(239, 68, 68, 0.14);
+    color: var(--danger);
 }
 
 /* ── Model Mapping Editor ────────────── */
@@ -691,6 +813,7 @@ input[type="checkbox"] {
     position: absolute;
     top: calc(100% + 6px);
     left: 0;
+    right: 0;
     z-index: 30;
     display: grid;
     gap: 4px;
@@ -721,6 +844,12 @@ input[type="checkbox"] {
 .combo-item:hover {
     background: var(--surface-hover);
 }
+/* 面板内滚动，向外的焦点环会被裁剪，改用 inset */
+.combo-item:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
+    background: var(--surface-hover);
+}
 .combo-value {
     min-width: 0;
     overflow: hidden;
@@ -738,6 +867,8 @@ input[type="checkbox"] {
     position: fixed;
     bottom: 32px;
     right: 32px;
+    /* 窄屏下长消息不得溢出视口 */
+    max-width: calc(100vw - 64px);
     background: var(--surface);
     border: 1px solid var(--border);
     border-radius: var(--radius);
@@ -746,6 +877,7 @@ input[type="checkbox"] {
     font-weight: 600;
     z-index: 200;
     box-shadow: var(--shadow-lg);
+    overflow-wrap: anywhere;
     transition: all 0.25s cubic-bezier(0.4, 0, 0.2, 1);
 }
 .toast.ok {
@@ -789,7 +921,10 @@ input[type="checkbox"] {
     border: 1px solid var(--border);
     color: var(--text-secondary);
     cursor: pointer;
-    transition: all 0.2s cubic-bezier(0.4, 0, 0.2, 1);
+    transition: background 0.2s cubic-bezier(0.4, 0, 0.2, 1),
+        color 0.2s cubic-bezier(0.4, 0, 0.2, 1),
+        border-color 0.2s cubic-bezier(0.4, 0, 0.2, 1),
+        transform 0.2s cubic-bezier(0.4, 0, 0.2, 1);
     box-shadow: 0 1px 3px rgba(0, 0, 0, 0.12);
 }
 .icon-btn:hover:not(:disabled) {
@@ -802,7 +937,11 @@ input[type="checkbox"] {
     transform: scale(0.95);
 }
 .icon-btn:disabled {
-    opacity: 0.4;
+    opacity: 0.45;
+    cursor: not-allowed;
+}
+.icon-btn[aria-disabled="true"] {
+    opacity: 0.45;
     cursor: not-allowed;
 }
 .icon-btn.danger:hover:not(:disabled) {
@@ -887,5 +1026,105 @@ input[type="checkbox"] {
         align-self: flex-end !important;
         padding: 4px !important;
         margin-top: -30px !important;
+    }
+}
+
+/* ── Loading State ────────────────────────────────────────────────────────── */
+/* 纯 CSS 加载指示：容器顶部一条扫动进度条，不需要新增 HTML 节点 */
+.table-wrap[aria-busy="true"],
+.mobile-log-list[aria-busy="true"],
+.request-mobile-list[aria-busy="true"] {
+    position: relative;
+}
+.table-wrap[aria-busy="true"]::after,
+.mobile-log-list[aria-busy="true"]::after,
+.request-mobile-list[aria-busy="true"]::after {
+    content: "";
+    position: absolute;
+    top: 0;
+    left: 0;
+    right: 0;
+    height: 3px;
+    border-radius: 999px 999px 0 0;
+    background: linear-gradient(
+        90deg,
+        transparent,
+        var(--accent),
+        transparent
+    );
+    background-size: 40% 100%;
+    background-repeat: no-repeat;
+    animation: busy-sweep 1.1s linear infinite;
+    pointer-events: none;
+    z-index: 3;
+}
+@keyframes busy-sweep {
+    from { background-position: -40% 0; }
+    to { background-position: 140% 0; }
+}
+/* 按钮忙态：光标提示，文案本身由 Alpine 切换 */
+.btn[aria-busy="true"] {
+    cursor: progress;
+}
+
+/* ── Touch Targets ────────────────────────────────────────────────────────── */
+/* 移动端图标热区补到 40×40。选择器需胜过 refresh.css 的 .channel-actions-icons
+   .icon-btn (0,2,0)，故统一提到 (0,3,0)。 */
+@media (max-width: 900px) {
+    .card-actions.channel-actions-icons .icon-btn,
+    .mobile-channel-actions.channel-actions-icons .icon-btn,
+    .table-actions .channel-actions-icons .icon-btn,
+    .channel-actions-icons .icon-btn {
+        width: 40px;
+        height: 40px;
+        min-width: 40px;
+        min-height: 40px;
+    }
+    .icon-btn {
+        width: 40px;
+        height: 40px;
+        min-width: 40px;
+        min-height: 40px;
+    }
+    .btn-sm {
+        min-height: 40px;
+    }
+    .manual-model-tag-remove {
+        width: 40px;
+        height: 40px;
+    }
+    .manual-model-tag {
+        padding-right: 2px;
+    }
+    /* 映射行删除按钮原本只有文字热区 */
+    .mapping-remove {
+        min-width: 40px;
+        min-height: 40px;
+    }
+    .preset-btn {
+        min-height: 40px;
+        padding: 4px 16px;
+    }
+    .modal-tab,
+    .import-format-tab {
+        min-height: 40px;
+    }
+}
+
+/* ── Reduced Motion ───────────────────────────────────────────────────────── */
+/* refresh.css 已有全局 reduced-motion 收敛（把时长压到 0.01ms），
+   这里只补它没覆盖到的循环动画：直接停掉，避免留在中间帧。 */
+@media (prefers-reduced-motion: reduce) {
+    .table-wrap[aria-busy="true"]::after,
+    .mobile-log-list[aria-busy="true"]::after,
+    .request-mobile-list[aria-busy="true"]::after {
+        animation: none;
+        background: var(--accent);
+        background-size: 100% 100%;
+    }
+    .highlight-glow {
+        animation: none;
+        /* JS 3s 后移除该类，因此这里保留静态底色作为定位落点即可 */
+        background-color: rgba(59, 130, 246, 0.18);
     }
 }

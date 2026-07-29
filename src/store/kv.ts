@@ -9,6 +9,8 @@ export const KV_KEYS = {
 	channel: (id: string) => ["channels", id] as const,
 	channelPrefix: () => ["channels"] as const,
 	health: (id: string) => ["health", id] as const,
+	protocolHealth: (id: string, protocol: "openai" | "anthropic") =>
+		["health", id, protocol] as const,
 	healthPrefix: () => ["health"] as const,
 	capability: (id: string) => ["capabilities", id] as const,
 	capabilityPrefix: () => ["capabilities"] as const,
@@ -24,17 +26,55 @@ export const KV_KEYS = {
 		["plugin", pluginId, channelId, key] as const,
 	/** Per-channel check-in bookkeeping (last successful check-in time). */
 	checkin: (channelId: string) => ["checkin", channelId] as const,
+	checkinPrefix: () => ["checkin"] as const,
+	/** Last display-safe balance query state for a channel. */
+	balance: (channelId: string) => ["balance", channelId] as const,
+	balancePrefix: () => ["balance"] as const,
 } as const
 
-export async function initKv(path: string): Promise<Deno.Kv> {
+type KvOpener = (path: string) => Promise<Deno.Kv>
+
+function kvOpenError(path: string, cause: unknown): Error {
+	const target = path === ":memory:" ? "the in-memory KV" : 'Deno KV at "' + path + '"'
+	const filesystemHint = Deno.build.os === "windows" && path !== ":memory:"
+		? " On Windows, avoid WSL/EXT4-mounted drives and use an NTFS path."
+		: ""
+	return new Error(
+		"failed to open " + target + ". Refusing to fall back to volatile memory. " +
+			"Ensure the data directory is writable and on a supported filesystem." +
+			filesystemHint,
+		{ cause },
+	)
+}
+
+/**
+ * Open (once) the shared KV connection. Never silently falls back to an
+ * in-memory store: if the configured path cannot be opened we throw so startup
+ * fails loudly rather than serving with volatile, data-losing storage.
+ */
+export async function initKv(path: string, opener: KvOpener = Deno.openKv): Promise<Deno.Kv> {
 	if (kv) return kv
-	kv = await Deno.openKv(path)
+	try {
+		kv = await opener(path)
+	} catch (cause) {
+		throw kvOpenError(path, cause)
+	}
 	return kv
 }
 
 export function getKv(): Deno.Kv {
 	if (!kv) throw new Error("KV not initialized — call initKv() during startup")
 	return kv
+}
+
+/** Close and release the shared connection (used during graceful shutdown). */
+export function closeKv(): void {
+	if (!kv) return
+	try {
+		kv.close()
+	} finally {
+		kv = null
+	}
 }
 
 /** For tests: inject an in-memory KV (Deno.openKv(":memory:")). */

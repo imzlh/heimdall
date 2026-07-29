@@ -16,6 +16,21 @@
  */
 export type HealthStatus = "available" | "cooldown" | "uncertain" | "dead"
 
+export interface RateLimitWindow {
+	limit?: number
+	remaining?: number
+	/** Epoch ms at which this quota window resets. */
+	resetAt?: number
+}
+
+/** Sanitized provider quota metadata observed on an upstream response. */
+export interface RateLimitSnapshot {
+	provider: "openai" | "anthropic"
+	observedAt: number
+	requests?: RateLimitWindow
+	tokens?: RateLimitWindow
+}
+
 export interface ChannelHealth {
 	channelId: string
 	status: HealthStatus
@@ -29,6 +44,8 @@ export interface ChannelHealth {
 	lastProbeAt?: number
 	/** Human-readable last error, for the admin UI. */
 	lastError?: string
+	/** Latest OpenAI/Anthropic request and token quota headers, when supplied. */
+	rateLimit?: RateLimitSnapshot
 }
 
 /** Aggregated counters for a single bucket (a day, or a day+model). */
@@ -52,11 +69,25 @@ export function emptyCounters(): StatsCounters {
 	}
 }
 
-/** Token usage extracted from an upstream response. */
+/**
+ * Token usage extracted from an upstream response.
+ *
+ * `promptTokens` is the full billed input total. For Anthropic prompt caching
+ * that means `input_tokens + cache_creation_input_tokens + cache_read_input_tokens`
+ * (the cache fields are reported independently of `input_tokens`). For OpenAI,
+ * `prompt_tokens` already includes any cached tokens, so it is used as-is.
+ *
+ * `cachedPromptTokens` is the subset of `promptTokens` served from cache
+ * (Anthropic `cache_read_input_tokens`, OpenAI `prompt_tokens_details.cached_tokens`).
+ * It is recorded for observability only and is NOT added on top of
+ * `promptTokens`.
+ */
 export interface Usage {
 	promptTokens: number
 	completionTokens: number
 	totalTokens: number
+	/** Portion of `promptTokens` read from cache, when the upstream reports it. */
+	cachedPromptTokens?: number
 }
 
 export function emptyUsage(): Usage {

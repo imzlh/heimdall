@@ -1,47 +1,55 @@
 <!DOCTYPE html>
 <html lang="zh-CN">
-    <head>
-        <meta charset="UTF-8">
-        <meta name="viewport" content="width=device-width, initial-scale=1.0">
-        <title>Heimdall Chat</title>
-        <script>
-            document.documentElement.setAttribute('data-theme', localStorage.getItem('hm_theme') || 'dark');
-        </script>
-        <link
-            rel="stylesheet"
-            href="https://cdn.jsdelivr.net/npm/highlight.js@11/styles/github-dark.min.css"
-            id="hljs-dark"
-        >
-        <link
-            rel="stylesheet"
-            href="https://cdn.jsdelivr.net/npm/highlight.js@11/styles/github.min.css"
-            id="hljs-light"
-            disabled
-        >
-        <script src="https://cdn.jsdelivr.net/npm/marked@12/lib/marked.umd.min.js"></script>
-        <script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.11.1/build/highlight.min.js"></script>
-        <script
-            defer
-            src="https://cdn.jsdelivr.net/npm/alpinejs@3/dist/cdn.min.js"
-        ></script>
-        <link rel="stylesheet" href="/ui/chat.css">
-    </head>
-    <body
-        x-data="chat()"
-        x-init="init()"
-        @keydown.ctrl.n.prevent="newConversation()"
-        @keydown.ctrl.s.prevent="saveCurrentConversation()"
-    >
-        <!-- Loading overlay -->
-        <div class="loading-overlay" x-show="loading" x-transition>
-            <div class="loading-spinner"></div>
-            <span>加载中...</span>
-        </div>
+	<head>
+		<meta charset="UTF-8">
+		<meta name="viewport" content="width=device-width, initial-scale=1.0">
+		<title>Heimdall Chat</title>
+		<script>
+		document.documentElement.setAttribute("data-theme", localStorage.getItem("hm_theme") || "dark")
+		</script>
+		<link
+			rel="stylesheet"
+			href="https://cdn.jsdelivr.net/npm/highlight.js@11/styles/github-dark.min.css"
+			id="hljs-dark"
+		>
+		<link
+			rel="stylesheet"
+			href="https://cdn.jsdelivr.net/npm/highlight.js@11/styles/github.min.css"
+			id="hljs-light"
+			disabled
+		>
+		<script src="https://cdn.jsdelivr.net/npm/marked@12/lib/marked.umd.min.js"></script>
+		<script
+			src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.11.1/build/highlight.min.js"></script>
+		<script defer src="https://cdn.jsdelivr.net/npm/lucide@0.468.0/dist/umd/lucide.min.js"></script>
+		<script
+			defer
+			src="https://cdn.jsdelivr.net/npm/alpinejs@3/dist/cdn.min.js"
+		></script>
+		<link rel="stylesheet" href="/ui/chat.css">
+		<link rel="stylesheet" href="/ui/refresh.css">
+	</head>
+	<body
+		x-data="chat()"
+		x-init="init()"
+		@keydown.ctrl.n.prevent="newConversation()"
+		@keydown.ctrl.s.prevent="saveSettings()"
+	>
+		<!-- Loading overlay -->
+		<div class="loading-overlay" x-show="loading" x-transition role="status" aria-live="polite">
+			<div class="loading-spinner"></div>
+			<span>加载中...</span>
+		</div>
 
-        <!-- Sidebar -->
-        <aside class="sidebar" :class="{ collapsed: sidebarCollapsed }">
-            <div class="sidebar-header">
-                <button class="sidebar-new" @click="newConversation()">
+		<!-- Sidebar -->
+		<aside
+			class="sidebar"
+			id="conv-sidebar"
+			:class="{ collapsed: sidebarCollapsed }"
+			aria-label="会话"
+		>
+			<div class="sidebar-header">
+				<button class="sidebar-new" type="button" aria-label="新对话（Ctrl+N）" aria-keyshortcuts="Control+N" @click="newConversation(); if (window.innerWidth <= 980) sidebarCollapsed = true">
                     <svg
                         width="16"
                         height="16"
@@ -49,546 +57,840 @@
                         fill="none"
                         stroke="currentColor"
                         stroke-width="2"
+                        aria-hidden="true"
                     >
                         <path d="M12 4v16m8-8H4" />
                     </svg>
                     新对话
                 </button>
-                <a
-                    href="/ui/index.html"
-                    class="sidebar-back"
-                    title="返回管理面板"
-                >
-                    <svg
-                        width="16"
-                        height="16"
-                        viewBox="0 0 24 24"
-                        fill="none"
-                        stroke="currentColor"
-                        stroke-width="2"
-                    >
-                        <path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />
-                        <polyline points="9 22 9 12 15 12 15 22" />
-                    </svg>
-                </a>
-            </div>
+				<a
+					href="/ui/index.html"
+					class="sidebar-back"
+					title="返回管理面板"
+					aria-label="返回管理面板"
+				>
+					<svg
+						width="16"
+						height="16"
+						viewBox="0 0 24 24"
+						fill="none"
+						stroke="currentColor"
+						stroke-width="2"
+						aria-hidden="true"
+					>
+						<path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />
+						<polyline points="9 22 9 12 15 12 15 22" />
+					</svg>
+				</a>
+			</div>
 
-            <div class="conv-list">
-                <template x-for="conv in conversations" :key="conv.id">
-                    <div
-                        class="conv-item"
-                        :class="{ active: currentId === conv.id }"
-                        @click="switchConversation(conv.id)"
-                    >
-                        <svg
-                            class="conv-icon"
-                            width="14"
-                            height="14"
-                            viewBox="0 0 24 24"
-                            fill="none"
-                            stroke="currentColor"
-                            stroke-width="2"
-                        >
-                            <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
-                        </svg>
-                        <span
-                            class="conv-title"
-                            x-text="conv.title"
-                            @dblclick.stop="editConvTitle(conv)"
-                            :title="'双击编辑: ' + conv.title"
-                        ></span>
-                        <button
-                            class="conv-del"
-                            @click.stop="deleteConversation(conv.id)"
-                            title="删除对话"
-                        >
-                            <svg
-                                width="12"
-                                height="12"
-                                viewBox="0 0 24 24"
-                                fill="none"
-                                stroke="currentColor"
-                                stroke-width="2"
-                            >
-                                <line x1="18" y1="6" x2="6" y2="18" />
-                                <line x1="6" y1="6" x2="18" y2="18" />
-                            </svg>
-                        </button>
-                    </div>
-                </template>
-            </div>
+			<div
+				class="conv-list"
+				role="list"
+				aria-label="历史会话"
+				:aria-busy="loading ? 'true' : 'false'"
+			>
+				<template x-for="conv in conversations" :key="conv.id">
+					<div
+						class="conv-item"
+						role="listitem"
+						:class="{ active: currentId === conv.id }"
+						@click="switchConversation(conv.id); if (window.innerWidth <= 980) sidebarCollapsed = true"
+					>
+						<svg
+							class="conv-icon"
+							width="14"
+							height="14"
+							viewBox="0 0 24 24"
+							fill="none"
+							stroke="currentColor"
+							stroke-width="2"
+							aria-hidden="true"
+						>
+							<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
+						</svg>
+						<button
+							class="conv-title"
+							type="button"
+							x-text="conv.title"
+							@dblclick.stop="editConvTitle(conv)"
+							@keydown.f2.prevent.stop="editConvTitle(conv)"
+							:aria-current="currentId === conv.id ? 'true' : null"
+							aria-keyshortcuts="F2"
+							:title="'打开对话：' + conv.title + '（双击或按 F2 重命名）'"
+							style="background: none; border: 0; font: inherit; line-height: inherit; text-align: left; cursor: pointer; overflow: hidden;"
+						></button>
+						<button
+							class="conv-del"
+							type="button"
+							@click.stop="deleteConversation(conv.id)"
+							title="删除对话"
+							:aria-label="'删除对话：' + conv.title"
+						>
+							<svg
+								width="12"
+								height="12"
+								viewBox="0 0 24 24"
+								fill="none"
+								stroke="currentColor"
+								stroke-width="2"
+								aria-hidden="true"
+							>
+								<line x1="18" y1="6" x2="6" y2="18" />
+								<line x1="6" y1="6" x2="18" y2="18" />
+							</svg>
+						</button>
+					</div>
+				</template>
+			</div>
 
-            <div class="sidebar-footer">
-                <button class="theme-toggle" @click="toggleTheme()">
-                    <svg
-                        x-show="theme === 'dark'"
-                        width="16"
-                        height="16"
-                        viewBox="0 0 24 24"
-                        fill="none"
-                        stroke="currentColor"
-                        stroke-width="2"
-                    >
-                        <circle cx="12" cy="12" r="5" />
-                        <path d="M12 1v2m0 18v2M4.22 4.22l1.42 1.42m12.72 12.72l1.42 1.42M1 12h2m18 0h2M4.22 19.78l1.42-1.42M18.36 5.64l1.42-1.42" />
-                    </svg>
-                    <svg
-                        x-show="theme === 'light'"
-                        width="16"
-                        height="16"
-                        viewBox="0 0 24 24"
-                        fill="none"
-                        stroke="currentColor"
-                        stroke-width="2"
-                    >
-                        <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
-                    </svg>
-                    <span
-                        x-text="theme === 'dark' ? '亮色模式' : '暗色模式'"
-                    ></span>
+			<div
+				class="sidebar-footer"
+				x-show="conversationsFailed"
+				style="border-top: 1px solid var(--border)"
+			>
+				<p class="empty-sub" role="alert" style="margin-bottom: 10px">会话列表加载失败，可能是网络或服务异常。</p>
+				<button
+					class="editor-secondary"
+					type="button"
+					@click="reloadConversations()"
+					style="width: 100%"
+				>
+                    重新加载会话列表
                 </button>
-            </div>
-        </aside>
+			</div>
 
-        <!-- Toggle sidebar button -->
-        <button
-            class="sidebar-toggle"
-            @click="sidebarCollapsed = !sidebarCollapsed"
-            title="切换侧边栏"
-        >
-            <svg
-                x-show="!sidebarCollapsed"
-                width="16"
-                height="16"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                stroke-width="2"
-            >
-                <polyline points="15 18 9 12 15 6" />
-            </svg>
-            <svg
-                x-show="sidebarCollapsed"
-                width="16"
-                height="16"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                stroke-width="2"
-            >
-                <polyline points="9 18 15 12 9 6" />
-            </svg>
-        </button>
+			<div
+				class="sidebar-footer"
+				x-show="!conversationsFailed && !loading && conversations.length === 0"
+			>
+				<p class="empty-sub">还没有会话，点击上方「新对话」开始。</p>
+			</div>
 
-        <!-- Main Chat Area -->
-        <main class="chat-main">
-            <!-- Top bar -->
-            <div class="top-bar">
-                <button
-                    class="mobile-sidebar-btn"
-                    @click="sidebarCollapsed = !sidebarCollapsed"
-                    title="会话列表"
-                >
-                    <svg
-                        width="16"
-                        height="16"
-                        viewBox="0 0 24 24"
-                        fill="none"
-                        stroke="currentColor"
-                        stroke-width="2"
-                    >
-                        <line x1="3" y1="6" x2="21" y2="6" />
-                        <line x1="3" y1="12" x2="21" y2="12" />
-                        <line x1="3" y1="18" x2="21" y2="18" />
-                    </svg>
-                </button>
-                <div class="model-select">
-                    <select x-model="model" @change="saveSettings()">
-                        <template x-for="m in modelList" :key="m.id">
-                            <option :value="m.id" x-text="m.name"></option>
-                        </template>
-                    </select>
-                </div>
-                <div class="top-actions">
-                    <button
-                        class="sys-toggle"
-                        @click="showSys = !showSys"
-                        :class="{ active: showSys }"
-                        title="System Prompt"
-                    >
-                        <svg
-                            width="14"
-                            height="14"
-                            viewBox="0 0 24 24"
-                            fill="none"
-                            stroke="currentColor"
-                            stroke-width="2"
-                        >
-                            <circle cx="12" cy="12" r="3" />
-                            <path d="M12 1v2m0 18v2M4.22 4.22l1.42 1.42m12.72 12.72l1.42 1.42M1 12h2m18 0h2M4.22 19.78l1.42-1.42M18.36 5.64l1.42-1.42" />
-                        </svg>
-                        <span class="sys-label">System</span>
-                    </button>
-                    <button
-                        class="save-btn"
-                        @click="saveCurrentConversation()"
-                        title="保存 (Ctrl+S)"
-                    >
-                        <svg
-                            width="14"
-                            height="14"
-                            viewBox="0 0 24 24"
-                            fill="none"
-                            stroke="currentColor"
-                            stroke-width="2"
-                        >
-                            <path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z" />
-                            <polyline points="17 21 17 13 7 13 7 21" />
-                            <polyline points="7 3 7 8 15 8" />
-                        </svg>
-                    </button>
-                </div>
-            </div>
+			<div class="sidebar-footer">
+				<div class="theme-switch chat-theme-switch" role="group" aria-label="外观主题">
+					<button class="theme-option" type="button" :class="{ active: theme === 'light' }"
+						:aria-pressed="theme === 'light'" @click="setTheme('light')" title="亮色主题">
+						<i data-lucide="sun" aria-hidden="true"></i>
+						<span>亮色</span>
+					</button>
+					<button class="theme-option" type="button" :class="{ active: theme === 'dark' }"
+						:aria-pressed="theme === 'dark'" @click="setTheme('dark')" title="暗色主题">
+						<i data-lucide="moon" aria-hidden="true"></i>
+						<span>暗色</span>
+					</button>
+				</div>
+			</div>
+		</aside>
 
-            <!-- System prompt panel -->
-            <div class="sys-panel" x-show="showSys" x-transition>
-                <textarea
-                    x-model="systemPrompt"
-                    @change="saveSettings()"
-                    placeholder="You are a helpful assistant."
-                    rows="3"
-                ></textarea>
-            </div>
+		<!-- Toggle sidebar button -->
+		<button
+			class="sidebar-toggle"
+			type="button"
+			@click="sidebarCollapsed = !sidebarCollapsed"
+			title="切换侧边栏"
+			aria-label="切换侧边栏"
+			aria-controls="conv-sidebar"
+			:aria-expanded="sidebarCollapsed ? 'false' : 'true'"
+		>
+			<svg
+				x-show="!sidebarCollapsed"
+				width="16"
+				height="16"
+				viewBox="0 0 24 24"
+				fill="none"
+				stroke="currentColor"
+				stroke-width="2"
+				aria-hidden="true"
+			>
+				<polyline points="15 18 9 12 15 6" />
+			</svg>
+			<svg
+				x-show="sidebarCollapsed"
+				width="16"
+				height="16"
+				viewBox="0 0 24 24"
+				fill="none"
+				stroke="currentColor"
+				stroke-width="2"
+				aria-hidden="true"
+			>
+				<polyline points="9 18 15 12 9 6" />
+			</svg>
+		</button>
 
-            <!-- Messages -->
-            <div class="messages" x-ref="msgContainer">
-                <!-- Empty state -->
-                <div
-                    class="empty-state"
-                    x-show="currentMessages.length === 0 && !loading"
-                >
-                    <div class="empty-logo">
-                        <svg
-                            width="48"
-                            height="48"
-                            viewBox="0 0 24 24"
-                            fill="none"
-                            stroke="currentColor"
-                            stroke-width="1.5"
-                        >
-                            <path d="M12 2L2 7l10 5 10-5-10-5z" />
-                            <path d="M2 17l10 5 10-5" />
-                            <path d="M2 12l10 5 10-5" />
-                        </svg>
-                    </div>
-                    <h1>Heimdall Chat</h1>
-                    <p class="empty-sub">
-                        选择模型开始对话，或按 Ctrl+N 创建新对话
+		<!-- Main Chat Area -->
+		<main class="chat-main">
+			<!-- Top bar -->
+			<div class="top-bar">
+				<button
+					class="mobile-sidebar-btn"
+					type="button"
+					@click="sidebarCollapsed = !sidebarCollapsed"
+					title="会话列表"
+					aria-label="打开会话列表"
+					aria-controls="conv-sidebar"
+					:aria-expanded="sidebarCollapsed ? 'false' : 'true'"
+				>
+					<svg
+						width="16"
+						height="16"
+						viewBox="0 0 24 24"
+						fill="none"
+						stroke="currentColor"
+						stroke-width="2"
+						aria-hidden="true"
+					>
+						<line x1="3" y1="6" x2="21" y2="6" />
+						<line x1="3" y1="12" x2="21" y2="12" />
+						<line x1="3" y1="18" x2="21" y2="18" />
+					</svg>
+				</button>
+				<div class="model-select">
+					<select x-model="model" @change="saveSettings()" aria-label="对话模型">
+						<option value="" disabled x-text="modelList.length === 0 ? '暂无可用模型' : '选择模型'"></option>
+						<template x-for="m in modelList" :key="m.id">
+							<option :value="m.id" x-text="m.name"></option>
+						</template>
+					</select>
+				</div>
+				<div class="top-actions">
+					<button
+						class="sys-toggle"
+						type="button"
+						@click="setMode(mode === 'text' ? 'image' : 'text')"
+						:class="{ active: mode === 'image' }"
+						:aria-pressed="mode === 'image' ? 'true' : 'false'"
+						:title="mode === 'image' ? '图片生成模式' : '文本对话模式'"
+						:aria-label="mode === 'image' ? '切换到文本对话' : '切换到图片生成'"
+					>
+						<svg x-show="mode === 'text'" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+							<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
+						</svg>
+						<svg x-show="mode === 'image'" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+							<rect x="3" y="3" width="18" height="18" rx="4" />
+							<circle cx="8.5" cy="8.5" r="1.5" />
+							<path d="m21 15-5-5L5 21" />
+						</svg>
+					</button>
+					<button
+						class="sys-toggle"
+						type="button"
+						@click="showSys = !showSys"
+						:class="{ active: showSys }"
+						title="System Prompt"
+						aria-label="系统提示词"
+						aria-controls="sys-panel"
+						:aria-expanded="showSys ? 'true' : 'false'"
+					>
+						<svg
+							width="14"
+							height="14"
+							viewBox="0 0 24 24"
+							fill="none"
+							stroke="currentColor"
+							stroke-width="2"
+							aria-hidden="true"
+						>
+							<circle cx="12" cy="12" r="3" />
+							<path
+								d="M12 1v2m0 18v2M4.22 4.22l1.42 1.42m12.72 12.72l1.42 1.42M1 12h2m18 0h2M4.22 19.78l1.42-1.42M18.36 5.64l1.42-1.42" />
+						</svg>
+					</button>
+					<button
+						class="save-btn"
+						type="button"
+						@click="saveSettings()"
+						title="保存设置 (Ctrl+S)"
+						aria-label="保存设置（Ctrl+S）"
+						aria-keyshortcuts="Control+S"
+					>
+						<svg
+							width="14"
+							height="14"
+							viewBox="0 0 24 24"
+							fill="none"
+							stroke="currentColor"
+							stroke-width="2"
+							aria-hidden="true"
+						>
+							<path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z" />
+							<polyline points="17 21 17 13 7 13 7 21" />
+							<polyline points="7 3 7 8 15 8" />
+						</svg>
+					</button>
+				</div>
+			</div>
+
+			<!-- System prompt panel -->
+			<div class="sys-panel" id="sys-panel" x-show="showSys" x-transition>
+				<textarea
+					x-model="systemPrompt"
+					@change="saveSettings()"
+					placeholder="You are a helpful assistant."
+					rows="3"
+					aria-label="系统提示词"
+				></textarea>
+				<select
+					x-show="mode === 'image'"
+					x-model="imageModel"
+					@change="saveSettings()"
+					class="image-model-input"
+					aria-label="图片生成模型"
+				>
+					<option value="">图片模型：使用当前模型</option>
+					<template x-for="m in modelList" :key="`image-${m.id}`">
+						<option :value="m.id" x-text="m.name"></option>
+					</template>
+				</select>
+			</div>
+
+			<!-- Messages -->
+			<div
+				class="messages"
+				x-ref="msgContainer"
+				role="log"
+				aria-label="对话记录"
+				aria-live="polite"
+				aria-relevant="additions"
+				:aria-busy="streaming ? 'true' : 'false'"
+			>
+				<!-- Empty state -->
+				<div
+					class="empty-state"
+					x-show="currentMessages.length === 0 && !loading"
+				>
+					<div class="empty-logo" aria-hidden="true">
+						<svg
+							width="48"
+							height="48"
+							viewBox="0 0 24 24"
+							fill="none"
+							stroke="currentColor"
+							stroke-width="1.5"
+						>
+							<path d="M12 2L2 7l10 5 10-5-10-5z" />
+							<path d="M2 17l10 5 10-5" />
+							<path d="M2 12l10 5 10-5" />
+						</svg>
+					</div>
+					<h1>Heimdall Chat</h1>
+					<p class="empty-sub" x-show="modelList.length > 0">
+                        选择模型，然后开始一段新对话
                     </p>
-                    <div class="empty-shortcuts">
-                        <span><kbd>Ctrl</kbd>+<kbd>N</kbd> 新对话</span>
-                        <span><kbd>Ctrl</kbd>+<kbd>S</kbd> 保存</span>
-                        <span><kbd>Enter</kbd> 发送</span>
-                    </div>
-                </div>
+					<p class="empty-sub" x-show="modelList.length === 0">
+                        暂无可用模型：请先到管理面板配置并启用至少一个渠道，再回到这里对话
+                    </p>
+					<div class="starter-prompts" role="group" aria-label="快速开始">
+						<button class="starter-prompt" type="button" @click="input = '帮我把这个想法整理成清晰的执行计划：'; saveDraft(); $nextTick(() => $refs.inputEl.focus())">
+							<span class="starter-icon idea"><i data-lucide="sparkles" aria-hidden="true"></i></span>
+							<span class="starter-copy"><strong>梳理想法</strong><small>形成清晰的执行计划</small></span>
+							<i data-lucide="arrow-up-right" class="starter-arrow" aria-hidden="true"></i>
+						</button>
+						<button class="starter-prompt" type="button" @click="input = '请帮我分析并改进下面这段代码：'; saveDraft(); $nextTick(() => $refs.inputEl.focus())">
+							<span class="starter-icon code"><i data-lucide="code-2" aria-hidden="true"></i></span>
+							<span class="starter-copy"><strong>分析代码</strong><small>定位问题并给出改进</small></span>
+							<i data-lucide="arrow-up-right" class="starter-arrow" aria-hidden="true"></i>
+						</button>
+						<button class="starter-prompt" type="button" @click="setMode('image'); input = '生成一张'; saveDraft(); $nextTick(() => $refs.inputEl.focus())">
+							<span class="starter-icon image"><i data-lucide="image" aria-hidden="true"></i></span>
+							<span class="starter-copy"><strong>生成图片</strong><small>用文字描述视觉画面</small></span>
+							<i data-lucide="arrow-up-right" class="starter-arrow" aria-hidden="true"></i>
+						</button>
+					</div>
+					<div class="empty-shortcuts">
+						<span><kbd>Ctrl</kbd>+<kbd>N</kbd> 新对话</span>
+						<span><kbd>Ctrl</kbd>+<kbd>S</kbd> 保存</span>
+						<span><kbd>Enter</kbd> 发送</span>
+					</div>
+				</div>
 
-                <!-- Message list -->
-                <template x-for="(msg, i) in currentMessages" :key="i">
-                    <div class="msg-row" :class="msg.role">
-                        <div class="msg-avatar">
-                            <template x-if="msg.role === 'user'">
-                                <div class="avatar user-avatar">
-                                    <svg
-                                        width="16"
-                                        height="16"
-                                        viewBox="0 0 24 24"
-                                        fill="none"
-                                        stroke="currentColor"
-                                        stroke-width="2"
-                                    >
-                                        <path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2" />
-                                        <circle cx="12" cy="7" r="4" />
-                                    </svg>
-                                </div>
-                            </template>
-                            <template x-if="msg.role === 'assistant'">
-                                <div class="avatar assistant-avatar">
-                                    <svg
-                                        width="16"
-                                        height="16"
-                                        viewBox="0 0 24 24"
-                                        fill="none"
-                                        stroke="currentColor"
-                                        stroke-width="2"
-                                    >
-                                        <path d="M12 2L2 7l10 5 10-5-10-5z" />
-                                        <path d="M2 17l10 5 10-5" />
-                                        <path d="M2 12l10 5 10-5" />
-                                    </svg>
-                                </div>
-                            </template>
-                        </div>
-                        <div class="msg-body">
-                            <div class="msg-header">
-                                <span
-                                    class="msg-role"
-                                    x-text="msg.role === 'user' ? '你' : 'Heimdall'"
-                                ></span>
-                                <span
-                                    class="msg-time"
-                                    x-text="formatTime(msg.timestamp)"
-                                ></span>
-                                <span
-                                    class="msg-channel"
-                                    x-show="msg.channelName"
-                                    x-text="'via ' + msg.channelName"
-                                    style="opacity: 0.6; font-size: 0.85em; margin-left: 8px"
-                                ></span>
-                            </div>
-                            <div
-                                class="msg-content"
-                                :class="msg.role === 'assistant' ? 'md-content' : 'user-content'"
-                                x-html="msg.role === 'assistant' ? renderMd(msg.content) : escHtml(msg.content)"
-                            >
-                            </div>
-                            <div class="msg-actions" x-show="!msg.streaming">
-                                <button
-                                    @click="retryMessage(i)"
-                                    x-show="msg.role === 'assistant'"
-                                    title="重试"
-                                >
-                                    <svg
-                                        width="14"
-                                        height="14"
-                                        viewBox="0 0 24 24"
-                                        fill="none"
-                                        stroke="currentColor"
-                                        stroke-width="2"
-                                    >
-                                        <polyline points="23 4 23 10 17 10" />
-                                        <polyline points="1 20 1 14 7 14" />
-                                        <path d="M3.51 9a9 9 0 0 1 14.13-3.36L23 10" />
-                                        <path d="M20.49 15a9 9 0 0 1-14.13 3.36L1 14" />
-                                    </svg>
-                                    <span>重试</span>
-                                </button>
-                                <button
-                                    @click="openMessageEditor(i)"
-                                    title="编辑并分叉"
-                                >
-                                    <svg
-                                        width="14"
-                                        height="14"
-                                        viewBox="0 0 24 24"
-                                        fill="none"
-                                        stroke="currentColor"
-                                        stroke-width="2"
-                                    >
-                                        <path d="M12 20h9" />
-                                        <path d="M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z" />
-                                    </svg>
-                                    <span>编辑</span>
-                                </button>
-                                <button
-                                    @click="copyMsg(msg.content)"
-                                    title="复制"
-                                >
-                                    <svg
-                                        width="14"
-                                        height="14"
-                                        viewBox="0 0 24 24"
-                                        fill="none"
-                                        stroke="currentColor"
-                                        stroke-width="2"
-                                    >
-                                        <rect
-                                            x="9"
-                                            y="9"
-                                            width="13"
-                                            height="13"
-                                            rx="2"
-                                            ry="2"
-                                        />
-                                        <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
-                                    </svg>
-                                    <span>复制</span>
-                                </button>
-                                <button
-                                    @click="forkMessage(i)"
-                                    title="编辑并分叉"
-                                >
-                                    <svg
-                                        width="14"
-                                        height="14"
-                                        viewBox="0 0 24 24"
-                                        fill="none"
-                                        stroke="currentColor"
-                                        stroke-width="2"
-                                    >
-                                        <path d="M6 3v12" />
-                                        <path d="M18 9a3 3 0 1 0-3-3" />
-                                        <path d="M6 15a3 3 0 1 0 3 3" />
-                                        <path d="M9 18h4a5 5 0 0 0 5-5V6" />
-                                    </svg>
-                                    <span>分叉</span>
-                                </button>
-                                <button @click="deleteMsg(i)" title="删除">
-                                    <svg
-                                        width="14"
-                                        height="14"
-                                        viewBox="0 0 24 24"
-                                        fill="none"
-                                        stroke="currentColor"
-                                        stroke-width="2"
-                                    >
-                                        <polyline points="3 6 5 6 21 6" />
-                                        <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
-                                    </svg>
-                                    <span>删除</span>
-                                </button>
-                            </div>
-                            <span x-show="msg.streaming" class="cursor"></span>
-                        </div>
-                    </div>
-                </template>
-            </div>
+				<!-- Message list -->
+				<template x-for="(msg, i) in currentMessages" :key="msg.id || i">
+					<div
+						class="msg-row"
+						:class="msg.role"
+						role="article"
+						:aria-label="(msg.role === 'user' ? '你的消息' : 'Heimdall 的回复') + '，' + formatTime(msg.createdAt || msg.timestamp)"
+						:aria-busy="msg.status === 'streaming' ? 'true' : 'false'"
+					>
+						<div class="msg-avatar" aria-hidden="true">
+							<template x-if="msg.role === 'user'">
+								<div class="avatar user-avatar">
+									<svg
+										width="16"
+										height="16"
+										viewBox="0 0 24 24"
+										fill="none"
+										stroke="currentColor"
+										stroke-width="2"
+									>
+										<path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2" />
+										<circle cx="12" cy="7" r="4" />
+									</svg>
+								</div>
+							</template>
+							<template x-if="msg.role === 'assistant'">
+								<div class="avatar assistant-avatar">
+									<svg
+										width="16"
+										height="16"
+										viewBox="0 0 24 24"
+										fill="none"
+										stroke="currentColor"
+										stroke-width="2"
+									>
+										<path d="M12 2L2 7l10 5 10-5-10-5z" />
+										<path d="M2 17l10 5 10-5" />
+										<path d="M2 12l10 5 10-5" />
+									</svg>
+								</div>
+							</template>
+						</div>
+						<div class="msg-body">
+							<div class="msg-header">
+								<span
+									class="msg-role"
+									x-text="msg.role === 'user' ? '你' : 'Heimdall'"
+								></span>
+								<time
+									class="msg-time"
+									:datetime="new Date(msg.createdAt || msg.timestamp || Date.now()).toISOString()"
+									x-text="formatTime(msg.createdAt || msg.timestamp)"
+								></time>
+								<span
+									class="msg-channel"
+									x-show="msg.channelName"
+									x-text="'via ' + msg.channelName"
+									style="opacity: 0.6; font-size: 0.85em; margin-left: 8px"
+								></span>
+							</div>
+							<div
+								class="msg-content"
+								:class="msg.role === 'assistant' ? 'md-content' : 'user-content'"
+								x-html="messageHtml(msg)"
+							></div>
+							<div class="msg-actions" x-show="msg.status !== 'streaming'" role="group" aria-label="消息操作">
+								<button
+									type="button"
+									@click="retryLastMessage()"
+									x-show="msg.role === 'assistant' && i === currentMessages.length - 1"
+									title="重试最后一条消息"
+									aria-label="重试最后一条消息"
+									:aria-disabled="streaming ? 'true' : 'false'"
+								>
+									<svg
+										width="14"
+										height="14"
+										viewBox="0 0 24 24"
+										fill="none"
+										stroke="currentColor"
+										stroke-width="2"
+										aria-hidden="true"
+									>
+										<polyline points="23 4 23 10 17 10" />
+										<polyline points="1 20 1 14 7 14" />
+										<path d="M3.51 9a9 9 0 0 1 14.13-3.36L23 10" />
+										<path d="M20.49 15a9 9 0 0 1-14.13 3.36L1 14" />
+									</svg>
+								</button>
+								<button
+									type="button"
+									@click="openMessageEditor(i)"
+									title="编辑并分叉"
+									aria-label="编辑消息并分叉"
+									:aria-disabled="streaming ? 'true' : 'false'"
+								>
+									<svg
+										width="14"
+										height="14"
+										viewBox="0 0 24 24"
+										fill="none"
+										stroke="currentColor"
+										stroke-width="2"
+										aria-hidden="true"
+									>
+										<path d="M12 20h9" />
+										<path d="M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z" />
+									</svg>
+								</button>
+								<button
+									type="button"
+									@click="copyMsg(msg)"
+									title="复制"
+									aria-label="复制消息"
+								>
+									<svg
+										width="14"
+										height="14"
+										viewBox="0 0 24 24"
+										fill="none"
+										stroke="currentColor"
+										stroke-width="2"
+										aria-hidden="true"
+									>
+										<rect
+											x="9"
+											y="9"
+											width="13"
+											height="13"
+											rx="2"
+											ry="2"
+										/>
+										<path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+									</svg>
+								</button>
+								<button
+									type="button"
+									@click="forkMessage(i)"
+									title="从此消息分叉"
+									aria-label="从此消息分叉"
+									:aria-disabled="streaming ? 'true' : 'false'"
+								>
+									<svg
+										width="14"
+										height="14"
+										viewBox="0 0 24 24"
+										fill="none"
+										stroke="currentColor"
+										stroke-width="2"
+										aria-hidden="true"
+									>
+										<path d="M6 3v12" />
+										<path d="M18 9a3 3 0 1 0-3-3" />
+										<path d="M6 15a3 3 0 1 0 3 3" />
+										<path d="M9 18h4a5 5 0 0 0 5-5V6" />
+									</svg>
+								</button>
+								<button
+									type="button"
+									@click="deleteMsg(i)"
+									title="删除消息"
+									aria-label="删除消息"
+									:aria-disabled="streaming ? 'true' : 'false'"
+								>
+									<svg
+										width="14"
+										height="14"
+										viewBox="0 0 24 24"
+										fill="none"
+										stroke="currentColor"
+										stroke-width="2"
+										aria-hidden="true"
+									>
+										<polyline points="3 6 5 6 21 6" />
+										<path
+											d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
+									</svg>
+								</button>
+							</div>
+							<span x-show="msg.status === 'streaming'" class="cursor" aria-hidden="true"></span>
+						</div>
+					</div>
+				</template>
+			</div>
 
-            <!-- Error -->
-            <div class="error-banner" x-show="error" x-transition>
-                <span x-text="error"></span>
-                <button @click="error = ''" title="关闭">
-                    <svg
-                        width="14"
-                        height="14"
-                        viewBox="0 0 24 24"
-                        fill="none"
-                        stroke="currentColor"
-                        stroke-width="2"
-                    >
-                        <line x1="18" y1="6" x2="6" y2="18" />
-                        <line x1="6" y1="6" x2="18" y2="18" />
-                    </svg>
-                </button>
-            </div>
+			<!-- "回到最新": chat.js reuses this element via jumpEl, so no duplicate is injected -->
+			<button
+				class="toast"
+				type="button"
+				x-init="jumpEl = $el"
+				x-show="pendingBelow"
+				@click="jumpToLatest()"
+				title="回到最新消息"
+				aria-label="回到最新消息"
+				style="bottom: 150px; cursor: pointer"
+			>
+                回到最新 ↓
+            </button>
 
-            <!-- Input area -->
-            <div class="input-area">
-                <div class="input-box">
-                    <textarea
-                        x-ref="inputEl"
-                        x-model="input"
-                        @keydown.enter.exact.prevent="send()"
-                        @keydown.shift.enter="input += '\n'"
-                        placeholder="发消息给 Heimdall…"
-                        rows="1"
-                        @input="autoResize($el)"
-                    ></textarea>
-                    <!-- Send button (hidden during streaming) -->
-                    <button
-                        x-show="!streaming"
-                        class="send-btn"
-                        @click="send()"
-                        :disabled="!input.trim()"
-                        title="发送"
-                    >
-                        <svg
-                            width="16"
-                            height="16"
-                            viewBox="0 0 24 24"
-                            fill="none"
-                            stroke="currentColor"
-                            stroke-width="2"
-                        >
-                            <line x1="22" y1="2" x2="11" y2="13" />
-                            <polygon points="22 2 15 22 11 13 2 9 22 2" />
-                        </svg>
+			<!-- Error -->
+			<div class="error-banner" x-show="error" x-transition role="alert">
+				<span x-text="error" style="flex: 1; min-width: 0"></span>
+				<button
+					x-show="connection === 'failed'"
+					type="button"
+					@click="retryConnection()"
+					title="重新连接"
+					aria-label="重新连接服务器"
+				>
+					<svg
+						width="14"
+						height="14"
+						viewBox="0 0 24 24"
+						fill="none"
+						stroke="currentColor"
+						stroke-width="2"
+						aria-hidden="true"
+					>
+						<polyline points="23 4 23 10 17 10" />
+						<polyline points="1 20 1 14 7 14" />
+						<path d="M3.51 9a9 9 0 0 1 14.13-3.36L23 10" />
+						<path d="M20.49 15a9 9 0 0 1-14.13 3.36L1 14" />
+					</svg>
+				</button>
+				<button type="button" @click="error = ''" title="关闭" aria-label="关闭错误提示">
+					<svg
+						width="14"
+						height="14"
+						viewBox="0 0 24 24"
+						fill="none"
+						stroke="currentColor"
+						stroke-width="2"
+						aria-hidden="true"
+					>
+						<line x1="18" y1="6" x2="6" y2="18" />
+						<line x1="6" y1="6" x2="18" y2="18" />
+					</svg>
+				</button>
+			</div>
+
+			<!-- Input area -->
+			<div class="input-area">
+				<div
+					class="asset-strip"
+					x-show="uploadFailures.length > 0"
+					role="group"
+					aria-label="上传失败的附件"
+					aria-live="polite"
+				>
+					<template x-for="failure in uploadFailures" :key="failure.id">
+						<div
+							class="asset-chip"
+							:title="failure.name + '：' + failure.message"
+						>
+							<span x-text="failure.name + ' 上传失败'"></span>
+							<button
+								type="button"
+								@click="retryUpload(failure.id)"
+								:aria-disabled="uploadingAssets ? 'true' : 'false'"
+								title="重试上传"
+								:aria-label="'重试上传：' + failure.name"
+							>
+								<svg
+									width="12"
+									height="12"
+									viewBox="0 0 24 24"
+									fill="none"
+									stroke="currentColor"
+									stroke-width="2"
+									aria-hidden="true"
+								>
+									<polyline points="23 4 23 10 17 10" />
+									<path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10" />
+								</svg>
+							</button>
+							<button
+								type="button"
+								@click="dismissUploadFailure(failure.id)"
+								title="移除"
+								:aria-label="'移除上传失败项：' + failure.name"
+							>×</button>
+						</div>
+					</template>
+					<button
+						class="asset-chip"
+						type="button"
+						x-show="uploadFailures.length > 1"
+						@click="retryFailedUploads()"
+						:aria-disabled="uploadingAssets ? 'true' : 'false'"
+						aria-label="重试全部上传失败的附件"
+						style="cursor: pointer"
+					>
+                        全部重试
                     </button>
-                    <!-- Stop button (separate, always clickable during streaming) -->
-                    <button
-                        x-show="streaming"
-                        class="send-btn stop-btn"
-                        @click="stopStream()"
-                        title="停止"
-                    >
-                        <svg
-                            width="16"
-                            height="16"
-                            viewBox="0 0 24 24"
-                            fill="currentColor"
-                        >
-                            <rect x="6" y="4" width="4" height="16" />
-                            <rect x="14" y="4" width="4" height="16" />
-                        </svg>
-                    </button>
-                </div>
-                <p class="input-hint">
-                    Enter 发送 · Shift+Enter 换行 · Ctrl+N 新对话
-                </p>
-            </div>
-        </main>
+				</div>
+				<div class="asset-strip" x-show="selectedAssets.length > 0" role="list" aria-label="待发送附件">
+					<template x-for="asset in selectedAssets" :key="asset.id">
+						<div class="asset-chip" role="listitem">
+							<img
+								x-show="asset.mime && asset.mime.startsWith('image/')"
+								:src="asset.url"
+								:alt="'附件预览：' + (asset.name || '图片')"
+							>
+							<span x-text="asset.name || asset.mime"></span>
+							<button
+								type="button"
+								@click="removeSelectedAsset(asset.id)"
+								title="移除"
+								:aria-label="'移除附件：' + (asset.name || asset.mime)"
+							>×</button>
+						</div>
+					</template>
+				</div>
+				<div class="input-box">
+					<input
+						x-ref="fileInput"
+						type="file"
+						multiple
+						accept="image/png,image/jpeg,image/webp,image/gif"
+						class="file-input"
+						tabindex="-1"
+						@change="chooseFiles($event)"
+						aria-label="选择要上传的图片：支持 PNG、JPEG、WebP、GIF，单个文件不超过 25 MB"
+					>
+					<button
+						class="attach-btn"
+						type="button"
+						@click="$refs.fileInput.click()"
+						:disabled="uploadingAssets || streaming"
+						:aria-disabled="uploadingAssets || streaming ? 'true' : 'false'"
+						title="上传图片（PNG、JPEG、WebP、GIF，单个不超过 25 MB）"
+						aria-label="上传图片，支持 PNG、JPEG、WebP、GIF，单个文件不超过 25 MB"
+					>
+						<svg
+							width="16"
+							height="16"
+							viewBox="0 0 24 24"
+							fill="none"
+							stroke="currentColor"
+							stroke-width="2"
+							aria-hidden="true"
+						>
+							<path
+								d="M21.44 11.05 12 20.49a6 6 0 0 1-8.49-8.49l9.9-9.9a4 4 0 0 1 5.66 5.66l-9.9 9.9a2 2 0 1 1-2.83-2.83l9.19-9.19" />
+						</svg>
+					</button>
+					<textarea
+						x-ref="inputEl"
+						x-model="input"
+						@keydown="handleComposerKeydown($event)"
+						:placeholder="mode === 'image' ? '描述要生成的图片…' : '发消息给 Heimdall…'"
+						rows="1"
+						@input="autoResize($el); saveDraft()"
+						aria-label="输入消息"
+						aria-describedby="composer-hint"
+						aria-keyshortcuts="Enter Shift+Enter Control+Enter Meta+Enter"
+					></textarea>
+					<!-- Send button (hidden during streaming) -->
+					<button
+						x-show="!streaming"
+						class="send-btn"
+						type="button"
+						@click="send()"
+						:disabled="uploadingAssets || !model || (!input.trim() && selectedAssets.length === 0)"
+						:aria-disabled="uploadingAssets || !model || (!input.trim() && selectedAssets.length === 0) ? 'true' : 'false'"
+						title="发送"
+						aria-label="发送消息（Enter）"
+					>
+						<svg
+							width="16"
+							height="16"
+							viewBox="0 0 24 24"
+							fill="none"
+							stroke="currentColor"
+							stroke-width="2"
+							aria-hidden="true"
+						>
+							<line x1="22" y1="2" x2="11" y2="13" />
+							<polygon points="22 2 15 22 11 13 2 9 22 2" />
+						</svg>
+					</button>
+					<!-- Stop button (separate, always clickable during streaming) -->
+					<button
+						x-show="streaming"
+						class="send-btn stop-btn"
+						type="button"
+						@click="stopStream()"
+						title="停止"
+						aria-label="停止生成"
+					>
+						<svg
+							width="16"
+							height="16"
+							viewBox="0 0 24 24"
+							fill="currentColor"
+							aria-hidden="true"
+						>
+							<rect x="6" y="4" width="4" height="16" />
+							<rect x="14" y="4" width="4" height="16" />
+						</svg>
+					</button>
+				</div>
+				<p class="input-hint" id="composer-hint"><kbd>Enter</kbd> 发送 · <kbd>Shift</kbd>/<kbd>Ctrl</kbd>+<kbd>Enter</kbd> 换行 · 模型输出可能不准确，请核对重要信息。<span role="status" x-text="uploadingAssets ? ' 正在上传附件，请稍候…' : ''"></span><span role="status" x-text="connection === 'reconnecting' ? ' 连接已断开，正在重连…' : (connection === 'failed' ? ' 连接失败，请点击上方提示中的重连按钮。' : '')"></span></p>
+			</div>
+		</main>
 
-        <!-- Toast -->
-        <div class="toast" x-show="toastMsg" x-text="toastMsg" x-transition>
-        </div>
+		<!-- Toast -->
+		<div class="toast" x-show="toastMsg" x-text="toastMsg" x-transition role="status" aria-live="polite"></div>
 
-        <div
-            class="editor-modal-backdrop"
-            x-show="editor.open"
-            x-transition.opacity
-            @click.self="closeMessageEditor()"
-        >
-            <div class="editor-modal" x-show="editor.open" x-transition>
-                <div class="editor-modal-head">
-                    <div>
-                        <h3 x-text="editor.role === 'user' ? '编辑用户消息' : '编辑助手消息'">
-                        </h3>
-                        <p x-text="editor.role === 'user' ? '会从这条消息开始分叉，并重新请求后续回复。' : '会保留这条回复内容并分叉为新对话。'">
-                        </p>
-                    </div>
-                    <button
-                        class="editor-close"
-                        @click="closeMessageEditor()"
-                        title="关闭"
-                    >
-                        <svg
-                            width="16"
-                            height="16"
-                            viewBox="0 0 24 24"
-                            fill="none"
-                            stroke="currentColor"
-                            stroke-width="2"
-                        >
-                            <line x1="18" y1="6" x2="6" y2="18" />
-                            <line x1="6" y1="6" x2="18" y2="18" />
-                        </svg>
-                    </button>
-                </div>
-                <textarea
-                    x-ref="editorEl"
-                    x-model="editor.text"
-                    rows="8"
-                    placeholder="编辑消息内容"
-                ></textarea>
-                <div class="editor-modal-actions">
-                    <button
-                        class="editor-secondary"
-                        @click="closeMessageEditor()"
-                    >
+		<div
+			class="editor-modal-backdrop"
+			x-show="editor.open"
+			x-transition.opacity
+			@click.self="closeMessageEditor()"
+			@keydown.escape.window="editor.open && closeMessageEditor()"
+		>
+			<div
+				class="editor-modal"
+				x-show="editor.open"
+				x-transition
+				x-ref="editorModal"
+				role="dialog"
+				aria-modal="true"
+				aria-labelledby="editor-modal-title"
+				aria-describedby="editor-modal-desc"
+				@keydown.tab="trapEditorFocus($event)"
+			>
+				<div class="editor-modal-head">
+					<div>
+						<h3 id="editor-modal-title" x-text="editor.role === 'user' ? '编辑用户消息' : '编辑助手消息'"></h3>
+						<p
+							id="editor-modal-desc"
+							x-text="editor.role === 'user' ? '会从这条消息开始分叉，并重新请求后续回复。' : '会保留这条回复内容并分叉为新对话。'"></p>
+					</div>
+					<button
+						class="editor-close"
+						type="button"
+						@click="closeMessageEditor()"
+						title="关闭"
+						aria-label="关闭编辑器"
+					>
+						<svg
+							width="16"
+							height="16"
+							viewBox="0 0 24 24"
+							fill="none"
+							stroke="currentColor"
+							stroke-width="2"
+							aria-hidden="true"
+						>
+							<line x1="18" y1="6" x2="6" y2="18" />
+							<line x1="6" y1="6" x2="18" y2="18" />
+						</svg>
+					</button>
+				</div>
+				<textarea
+					x-ref="editorEl"
+					x-model="editor.text"
+					rows="8"
+					placeholder="编辑消息内容"
+					aria-label="消息内容"
+				></textarea>
+				<div class="editor-modal-actions">
+					<button
+						class="editor-secondary"
+						type="button"
+						@click="closeMessageEditor()"
+					>
                         取消
                     </button>
-                    <button
-                        class="editor-primary"
-                        @click="submitMessageEdit()"
-                        :disabled="editor.saving || !editor.text.trim()"
-                    >
-                        <span x-show="!editor.saving">保存并分叉</span>
-                        <span x-show="editor.saving">处理中…</span>
-                    </button>
-                </div>
-            </div>
-        </div>
+					<button
+						class="editor-primary"
+						type="button"
+						@click="submitMessageEdit()"
+						:disabled="editor.saving || !editor.text.trim()"
+						:aria-disabled="editor.saving || !editor.text.trim() ? 'true' : 'false'"
+						:aria-busy="editor.saving ? 'true' : 'false'"
+					>
+						<span x-show="!editor.saving">保存并分叉</span>
+						<span x-show="editor.saving">处理中…</span>
+					</button>
+				</div>
+			</div>
+		</div>
 
-        <script src="/ui/utils.js"></script>
-        <script src="/ui/chat.js"></script>
-    </body>
+		<script src="/ui/utils.js"></script>
+		<script src="/ui/chat.js"></script>
+	</body>
 </html>

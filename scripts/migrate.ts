@@ -4,12 +4,16 @@
  * Run:
  *   deno run --unstable-kv -A scripts/migrate.ts --from ./old/heimdall.db [--to ./data/heimdall.db] [--dry]
  *
- * What it maps:
- *   - channels:  legacy `ChannelType` (+ baseUrl/baseUrlClaude/manualModels)
- *                -> per-protocol `compat` declarations.
- *   - settings:  flat `smtp*` + `checkinCron` -> nested `email` + `checkinHour`.
- *   - stats:     legacy daily / model-daily buckets -> new dated counters.
- *   - state:     `lastCheckinAt` -> check-in bookkeeping; `status` -> health.
+ * What it maps (source key-space matches the reference impl in `heimdall/`):
+ *   - channels:  `["channels", id]` legacy `ChannelType` (+ baseUrl/
+ *                baseUrlClaude/manualModels) -> per-protocol `compat`.
+ *   - settings:  `["settings"]` flat `smtp*` + `checkinCron`
+ *                -> nested `email` + `checkinHour`.
+ *   - stats:     `["stats","daily",date]` and `["stats","model_daily",date,
+ *                model]` counters -> new dated counters (same key-space).
+ *   - health:    `["health", id]` `ChannelHealth` (`status`/`cooldownUntil`/
+ *                `consecutiveFailures`/timestamps) -> new health.
+ *   - check-in:  `["checkin", id]` `{ lastCheckinAt }` -> check-in bookkeeping.
  *
  * It only READS the legacy DB and WRITES the new DB; the source is untouched.
  * Re-running is safe (idempotent upserts), though it overwrites new-side
@@ -18,10 +22,11 @@
 
 import type { Channel, ChannelCompat, ProtocolCompat } from "../src/types/channel.ts"
 import type { ChannelHealth, HealthStatus, StatsCounters } from "../src/types/stats.ts"
-import { initKv, getKv, KV_KEYS } from "../src/store/kv.ts"
-import { upsertChannel, setHealth } from "../src/store/channels.ts"
-import { updateSettings, type Settings } from "../src/store/settings.ts"
+import { closeKv, initKv, KV_KEYS } from "../src/store/kv.ts"
+import { setHealth, upsertChannel } from "../src/store/channels.ts"
+import { type Settings, updateSettings } from "../src/store/settings.ts"
 import { loadEnv } from "../src/config/env.ts"
+import { resolve } from "node:path"
 
 // ── Legacy shapes (read-only) ───────────────────────────────────────────────
 
@@ -55,20 +60,42 @@ export interface LegacyChannel {
 	updatedAt: number
 }
 
-interface LegacyState {
+// Legacy health, stored under ["health", id] (see heimdall/src/store/channels.ts).
+interface LegacyHealth {
 	channelId: string
 	status?: string
 	cooldownUntil?: number
+	consecutiveFailures?: number
+	lastSuccessAt?: number
+	lastFailureAt?: number
+	lastProbeAt?: number
+	lastError?: string
+}
+
+// Legacy check-in bookkeeping, stored under ["checkin", id] (see scheduler.ts).
+interface LegacyCheckin {
 	lastCheckinAt?: number
 }
 
+/**
+ * Legacy stat bucket, stored under ["stats","daily",date] and
+ * ["stats","model_daily",date,model] (see heimdall/src/store/stats.ts). These
+ * are already `StatsCounters`-shaped. Older `requestCount`/`inputTokens` field
+ * names are tolerated as a fallback for pre-refactor databases.
+ */
 interface LegacyDailyStats {
-	date: string
+	requests?: number
+	successes?: number
+	failures?: number
+	promptTokens?: number
+	completionTokens?: number
+	totalTokens?: number
+	// Pre-refactor fallbacks.
+	date?: string
 	requestCount?: number
 	hits?: number
 	inputTokens?: number
 	outputTokens?: number
-	totalTokens?: number
 	model?: string
 }
 
@@ -131,6 +158,7 @@ export function mapChannel(legacy: LegacyChannel): Channel {
 	return {
 		id: legacy.id,
 		name: legacy.name,
+		notes: legacy.notes,
 		enabled: legacy.enabled ?? true,
 		priority: legacy.priority ?? 0,
 		apiKey: legacy.apiKey ?? "",
@@ -165,9 +193,7 @@ export function mapSettings(legacy: LegacySettings): Partial<Settings> {
 			user: legacy.smtpUser,
 			pass: legacy.smtpPass,
 			from: legacy.smtpUser,
-			to: legacy.smtpTo
-				? legacy.smtpTo.split(",").map((s) => s.trim()).filter(Boolean)
-				: [],
+			to: legacy.smtpTo ? legacy.smtpTo.split(",").map((s) => s.trim()).filter(Boolean) : [],
 		}
 		: { enabled: false }
 	return {
@@ -190,29 +216,47 @@ export function mapHealthStatus(status: string | undefined): HealthStatus {
 }
 
 export function mapCounters(s: LegacyDailyStats): StatsCounters {
-	const requests = s.requestCount ?? s.hits ?? 0
-	const promptTokens = s.inputTokens ?? 0
-	const completionTokens = s.outputTokens ?? 0
+	const requests = s.requests ?? s.requestCount ?? s.hits ?? 0
+	const promptTokens = s.promptTokens ?? s.inputTokens ?? 0
+	const completionTokens = s.completionTokens ?? s.outputTokens ?? 0
+	// Newer heimdall already splits success/failure; only synthesize when the
+	// source predates that split (successes/failures absent).
+	const hasSplit = s.successes != null || s.failures != null
+	const successes = hasSplit ? s.successes ?? 0 : requests
+	const failures = hasSplit ? s.failures ?? 0 : 0
 	return {
 		requests,
-		// Legacy didn't split success/failure; treat recorded requests as successes.
-		successes: requests,
-		failures: 0,
+		successes,
+		failures,
 		promptTokens,
 		completionTokens,
 		totalTokens: s.totalTokens ?? promptTokens + completionTokens,
 	}
 }
 
+/** Map a legacy health record to the new `ChannelHealth`, preserving fields. */
+export function mapHealth(h: LegacyHealth): ChannelHealth {
+	return {
+		channelId: h.channelId,
+		status: mapHealthStatus(h.status),
+		consecutiveFailures: h.consecutiveFailures ?? 0,
+		cooldownUntil: h.cooldownUntil || undefined,
+		lastSuccessAt: h.lastSuccessAt,
+		lastFailureAt: h.lastFailureAt,
+		lastProbeAt: h.lastProbeAt,
+		lastError: h.lastError,
+	}
+}
+
 // ── Runner ──────────────────────────────────────────────────────────────────
 
-interface Args {
+export interface Args {
 	from: string
 	to?: string
 	dry: boolean
 }
 
-function parseArgs(argv: string[]): Args {
+export function parseArgs(argv: string[]): Args {
 	let from = ""
 	let to: string | undefined
 	let dry = false
@@ -221,10 +265,6 @@ function parseArgs(argv: string[]): Args {
 		if (a === "--from") from = argv[++i] ?? ""
 		else if (a === "--to") to = argv[++i]
 		else if (a === "--dry") dry = true
-	}
-	if (!from) {
-		const dir = Deno.env.get("DATA_DIR")?.trim() || "./data"
-		from = `${dir}/heimdall.db`
 	}
 	return { from, to, dry }
 }
@@ -235,81 +275,113 @@ async function listValues<T>(kv: Deno.Kv, prefix: Deno.KvKey): Promise<T[]> {
 	return out
 }
 
-async function migrate(args: Args): Promise<void> {
-	const legacy = await Deno.openKv(args.from)
+export async function migrate(args: Args): Promise<void> {
 	const toPath = args.to ?? loadEnv().kvPath
-	await initKv(toPath)
-	const kv = getKv()
-
-	const counts = { channels: 0, states: 0, dailyStats: 0, modelStats: 0, settings: 0 }
-
-	// Channels.
-	const channels = await listValues<LegacyChannel>(legacy, ["channels"])
-	for (const legacyCh of channels) {
-		if (!legacyCh?.id) continue
-		const mapped = mapChannel(legacyCh)
-		console.log(`channel ${mapped.id} (${mapped.name}): ${legacyCh.type} -> ${Object.keys(mapped.compat).join("+") || "none"}`)
-		if (!args.dry) await upsertChannel(mapped)
-		counts.channels++
+	if (!args.dry && resolve(args.from) === resolve(toPath)) {
+		throw new Error("migration source and target must be different files")
 	}
+	const legacy = await Deno.openKv(args.from)
+	let kv: Deno.Kv | null = null
+	try {
+		// A dry run must not create or mutate the destination database.
+		kv = args.dry ? null : await initKv(toPath)
 
-	// Per-channel state -> health + check-in bookkeeping.
-	const states = await listValues<LegacyState>(legacy, ["state"])
-	for (const st of states) {
-		if (!st?.channelId) continue
-		if (!args.dry) {
-			const health: ChannelHealth = {
-				channelId: st.channelId,
-				status: mapHealthStatus(st.status),
-				consecutiveFailures: 0,
-				cooldownUntil: st.cooldownUntil || undefined,
-			}
-			await setHealth(health)
-			if (st.lastCheckinAt && st.lastCheckinAt > 0) {
-				await kv.set(KV_KEYS.checkin(st.channelId), { lastCheckinAt: st.lastCheckinAt })
-			}
+		const counts = {
+			channels: 0,
+			health: 0,
+			checkins: 0,
+			dailyStats: 0,
+			modelStats: 0,
+			settings: 0,
 		}
-		counts.states++
-	}
 
-	// Daily stats.
-	for await (const entry of legacy.list<LegacyDailyStats>({ prefix: ["daily_stats"] })) {
-		const date = String(entry.key[1] ?? entry.value.date)
-		if (!date) continue
-		if (!args.dry) await kv.set(KV_KEYS.dailyStats(date), mapCounters(entry.value))
-		counts.dailyStats++
-	}
+		// Channels: ["channels", id].
+		const channels = await listValues<LegacyChannel>(legacy, KV_KEYS.channelPrefix())
+		for (const legacyCh of channels) {
+			if (!legacyCh?.id) continue
+			const mapped = mapChannel(legacyCh)
+			console.log(
+				`channel ${mapped.id} (${mapped.name}): ${legacyCh.type} -> ${
+					Object.keys(mapped.compat).join("+") || "none"
+				}`,
+			)
+			if (!args.dry) await upsertChannel(mapped)
+			counts.channels++
+		}
 
-	// Per-model daily stats.
-	for await (const entry of legacy.list<LegacyDailyStats>({ prefix: ["model_daily_stats"] })) {
-		const date = String(entry.key[1] ?? entry.value.date)
-		const model = String(entry.key[2] ?? entry.value.model ?? "unknown")
-		if (!date || !model) continue
-		if (!args.dry) await kv.set(KV_KEYS.modelDailyStats(date, model), mapCounters(entry.value))
-		counts.modelStats++
-	}
+		// Health: ["health", id]. Legacy stored the full ChannelHealth here, so
+		// status/cooldownUntil/consecutiveFailures/timestamps carry over intact.
+		for await (const entry of legacy.list<LegacyHealth>({ prefix: KV_KEYS.healthPrefix() })) {
+			// Skip any protocol-scoped sub-rows (["health", id, protocol]).
+			if (entry.key.length !== 2) continue
+			const channelId = String(entry.key[1] ?? entry.value.channelId ?? "")
+			if (!channelId) continue
+			if (!args.dry) await setHealth(mapHealth({ ...entry.value, channelId }))
+			counts.health++
+		}
 
-	// Settings.
-	const legacySettings = (await legacy.get<LegacySettings>(["settings"])).value
-	if (legacySettings) {
-		const mapped = mapSettings(legacySettings)
-		console.log(`settings: email=${mapped.email?.enabled ? "on" : "off"}, checkinHour=${mapped.checkinHour}`)
-		if (!args.dry) await updateSettings(mapped)
-		counts.settings = 1
-	}
+		// Check-in bookkeeping: ["checkin", id] -> { lastCheckinAt }.
+		for await (const entry of legacy.list<LegacyCheckin>({ prefix: KV_KEYS.checkinPrefix() })) {
+			const channelId = String(entry.key[1] ?? "")
+			const lastCheckinAt = entry.value?.lastCheckinAt
+			if (!channelId || !lastCheckinAt || lastCheckinAt <= 0) continue
+			if (!args.dry) await kv!.set(KV_KEYS.checkin(channelId), { lastCheckinAt })
+			counts.checkins++
+		}
 
-	legacy.close()
-	console.log(
-		`\n${args.dry ? "[dry-run] would migrate" : "migrated"}: ` +
-			`${counts.channels} channels, ${counts.states} states, ` +
-			`${counts.dailyStats} daily + ${counts.modelStats} model-daily stat buckets, ` +
-			`${counts.settings} settings record.`,
-	)
-	console.log(`source: ${args.from}  ->  target: ${toPath}`)
+		// Daily stats: ["stats", "daily", date].
+		for await (
+			const entry of legacy.list<LegacyDailyStats>({ prefix: KV_KEYS.dailyStatsPrefix() })
+		) {
+			const date = String(entry.key[2] ?? entry.value.date ?? "")
+			if (!date) continue
+			if (!args.dry) await kv!.set(KV_KEYS.dailyStats(date), mapCounters(entry.value))
+			counts.dailyStats++
+		}
+
+		// Per-model daily stats: ["stats", "model_daily", date, model].
+		for await (
+			const entry of legacy.list<LegacyDailyStats>({ prefix: ["stats", "model_daily"] })
+		) {
+			const date = String(entry.key[2] ?? entry.value.date ?? "")
+			const model = String(entry.key[3] ?? entry.value.model ?? "unknown")
+			if (!date || !model) continue
+			if (!args.dry) await kv!.set(KV_KEYS.modelDailyStats(date, model), mapCounters(entry.value))
+			counts.modelStats++
+		}
+
+		// Settings.
+		const legacySettings = (await legacy.get<LegacySettings>(["settings"])).value
+		if (legacySettings) {
+			const mapped = mapSettings(legacySettings)
+			console.log(
+				`settings: email=${
+					mapped.email?.enabled ? "on" : "off"
+				}, checkinHour=${mapped.checkinHour}`,
+			)
+			if (!args.dry) await updateSettings(mapped)
+			counts.settings = 1
+		}
+
+		console.log(
+			`\n${args.dry ? "[dry-run] would migrate" : "migrated"}: ` +
+				`${counts.channels} channels, ${counts.health} health, ${counts.checkins} check-ins, ` +
+				`${counts.dailyStats} daily + ${counts.modelStats} model-daily stat buckets, ` +
+				`${counts.settings} settings record.`,
+		)
+		console.log(`source: ${args.from}  ->  target: ${toPath}`)
+	} finally {
+		legacy.close()
+		if (kv) closeKv()
+	}
 }
 
 if (import.meta.main) {
 	const args = parseArgs(Deno.args)
+	if (!args.from) {
+		console.error("missing required --from <legacy-kv-path>")
+		Deno.exit(1)
+	}
 	try {
 		await Deno.stat(args.from)
 	} catch {

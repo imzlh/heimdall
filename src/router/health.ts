@@ -1,12 +1,15 @@
 import type { Channel } from "../types/channel.ts"
-import type { ChannelHealth, HealthStatus } from "../types/stats.ts"
+import type { ChannelHealth, HealthStatus, RateLimitSnapshot } from "../types/stats.ts"
+import type { WireProtocol } from "../types/protocol.ts"
 import {
+	COOLDOWN_JITTER_RATIO,
 	MAX_BACKOFF_MS,
 	NETWORK_ERROR_MS,
+	PROBE_INTERVAL_MS,
 	RATE_LIMIT_COOLDOWN_MS,
 	SERVICE_UNAVAILABLE_MS,
 } from "../config/constants.ts"
-import { getOrInitHealth, setHealth } from "../store/channels.ts"
+import { getKv, KV_KEYS } from "../store/kv.ts"
 
 /**
  * Channel health state machine.
@@ -35,6 +38,8 @@ export interface FailureInfo {
 	retryAfterMs?: number
 	/** Human-readable error for the admin UI. */
 	error?: string
+	/** Sanitized quota metadata observed on the failed response. */
+	rateLimit?: RateLimitSnapshot
 }
 
 /** Consecutive failures after which a channel is escalated to `dead`. */
@@ -78,6 +83,19 @@ export function backoffMs(base: number, failures: number): number {
 	return Math.min(exp, MAX_BACKOFF_MS)
 }
 
+/**
+ * Apply ± `COOLDOWN_JITTER_RATIO` random jitter around `ms` so channels sharing
+ * an upstream do not cool down and recover in lockstep (thundering herd). Only
+ * used for computed backoff, never for an authoritative Retry-After or an
+ * operator-configured fixed cooldown. `rng` is injectable for deterministic
+ * tests.
+ */
+export function jitteredMs(ms: number, rng: () => number = Math.random): number {
+	if (!(ms > 0) || COOLDOWN_JITTER_RATIO <= 0) return ms
+	const delta = ms * COOLDOWN_JITTER_RATIO * (rng() * 2 - 1)
+	return Math.max(0, Math.round(ms + delta))
+}
+
 /** Selection ordering: lower is preferred. `dead` is not selectable at all. */
 export function selectionTier(status: HealthStatus): number {
 	switch (status) {
@@ -110,10 +128,17 @@ export function isSelectable(health: ChannelHealth, now = Date.now()): boolean {
 	return h.status === "available" || h.status === "uncertain"
 }
 
-/** Is this channel eligible for a recovery probe right now? */
-export function isProbeEligible(health: ChannelHealth, now = Date.now()): boolean {
+/** Is this channel eligible for a recovery or stale-availability probe right now? */
+export function isProbeEligible(
+	health: ChannelHealth,
+	now = Date.now(),
+	availableMaxAgeMs = PROBE_INTERVAL_MS,
+): boolean {
 	if (health.status === "uncertain" || health.status === "dead") return true
 	if (health.status === "cooldown" && (health.cooldownUntil ?? 0) <= now) return true
+	if (health.status === "available") {
+		return health.lastProbeAt === undefined || now - health.lastProbeAt >= availableMaxAgeMs
+	}
 	return false
 }
 
@@ -124,37 +149,48 @@ export function isProbeEligible(health: ChannelHealth, now = Date.now()): boolea
 interface TransitionOpts {
 	/** Mark this as the result of a probe (updates `lastProbeAt`). */
 	probe?: boolean
+	/** Scope a live transition to the actual upstream protocol used by a route. */
+	protocol?: WireProtocol
+	/** Sanitized quota metadata observed on a successful response. */
+	rateLimit?: RateLimitSnapshot
 }
 
-export async function recordSuccess(
+function initialHealth(id: string): ChannelHealth {
+	return { channelId: id, status: "available", consecutiveFailures: 0 }
+}
+
+/** Pure success transition shared by ordinary traffic and atomic probe commits. */
+export function healthAfterSuccess(
 	id: string,
+	prior: ChannelHealth | null,
 	opts: TransitionOpts = {},
-): Promise<ChannelHealth> {
-	const prior = await getOrInitHealth(id)
-	const now = Date.now()
-	const next: ChannelHealth = {
-		...prior,
+	now = Date.now(),
+): ChannelHealth {
+	const current = prior ?? initialHealth(id)
+	return {
+		...current,
 		status: "available",
 		consecutiveFailures: 0,
 		cooldownUntil: undefined,
 		lastSuccessAt: now,
 		lastError: undefined,
-		lastProbeAt: opts.probe ? now : prior.lastProbeAt,
+		lastProbeAt: opts.probe ? now : current.lastProbeAt,
+		rateLimit: opts.rateLimit ?? current.rateLimit,
 	}
-	await setHealth(next)
-	return next
 }
 
-export async function recordFailure(
+/** Pure failure transition shared by ordinary traffic and atomic probe commits. */
+export function healthAfterFailure(
 	channel: Channel,
+	prior: ChannelHealth | null,
 	info: FailureInfo,
 	opts: TransitionOpts = {},
-): Promise<ChannelHealth> {
-	const prior = await getOrInitHealth(channel.id)
-	const now = Date.now()
-	const failures = prior.consecutiveFailures + 1
+	now = Date.now(),
+	rng: () => number = Math.random,
+): ChannelHealth {
+	const current = prior ?? initialHealth(channel.id)
 	const { kind, dead } = classifyFailure(info, channel.treat401AsCooldown === true)
-
+	const failures = current.consecutiveFailures + 1
 	let status: HealthStatus
 	let cooldownUntil: number | undefined
 	if (dead || failures >= DEAD_ESCALATION_THRESHOLD) {
@@ -165,20 +201,154 @@ export async function recordFailure(
 		const fixed = channel.cooldownMs !== undefined && channel.cooldownMs >= 0
 			? channel.cooldownMs
 			: undefined
-		const ms = info.retryAfterMs ??
-			(fixed !== undefined ? fixed : backoffMs(baseCooldownMs(kind), failures))
+		const retryAfterMs = info.retryAfterMs !== undefined && Number.isFinite(info.retryAfterMs)
+			? Math.max(0, Math.min(info.retryAfterMs, MAX_BACKOFF_MS))
+			: undefined
+		// Retry-After and operator-configured fixed cooldowns are authoritative;
+		// only the computed backoff gets jitter to avoid synchronized recovery.
+		const ms = retryAfterMs ??
+			(fixed !== undefined ? fixed : jitteredMs(backoffMs(baseCooldownMs(kind), failures), rng))
 		cooldownUntil = now + ms
 	}
-
-	const next: ChannelHealth = {
-		...prior,
+	return {
+		...current,
 		status,
 		consecutiveFailures: failures,
 		cooldownUntil,
 		lastFailureAt: now,
-		lastError: info.error ?? (info.status !== undefined ? `HTTP ${info.status}` : "network error"),
-		lastProbeAt: opts.probe ? now : prior.lastProbeAt,
+		lastError: info.error ??
+			(info.status !== undefined ? `HTTP ${info.status}` : "network error"),
+		lastProbeAt: opts.probe ? now : current.lastProbeAt,
+		rateLimit: info.rateLimit ?? current.rateLimit,
 	}
-	await setHealth(next)
-	return next
+}
+
+async function updateHealth(
+	id: string,
+	transition: (prior: ChannelHealth) => ChannelHealth,
+	channel?: Channel,
+): Promise<ChannelHealth> {
+	const kv = getKv()
+	for (let attempt = 0; attempt < 8; attempt++) {
+		const channelEntry = channel ? await kv.get<Channel>(KV_KEYS.channel(id)) : null
+		if (channel && channelEntry) {
+			if (!channelEntry.value) return initialHealth(id)
+			if (JSON.stringify(channelEntry.value) !== JSON.stringify(channel)) {
+				return (await kv.get<ChannelHealth>(KV_KEYS.health(id))).value ?? initialHealth(id)
+			}
+		}
+		const entry = await kv.get<ChannelHealth>(KV_KEYS.health(id))
+		const next = transition(entry.value ?? initialHealth(id))
+		let atomic = kv.atomic().check(entry)
+		if (channelEntry) atomic = atomic.check(channelEntry)
+		const result = await atomic.set(KV_KEYS.health(id), next).commit()
+		if (result.ok) return next
+	}
+	throw new Error(`health update contention for channel ${id}`)
+}
+
+export function healthProtocols(channel: Channel): WireProtocol[] {
+	const protocols: WireProtocol[] = []
+	for (const protocol of ["openai", "anthropic"] as const) {
+		const compat = channel.compat[protocol]
+		if (compat?.level !== "none" && compat?.baseUrl?.trim()) protocols.push(protocol)
+	}
+	return protocols
+}
+
+/** Pick the best usable protocol state for the channel-level admin/scheduler row. */
+export function aggregateProtocolHealth(
+	id: string,
+	states: readonly ChannelHealth[],
+): ChannelHealth {
+	if (states.length === 0) return initialHealth(id)
+	const best = [...states].sort((a, b) => {
+		const tier = selectionTier(a.status) - selectionTier(b.status)
+		if (tier !== 0) return tier
+		return (a.cooldownUntil ?? Number.POSITIVE_INFINITY) -
+			(b.cooldownUntil ?? Number.POSITIVE_INFINITY)
+	})[0]
+	return { ...best, channelId: id }
+}
+
+async function updateProtocolHealth(
+	channel: Channel,
+	protocol: WireProtocol,
+	transition: (prior: ChannelHealth) => ChannelHealth,
+): Promise<ChannelHealth> {
+	const kv = getKv()
+	const protocols = healthProtocols(channel)
+	if (!protocols.includes(protocol)) protocols.push(protocol)
+
+	for (let attempt = 0; attempt < 8; attempt++) {
+		const channelEntry = await kv.get<Channel>(KV_KEYS.channel(channel.id))
+		if (!channelEntry.value) return initialHealth(channel.id)
+		if (JSON.stringify(channelEntry.value) !== JSON.stringify(channel)) {
+			return (await kv.get<ChannelHealth>(KV_KEYS.health(channel.id))).value ??
+				initialHealth(channel.id)
+		}
+		const [aggregateEntry, ...protocolEntries] = await Promise.all([
+			kv.get<ChannelHealth>(KV_KEYS.health(channel.id)),
+			...protocols.map((item) => kv.get<ChannelHealth>(KV_KEYS.protocolHealth(channel.id, item))),
+		])
+		const states = protocolEntries.map((entry, index) => {
+			const item = protocols[index]
+			const prior = entry.value ?? aggregateEntry.value ?? initialHealth(channel.id)
+			return item === protocol ? transition(prior) : prior
+		})
+		const next = states[protocols.indexOf(protocol)]
+		const aggregate = aggregateProtocolHealth(channel.id, states)
+
+		let atomic = kv.atomic().check(aggregateEntry)
+		atomic = atomic.check(channelEntry)
+		for (const entry of protocolEntries) atomic = atomic.check(entry)
+		for (let index = 0; index < protocols.length; index++) {
+			atomic = atomic.set(
+				KV_KEYS.protocolHealth(channel.id, protocols[index]),
+				states[index],
+			)
+		}
+		const result = await atomic.set(KV_KEYS.health(channel.id), aggregate).commit()
+		if (result.ok) return next
+	}
+	throw new Error(`protocol health update contention for channel ${channel.id}`)
+}
+
+export async function recordSuccess(
+	channel: Channel,
+	opts: TransitionOpts = {},
+): Promise<ChannelHealth> {
+	const now = Date.now()
+	if (opts.protocol) {
+		return updateProtocolHealth(
+			channel,
+			opts.protocol,
+			(prior) => healthAfterSuccess(channel.id, prior, opts, now),
+		)
+	}
+	return updateHealth(
+		channel.id,
+		(prior) => healthAfterSuccess(channel.id, prior, opts, now),
+		channel,
+	)
+}
+
+export async function recordFailure(
+	channel: Channel,
+	info: FailureInfo,
+	opts: TransitionOpts = {},
+): Promise<ChannelHealth> {
+	const now = Date.now()
+	if (opts.protocol) {
+		return updateProtocolHealth(
+			channel,
+			opts.protocol,
+			(prior) => healthAfterFailure(channel, prior, info, opts, now),
+		)
+	}
+	return updateHealth(
+		channel.id,
+		(prior) => healthAfterFailure(channel, prior, info, opts, now),
+		channel,
+	)
 }

@@ -1,6 +1,7 @@
-import { Hono } from "jsr:@hono/hono"
+import { Hono } from "hono"
 import type { Settings } from "../../store/settings.ts"
 import { getSettings, updateSettings } from "../../store/settings.ts"
+import { newProxyApiKey } from "../../util/id.ts"
 
 /**
  * Global settings endpoints. The SMTP password is a secret: it is redacted on
@@ -11,6 +12,53 @@ import { getSettings, updateSettings } from "../../store/settings.ts"
 
 const PASS_MASK = "••••••••"
 const KEY_MASK = "••••••••"
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value)
+}
+
+function settingsInputError(value: unknown): string | null {
+	if (!isRecord(value)) return "body must be a JSON object"
+	if (value.email !== undefined) {
+		if (!isRecord(value.email)) return "email must be an object"
+		if (typeof value.email.enabled !== "boolean") return "email.enabled must be a boolean"
+		for (const key of ["host", "user", "pass", "from"] as const) {
+			if (value.email[key] !== undefined && typeof value.email[key] !== "string") {
+				return `email.${key} must be a string`
+			}
+		}
+		if (
+			value.email.port !== undefined &&
+			(!Number.isInteger(value.email.port) || Number(value.email.port) < 1 ||
+				Number(value.email.port) > 65_535)
+		) return "email.port must be an integer between 1 and 65535"
+		if (value.email.secure !== undefined && typeof value.email.secure !== "boolean") {
+			return "email.secure must be a boolean"
+		}
+		if (
+			value.email.to !== undefined &&
+			(!Array.isArray(value.email.to) || value.email.to.some((entry) => typeof entry !== "string"))
+		) return "email.to must be an array of strings"
+	}
+	if (
+		value.defaultCooldownMs !== undefined &&
+		(!Number.isInteger(value.defaultCooldownMs) || Number(value.defaultCooldownMs) < 0)
+	) return "defaultCooldownMs must be a non-negative integer"
+	return null
+}
+
+function invalidInteger(
+	patch: Partial<Settings>,
+	key: "checkinHour" | "rateLimitPerMin" | "logMaxMb",
+	min: number,
+	max: number,
+): string | null {
+	const value = patch[key]
+	if (value === undefined) return null
+	return Number.isInteger(value) && value >= min && value <= max
+		? null
+		: `${key} must be an integer between ${min} and ${max}`
+}
 
 function redact(settings: Settings): Settings {
 	const out: Settings = {
@@ -30,22 +78,69 @@ export function createSettingsApp(): Hono {
 		return c.json({ settings: redact(await getSettings()) })
 	})
 
+	app.post("/proxy-key/regenerate", async (c) => {
+		const proxyApiKey = newProxyApiKey()
+		const updated = await updateSettings({ proxyApiKey })
+		return c.json({ proxyApiKey, settings: redact(updated) })
+	})
+
 	app.put("/", async (c) => {
-		const patch = await c.req.json<Partial<Settings>>().catch(() => null)
-		if (!patch) return c.json({ error: { message: "invalid JSON body", type: "invalid_request_error" } }, 400)
+		const raw = await c.req.json<unknown>().catch(() => null)
+		const inputError = settingsInputError(raw)
+		if (inputError) {
+			return c.json({ error: { message: inputError, type: "invalid_request_error" } }, 400)
+		}
+		const patch = raw as Partial<Settings>
+		for (
+			const error of [
+				invalidInteger(patch, "checkinHour", 0, 23),
+				invalidInteger(patch, "rateLimitPerMin", 0, 10_000),
+				invalidInteger(patch, "logMaxMb", 1, 500),
+			]
+		) {
+			if (error) {
+				return c.json({ error: { message: error, type: "invalid_request_error" } }, 400)
+			}
+		}
+		if (
+			patch.checkinSchedulerEnabled !== undefined &&
+			typeof patch.checkinSchedulerEnabled !== "boolean"
+		) {
+			return c.json({
+				error: {
+					message: "checkinSchedulerEnabled must be a boolean",
+					type: "invalid_request_error",
+				},
+			}, 400)
+		}
+		if (
+			Object.hasOwn(patch, "proxyApiKey") && patch.proxyApiKey !== undefined &&
+			typeof patch.proxyApiKey !== "string"
+		) {
+			return c.json({
+				error: { message: "proxyApiKey must be a string", type: "invalid_request_error" },
+			}, 400)
+		}
 
 		const current = await getSettings()
 
-		// Preserve the stored SMTP password when the client sends a masked/empty one.
+		// Disabling mail clears its stored credentials. Otherwise preserve the SMTP
+		// password when the client sends the redacted mask or leaves it empty.
 		if (patch.email) {
-			const incomingPass = patch.email.pass
-			if (!incomingPass || incomingPass === PASS_MASK) {
-				patch.email = { ...patch.email, pass: current.email?.pass }
+			if (!patch.email.enabled) {
+				patch.email = { enabled: false }
+			} else {
+				const incomingPass = patch.email.pass
+				if (!incomingPass || incomingPass === PASS_MASK) {
+					patch.email = { ...patch.email, pass: current.email?.pass }
+				}
 			}
 		}
 
 		// Never let a masked/empty proxy key overwrite the real one.
-		if (patch.proxyApiKey === undefined || patch.proxyApiKey === KEY_MASK || patch.proxyApiKey === "") {
+		if (
+			patch.proxyApiKey === undefined || patch.proxyApiKey === KEY_MASK || patch.proxyApiKey === ""
+		) {
 			delete patch.proxyApiKey
 		}
 

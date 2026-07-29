@@ -1,11 +1,6 @@
-import { assertEquals } from "jsr:@std/assert"
+import { assertEquals } from "@std/assert"
 import { setKvForTesting } from "./kv.ts"
-import {
-	getDailyStats,
-	getModelStatsForDate,
-	getRangeTotals,
-	recordStat,
-} from "./stats.ts"
+import { getDailyStats, getModelStatsForDate, getRangeTotals, recordStat } from "./stats.ts"
 
 async function freshKv(): Promise<Deno.Kv> {
 	const kv = await Deno.openKv(":memory:")
@@ -17,7 +12,12 @@ Deno.test("recordStat: accumulates daily + per-model counters", async () => {
 	const kv = await freshKv()
 	const date = "2026-06-12"
 	await recordStat("gpt-4o", { requests: 1 }, date)
-	await recordStat("gpt-4o", { successes: 1, promptTokens: 10, completionTokens: 5, totalTokens: 15 }, date)
+	await recordStat("gpt-4o", {
+		successes: 1,
+		promptTokens: 10,
+		completionTokens: 5,
+		totalTokens: 15,
+	}, date)
 	await recordStat("claude-3", { requests: 1, failures: 1 }, date)
 
 	const daily = await getDailyStats(date)

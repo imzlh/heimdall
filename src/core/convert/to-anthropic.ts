@@ -8,11 +8,11 @@ import type {
 	OAIChatRequest,
 	OAIChatResponse,
 	OAIContentPart,
-	OAIMessage,
 	OAITool,
 	OAIToolChoice,
 } from "./types.ts"
 import {
+	copyPassthroughFields,
 	DEFAULT_MAX_TOKENS,
 	genId,
 	oaiContentToText,
@@ -135,11 +135,16 @@ export function openAIRequestToAnthropic(
 	if (req.top_p !== undefined) out.top_p = req.top_p
 	if (req.stop !== undefined) out.stop_sequences = Array.isArray(req.stop) ? req.stop : [req.stop]
 	if (req.stream !== undefined) out.stream = req.stream
-	if (req.tools) out.tools = oaiToolsToAnthropic(req.tools)
+	// Anthropic has no explicit `none`: omitting only tool_choice would leave its
+	// default `auto` behavior active, so omit the tool definitions as well.
+	if (req.tools && req.tool_choice !== "none") out.tools = oaiToolsToAnthropic(req.tools)
 	if (req.tool_choice) {
 		const tc = oaiToolChoiceToAnthropic(req.tool_choice)
 		if (tc) out.tool_choice = tc
 	}
+	// Forward generic sampling/control fields (response_format, seed, …) that the
+	// field-by-field mapping above would otherwise silently discard.
+	copyPassthroughFields(req, out)
 	return out
 }
 

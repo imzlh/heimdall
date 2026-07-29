@@ -1,0 +1,260 @@
+import { assertEquals } from "@std/assert"
+
+interface AdminUiAdapters {
+	adaptChannel(channel: Record<string, unknown>): Record<string, unknown>
+	adaptCheckinResult(response: Record<string, unknown>): { success: boolean; message: string }
+	formatBalanceInfo(balance: Record<string, unknown>): string
+	channelDataRequiresApiKey(channel: Record<string, unknown>): boolean
+	flattenSettings(settings: Record<string, unknown>): Record<string, unknown>
+	buildSettingsBody(settings: Record<string, unknown>): Record<string, unknown>
+	buildChannelBody(
+		data: Record<string, unknown>,
+		mappingRows: Array<{ source: string; target: string }>,
+	): Record<string, unknown>
+	runIndependentLoads(
+		loads: Array<{ label: string; run: () => Promise<unknown> }>,
+	): Promise<Array<{ label: string; error: unknown }>>
+}
+
+async function loadAdapters(): Promise<AdminUiAdapters> {
+	const source = await Deno.readTextFile(new URL("../../../ui/app.js", import.meta.url))
+	const load = new Function(`
+		const formatCooldownDuration = () => ""
+		const mappingRowsToObject = (rows) => Object.fromEntries(
+			rows.filter((row) => row.source && row.target).map((row) => [row.source, row.target]),
+		)
+		${source}
+			return {
+				adaptChannel,
+				adaptCheckinResult,
+					formatBalanceInfo,
+					channelDataRequiresApiKey,
+				flattenSettings,
+					buildSettingsBody,
+					buildChannelBody,
+					runIndependentLoads,
+				}
+	`)
+	return load() as AdminUiAdapters
+}
+
+Deno.test("admin UI preserves masked channel keys and sends trimmed notes", async () => {
+	const { adaptChannel, buildChannelBody } = await loadAdapters()
+	const channel = adaptChannel({
+		id: "c1",
+		name: "Example",
+		notes: "existing note",
+		enabled: true,
+		priority: 50,
+		hasApiKey: true,
+		apiKeyMasked: "masked-secret",
+		compat: { openai: { baseUrl: "https://example.com", models: ["m"] } },
+	})
+
+	assertEquals(channel.apiKey, "masked-secret")
+	assertEquals(channel.notes, "existing note")
+
+	const body = buildChannelBody({ ...channel, notes: "  updated note  " }, [])
+	assertEquals(body.apiKey, "masked-secret")
+	assertEquals(body.notes, "updated note")
+
+	const cleared = buildChannelBody({
+		...channel,
+		notes: "  ",
+		cooldownDuration: "",
+		pluginId: "",
+		pluginExtra: {},
+	}, [])
+	assertEquals(cleared.notes, "")
+	assertEquals(cleared.cooldownMs, null)
+	assertEquals(cleared.pluginId, "")
+	assertEquals(cleared.pluginExtra, {})
+})
+
+Deno.test("admin UI preserves hidden protocol transport configuration", async () => {
+	const { adaptChannel, buildChannelBody } = await loadAdapters()
+	const transport = {
+		style: "azure",
+		apiVersion: "2025-04-01-preview",
+		streamFormat: "sse-single-line",
+		auth: { mode: "api-key" },
+	}
+	const channel = adaptChannel({
+		name: "Azure",
+		enabled: true,
+		priority: 1,
+		apiKeyMasked: "masked-secret",
+		compat: {
+			openai: {
+				baseUrl: "https://resource.openai.azure.com",
+				models: ["prod-gpt"],
+				transport,
+			},
+		},
+		modelMap: { "gpt-4o": "prod-gpt" },
+	})
+	const body = buildChannelBody(channel, [{ source: "gpt-4o", target: "prod-gpt" }])
+	assertEquals(
+		(body.compat as { openai: { transport: unknown } }).openai.transport,
+		transport,
+	)
+})
+
+Deno.test("admin UI permits an empty key only for all-none protocol auth", async () => {
+	const { channelDataRequiresApiKey } = await loadAdapters()
+	assertEquals(
+		channelDataRequiresApiKey({
+			type: "openai",
+			openaiTransport: { auth: { mode: "none" } },
+		}),
+		false,
+	)
+	assertEquals(
+		channelDataRequiresApiKey({
+			type: "openai+claude",
+			openaiTransport: { auth: { mode: "none" } },
+			anthropicTransport: { auth: { mode: "x-api-key" } },
+		}),
+		true,
+	)
+})
+
+Deno.test("admin UI preserves disabled compat siblings without treating them as active", async () => {
+	const { adaptChannel, buildChannelBody, channelDataRequiresApiKey } = await loadAdapters()
+	const disabledOpenAI = {
+		baseUrl: "https://disabled-openai.example/v1",
+		level: "none",
+		models: ["legacy-openai"],
+		transport: { auth: { mode: "api-key" }, style: "openai" },
+	}
+	const anthropic = adaptChannel({
+		name: "Anthropic only",
+		enabled: true,
+		priority: 1,
+		compat: {
+			openai: disabledOpenAI,
+			anthropic: {
+				baseUrl: "https://anthropic.example/v1",
+				level: "full",
+				models: ["claude-active"],
+				transport: { auth: { mode: "none" } },
+			},
+		},
+	})
+	assertEquals(anthropic.type, "claude")
+	assertEquals(anthropic.baseUrl, "https://anthropic.example/v1")
+	assertEquals(anthropic.manualModels, ["claude-active"])
+	assertEquals(channelDataRequiresApiKey(anthropic), false)
+	const anthropicBody = buildChannelBody(anthropic, [])
+	assertEquals(
+		(anthropicBody.compat as { openai: unknown }).openai,
+		disabledOpenAI,
+	)
+
+	const disabledAnthropic = {
+		baseUrl: "https://disabled-anthropic.example/v1",
+		level: "none",
+		models: ["legacy-anthropic"],
+		transport: { auth: { mode: "x-api-key" } },
+	}
+	const openai = adaptChannel({
+		name: "OpenAI only",
+		enabled: true,
+		priority: 1,
+		compat: {
+			openai: {
+				baseUrl: "https://openai.example/v1",
+				level: "full",
+				models: ["openai-active"],
+				transport: { auth: { mode: "none" } },
+			},
+			anthropic: disabledAnthropic,
+		},
+	})
+	assertEquals(openai.type, "openai")
+	assertEquals(openai.baseUrl, "https://openai.example/v1")
+	assertEquals(openai.manualModels, ["openai-active"])
+	assertEquals(channelDataRequiresApiKey(openai), false)
+	const openaiBody = buildChannelBody(openai, [])
+	assertEquals(
+		(openaiBody.compat as { anthropic: unknown }).anthropic,
+		disabledAnthropic,
+	)
+})
+
+Deno.test("admin UI formats structured plugin results", async () => {
+	const { adaptCheckinResult, formatBalanceInfo } = await loadAdapters()
+	assertEquals(
+		adaptCheckinResult({ result: { success: false, message: "already checked in" } }),
+		{ success: false, message: "already checked in" },
+	)
+	assertEquals(
+		adaptCheckinResult({ result: { success: true, message: "ok", reward: 5 } }),
+		{ success: true, message: "ok · 奖励 5" },
+	)
+	assertEquals(
+		formatBalanceInfo({ remaining: 3.5, total: 10, unit: "USD", summary: "$3.50 / $10.00" }),
+		"$3.50 / $10.00",
+	)
+})
+
+Deno.test("admin UI channel state retains the serialized check-in time", async () => {
+	const source = await Deno.readTextFile(new URL("../../../ui/app.js", import.meta.url))
+	assertEquals(source.includes("ch.lastCheckinAt ?? state.lastCheckinAt"), true)
+	assertEquals(source.includes("lastCheckinAt: r.lastCheckinAt"), true)
+})
+
+Deno.test("admin UI renders plugin password fields as password controls", async () => {
+	const source = await Deno.readTextFile(new URL("../../../ui/index.html", import.meta.url))
+	assertEquals(source.includes("f.type === 'password' ? 'password'"), true)
+	assertEquals(source.includes("f.secret ? 'password'"), false)
+	assertEquals(source.includes("f.type === 'select'"), true)
+	assertEquals(source.includes("f.type === 'boolean'"), true)
+})
+
+Deno.test("admin UI round-trips scheduler/runtime settings and can disable email", async () => {
+	const { flattenSettings, buildSettingsBody } = await loadAdapters()
+	const form = flattenSettings({
+		email: { enabled: true, host: "smtp.example.com", port: 465, user: "u", pass: "masked" },
+		checkinSchedulerEnabled: true,
+		checkinHour: 19,
+		rateLimitPerMin: 321,
+		logMaxMb: 64,
+	})
+	assertEquals(form.checkinCron, "0 19 * * *")
+	assertEquals(form.proxyRateLimit, 321)
+	assertEquals(form.logMaxMb, 64)
+
+	const enabled = buildSettingsBody(form)
+	assertEquals(enabled.checkinSchedulerEnabled, true)
+	assertEquals(enabled.checkinHour, 19)
+	assertEquals(enabled.rateLimitPerMin, 321)
+	assertEquals(enabled.logMaxMb, 64)
+
+	const disabled = buildSettingsBody({
+		...form,
+		smtpHost: "",
+		smtpUser: "",
+		checkinCron: "",
+	})
+	assertEquals(disabled.email, { enabled: false })
+	assertEquals(disabled.checkinSchedulerEnabled, false)
+})
+
+Deno.test("admin UI initial loads are isolated from sibling failures", async () => {
+	const { runIndependentLoads } = await loadAdapters()
+	const completed: string[] = []
+	const failures = await runIndependentLoads([
+		{ label: "渠道", run: () => Promise.reject(new Error("unavailable")) },
+		{
+			label: "设置",
+			run: () => {
+				completed.push("设置")
+				return Promise.resolve()
+			},
+		},
+	])
+
+	assertEquals(completed, ["设置"])
+	assertEquals(failures.map((failure) => failure.label), ["渠道"])
+})

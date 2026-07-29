@@ -1,11 +1,12 @@
 import type { Channel } from "../../types/channel.ts"
 import type { WireProtocol } from "../../types/protocol.ts"
 import type { ChannelCapabilities } from "../../types/capability.ts"
-import { MODELS_CACHE_TTL_MS } from "../../config/constants.ts"
+import { MODELS_CACHE_TTL_MS, PROXY_CONTROL_PLANE_TIMEOUT_MS } from "../../config/constants.ts"
 import { listChannels } from "../../store/channels.ts"
 import { listCapabilities } from "../../store/capabilities.ts"
-import { effectiveModels } from "../compat.ts"
+import { effectiveModels, mapRequestedModel } from "../compat.ts"
 import { TtlCache } from "./cache.ts"
+import { normalizeModelId } from "./normalize.ts"
 
 /**
  * Model discovery / catalog aggregation.
@@ -25,11 +26,24 @@ export function channelModels(
 	channel: Channel,
 	caps: ChannelCapabilities | undefined,
 ): string[] {
-	const set = new Set<string>()
+	const upstreamModels = new Set<string>()
 	for (const protocol of PROTOCOLS) {
-		for (const model of effectiveModels(channel, protocol, caps)) set.add(model)
+		for (const raw of effectiveModels(channel, protocol, caps)) {
+			const model = normalizeModelId(raw)
+			if (model) upstreamModels.add(model)
+		}
 	}
-	return [...set]
+
+	// The catalog contains client-visible ids. Include configured aliases only
+	// when their one-step mapping points at a model this channel can actually
+	// serve; omit dangling aliases and model ids shadowed by an invalid mapping.
+	const requestedModels = new Set([
+		...upstreamModels,
+		...Object.keys(channel.modelMap ?? {}).flatMap((model) => normalizeModelId(model) ?? []),
+	])
+	return [...requestedModels].filter((model) =>
+		upstreamModels.has(mapRequestedModel(channel, model))
+	)
 }
 
 export interface ModelCatalog {
@@ -40,7 +54,14 @@ export interface ModelCatalog {
 }
 
 async function buildCatalog(): Promise<ModelCatalog> {
-	const [channels, capsMap] = await Promise.all([listChannels(), listCapabilities()])
+	const [channelsResult, capabilitiesResult] = await Promise.allSettled([
+		listChannels(),
+		listCapabilities(),
+	])
+	if (channelsResult.status === "rejected") throw channelsResult.reason
+	if (capabilitiesResult.status === "rejected") throw capabilitiesResult.reason
+	const channels = channelsResult.value
+	const capsMap = capabilitiesResult.value
 	const pub = new Set<string>()
 	const adm = new Set<string>()
 	for (const channel of channels) {
@@ -54,7 +75,11 @@ async function buildCatalog(): Promise<ModelCatalog> {
 	return { public: [...pub].sort(), admin: [...adm].sort() }
 }
 
-const catalog = new TtlCache<ModelCatalog>(buildCatalog, MODELS_CACHE_TTL_MS)
+const catalog = new TtlCache<ModelCatalog>(
+	buildCatalog,
+	MODELS_CACHE_TTL_MS,
+	PROXY_CONTROL_PLANE_TIMEOUT_MS,
+)
 
 export function getModelCatalog(): Promise<ModelCatalog> {
 	return catalog.get()

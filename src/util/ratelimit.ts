@@ -24,7 +24,7 @@ export function checkRateLimit(key: string, limit: number): boolean {
 	return true
 }
 
-let sweeper: number | undefined
+let sweeper: ReturnType<typeof setInterval> | undefined
 
 /** Start the idle-key sweeper. Returns a stop function. Safe to call once. */
 export function startRateLimitSweeper(): () => void {

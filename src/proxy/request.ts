@@ -1,5 +1,6 @@
 import type { Channel } from "../types/channel.ts"
 import type { EndpointKind } from "../types/protocol.ts"
+import { mapRequestedModel } from "../core/compat.ts"
 import { extractModel } from "./model.ts"
 
 /**
@@ -79,5 +80,5 @@ export function parseInbound(raw: RawRequest): InboundRequest | null {
 
 /** Apply a channel's model alias map (requested id -> upstream id). */
 export function mapModel(channel: Channel, model: string): string {
-	return channel.modelMap?.[model] ?? model
+	return mapRequestedModel(channel, model)
 }

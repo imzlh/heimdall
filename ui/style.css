@@ -85,7 +85,9 @@ h3 {
     gap: 8px;
     padding: 0 28px;
     height: 60px;
-    background: rgba(var(--surface), 0.7);
+    /* 原为 rgba(var(--surface), 0.7)：--surface 是十六进制色值，
+       不能作为 rgba() 的通道参数，整条声明无效。改用现成的令牌。 */
+    background: var(--sidebar-bg);
     border-bottom: 1px solid var(--border);
     position: sticky;
     top: 0;
@@ -162,25 +164,25 @@ a.nav-btn {
     align-items: center;
 }
 
-.theme-toggle-btn {
-    background: transparent;
-    border: 1px solid var(--border);
-    color: var(--text-secondary);
-    cursor: pointer;
-    width: 36px;
-    height: 36px;
-    border-radius: var(--radius-sm);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    transition: all 0.2s ease;
-    flex-shrink: 0;
-    margin-left: auto;
+/* 主题切换（.theme-switch/.theme-option）的骨架与焦点环都在 refresh.css，
+   此处不再重复定义，避免出现被覆盖的死规则。 */
+
+/* ── Focus Visibility ────────────────────────────────────────────────────── */
+
+/* refresh.css 已给 button/a/input/select/textarea 提供统一的 :focus-visible
+   焦点环（2px accent + 2px offset），此处只补它选择器覆盖不到的两类情况，
+   刻意沿用同样的颜色与粗细，避免出现两种风格的焦点环。 */
+
+/* 1) 非上述标签但带 tabindex 的元素，例如可排序表头 <th tabindex="0"> */
+[tabindex]:not([tabindex="-1"]):focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
 }
-.theme-toggle-btn:hover {
-    color: var(--text);
-    background: var(--surface-hover);
-    border-color: var(--text-muted);
+
+/* 2) 位于 overflow 容器边缘、外扩环会被裁掉的控件，改为内描边 */
+.table-actions .icon-btn:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
 }
 
 /* ── Dashboard Cards Grid ────────────────────────────────────────────────── */
@@ -211,24 +213,31 @@ a.nav-btn {
     box-shadow: 0 12px 24px rgba(0, 0, 0, 0.05);
 }
 
-.card-ok {
+/* 状态除颜色外再叠加边框线型差异（实线/虚线/点线/双线），
+   色盲用户不必依赖色相即可区分。用两段类选择器 (0,2,0) 胜过
+   refresh.css 的 `.card { border: 0 }` 与 `.mobile-channel-card { border: ... }`。 */
+.card.card-ok,
+.mobile-channel-card.card-ok {
     border-left: 4px solid var(--ok);
 }
-.card-cooldown {
-    border-left: 4px solid var(--warn);
+.card.card-cooldown,
+.mobile-channel-card.card-cooldown {
+    border-left: 4px dashed var(--warn);
 }
-.card-backoff {
-    border-left: 4px solid var(--accent);
-    opacity: 0.9;
+.card.card-backoff,
+.mobile-channel-card.card-backoff {
+    border-left: 4px dotted var(--accent);
 }
-.card-dead {
-    border-left: 4px solid var(--danger);
-    opacity: 0.8;
+.card.card-dead,
+.mobile-channel-card.card-dead {
+    border-left: 4px double var(--danger);
 }
-.card-disabled {
-    border-left: 4px solid var(--text-muted);
-    opacity: 0.6;
+.card.card-disabled,
+.mobile-channel-card.card-disabled {
+    border-left: 4px dashed var(--text-muted);
 }
+/* 停用/死源不再整卡降透明度：会把正文压到 4.5:1 以下。
+   状态已由边框线型 + 卡内状态文字表达。 */
 
 .card-header {
     display: flex;
@@ -241,9 +250,11 @@ a.nav-btn {
     color: var(--text);
 }
 .card-meta {
-    color: var(--text-muted);
+    color: var(--text-secondary);
     font-size: 12.5px;
     line-height: 1.45;
+    /* 备注里常有长 URL/长模型名，必须允许任意位置断行 */
+    overflow-wrap: anywhere;
 }
 .card-stats {
     display: flex;
@@ -272,28 +283,6 @@ a.nav-btn {
     background: rgba(245, 158, 11, 0.08);
 }
 
-.mini-usage {
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-    margin-top: 2px;
-}
-.mini-usage-bar {
-    height: 6px;
-    background: var(--surface-2);
-    border-radius: 999px;
-    overflow: hidden;
-}
-.mini-usage-fill.today {
-    background: linear-gradient(90deg, var(--ok), var(--accent));
-}
-.mini-usage-meta {
-    display: flex;
-    justify-content: space-between;
-    color: var(--text-muted);
-    font-size: 11px;
-}
-
 /* ── Stats Summary Row ───────────────────────────────────────────────────── */
 
 .stats-row {
@@ -317,7 +306,10 @@ a.nav-btn {
     border-color: var(--text-muted);
 }
 .stat-card.stat-warn {
+    /* refresh.css 把 .stat-card 的 border 重置为 0，单靠 border-color 不可见；
+       改用 inset 环，既能显形又不引起布局位移。 */
     border-color: var(--warn);
+    box-shadow: inset 0 0 0 1px var(--warn), var(--shadow);
     background: rgba(245, 158, 11, 0.05);
 }
 .stat-value {
@@ -559,6 +551,7 @@ a.nav-btn {
     display: inline-flex;
     align-items: center;
     justify-content: center;
+    gap: 4px;
     min-width: 54px;
     padding: 4px 10px;
     border-radius: var(--radius-sm);
@@ -567,17 +560,35 @@ a.nav-btn {
     font-size: 11.5px;
     font-weight: 700;
 }
+/* 状态除色相外再叠加字形与边框线型，避免只靠颜色传达 */
+.request-status::before {
+    content: "•";
+    font-size: 12px;
+    line-height: 1;
+}
 .request-status.ok {
     background: rgba(16, 185, 129, 0.12);
     color: var(--ok);
+    border: 1px solid rgba(16, 185, 129, 0.35);
+}
+.request-status.ok::before {
+    content: "✓";
 }
 .request-status.warn {
     background: rgba(245, 158, 11, 0.12);
     color: var(--warn);
+    border: 1px dashed rgba(245, 158, 11, 0.5);
+}
+.request-status.warn::before {
+    content: "!";
 }
 .request-status.error {
     background: rgba(239, 68, 68, 0.12);
     color: var(--danger);
+    border: 1px double rgba(239, 68, 68, 0.6);
+}
+.request-status.error::before {
+    content: "×";
 }
 
 .request-token-stack {
@@ -645,6 +656,8 @@ a.nav-btn {
     box-shadow: var(--shadow);
     display: flex;
     flex-direction: column;
+    /* 同上：作为 .help-grid 的网格子项也需解除 auto 最小宽度 */
+    min-width: 0;
 }
 .help-card-head {
     display: flex;
@@ -672,6 +685,9 @@ a.nav-btn {
     background: var(--bg);
     border: 1px solid var(--border);
     overflow-x: auto;
+    /* flex/grid 子项默认 min-width:auto，会被 `white-space: pre` 的配置块
+       撑到内容宽度，overflow-x 因此永不生效、窄屏整卡溢出视口。 */
+    min-width: 0;
 }
 .help-config code {
     display: block;
@@ -710,7 +726,8 @@ a.nav-btn {
 }
 
 .channel-row.disabled {
-    opacity: 0.5;
+    /* 0.5 会把 secondary 文字压到 3:1 以下，仍需能读出渠道名与状态 */
+    opacity: 0.75;
 }
 .channel-name-cell strong {
     color: var(--text);
@@ -727,6 +744,39 @@ a.nav-btn {
 }
 .channel-priority-cell {
     font-variant-numeric: tabular-nums;
+}
+/* 表格内的次要说明文字此前无样式，与主文字同号难以区分层级 */
+.channel-name-cell .description,
+.channel-status-cell .description {
+    display: block;
+    margin-top: 2px;
+    color: var(--text-secondary);
+    font-size: 12px;
+    line-height: 1.45;
+    overflow-wrap: anywhere;
+}
+
+/* ── Empty States ────────────────────────────────────────────────────────── */
+
+/* .empty 在 6 处使用但此前完全没有样式，只是裸 <p> */
+.empty {
+    margin: 0;
+    padding: 20px 18px;
+    border: 1px dashed var(--border);
+    border-radius: var(--radius-sm);
+    color: var(--text-secondary);
+    font-size: 13.5px;
+    line-height: 1.6;
+    text-align: center;
+    overflow-wrap: anywhere;
+}
+.empty code {
+    padding: 1px 6px;
+    border-radius: 4px;
+    background: var(--surface-2);
+    color: var(--text);
+    font-family: "SF Mono", "Cascadia Code", Consolas, monospace;
+    font-size: 12px;
 }
 
 .usage-cell {
@@ -827,13 +877,16 @@ a.nav-btn {
     border-radius: var(--radius);
     max-height: 360px;
     overflow-y: auto;
+    /* 签到结果里可能有长错误串 */
+    overflow-wrap: anywhere;
     box-shadow: var(--shadow);
 }
 .log-area .ok {
     color: var(--ok);
 }
-.log-area .fail {
-    color: var(--danger);
+/* app.js 只产出 cls: "ok" | "warn"，原先的 .fail 规则永不命中 */
+.log-area .warn {
+    color: var(--warn);
 }
 
 /* ── Overview Chips ──────────────────────────────────────────────────────── */
@@ -888,12 +941,6 @@ a.nav-btn {
         padding: 6px 12px;
         font-size: 13.5px;
     }
-    .theme-toggle-btn {
-        position: absolute;
-        right: 18px;
-        top: 12px;
-        margin-left: 0;
-    }
 
     .main {
         padding: 24px 18px 32px;
@@ -915,6 +962,17 @@ a.nav-btn {
     .channel-toolbar input {
         grid-column: span 2;
         min-width: 0;
+    }
+    /* .channel-toolbar .search 固定 width:480px，在网格轨道里会溢出 */
+    .channel-toolbar .search {
+        width: 100%;
+        min-width: 0;
+    }
+
+    /* 数据表在 721–900px 之间保留可读列宽，靠 .table-wrap 横向滚动而不是挤压。
+       ≤720px 时表格整体隐藏、改用移动端卡片列表。 */
+    .table-wrap .table {
+        min-width: 720px;
     }
 }
 
@@ -1154,12 +1212,20 @@ a.nav-btn {
         align-items: flex-end;
         padding: 0;
     }
-    .modal {
+    /* 选择器需胜过 refresh.css 的 .modal (0,1,0)：那里重设了 padding 与圆角 */
+    .modal-overlay .modal {
         border-radius: 20px 20px 0 0;
         padding: 24px 18px;
-        max-height: 85vh;
+        /* 贴近全屏但保留顶部可见的遮罩，内部继续滚动 */
+        max-height: 92vh;
+        overflow-y: auto;
     }
-    .modal-tabs {
+    /* 吸顶标题底衬要跟随移动端的 18px 内边距，否则露出下层内容 */
+    .modal-overlay .modal h3::before {
+        left: -18px;
+        right: -18px;
+    }
+    .modal-overlay .modal-tabs {
         width: 100%;
         display: flex;
     }
@@ -1180,5 +1246,11 @@ a.nav-btn {
     }
     .modal-actions .btn {
         flex: 1;
+    }
+
+    /* 移动端主要按钮热区补到 40px 高（refresh.css 的 .btn 为 38px） */
+    .page-actions .btn,
+    .modal-actions .btn {
+        min-height: 44px;
     }
 }

@@ -1,6 +1,11 @@
 import type { EndpointKind } from "../../types/protocol.ts"
 import type { SseEvent } from "../../streaming/sse.ts"
-import { encodeSseData, encodeSseEvent, SSE_DONE } from "../../streaming/sse.ts"
+import {
+	encodeSseData,
+	encodeSseEvent,
+	providerErrorFromSseEvent,
+	SSE_DONE,
+} from "../../streaming/sse.ts"
 import { anthropicStopToOpenAI, genId, openAIFinishToAnthropic } from "./shared.ts"
 
 /**
@@ -29,6 +34,40 @@ function parseData(event: SseEvent): unknown | undefined {
 	}
 }
 
+function errorDetail(event: SseEvent): Record<string, unknown> {
+	const detected = providerErrorFromSseEvent(event)!
+	const raw = detected.payload.error
+	const source = raw && typeof raw === "object" && !Array.isArray(raw)
+		? raw as Record<string, unknown>
+		: detected.payload
+	return {
+		type: typeof source.type === "string" ? source.type : "upstream_error",
+		message: detected.providerMessage,
+		...(typeof source.code === "string" ? { code: source.code } : {}),
+	}
+}
+
+function tokenCount(value: unknown): number | undefined {
+	return typeof value === "number" && Number.isFinite(value) && value >= 0
+		? Math.trunc(value)
+		: undefined
+}
+
+/**
+ * Anthropic reports `cache_creation_input_tokens` / `cache_read_input_tokens`
+ * independently of `input_tokens`; the billed input total is their sum. Returns
+ * undefined only when the usage object carries none of the three fields, so a
+ * caller can preserve a previously-seen value.
+ */
+function anthropicInputTokens(usage: Record<string, unknown> | undefined): number | undefined {
+	if (!usage) return undefined
+	const input = tokenCount(usage.input_tokens)
+	const create = tokenCount(usage.cache_creation_input_tokens)
+	const read = tokenCount(usage.cache_read_input_tokens)
+	if (input === undefined && create === undefined && read === undefined) return undefined
+	return (input ?? 0) + (create ?? 0) + (read ?? 0)
+}
+
 // ──────────────────────────────────────────────────────────
 // OpenAI chat chunks  ->  Anthropic messages events
 // ──────────────────────────────────────────────────────────
@@ -48,12 +87,27 @@ class OpenAIToAnthropic implements StreamConverter {
 	private textOpen = false
 	private tools = new Map<number, { index: number; open: boolean }>()
 	private nextIndex = 0
+	/** Buffered OpenAI usage (often arrives on a late choices:[] chunk). */
+	private promptTokens = 0
+	private completionTokens = 0
+	private stopReason: string | null = null
+	private pendingStop = false
+
+	private ingestUsage(chunk: Record<string, unknown>): void {
+		const usage = chunk.usage as Record<string, unknown> | undefined
+		if (!usage || typeof usage !== "object") return
+		this.promptTokens = tokenCount(usage.prompt_tokens) ??
+			tokenCount(usage.input_tokens) ?? this.promptTokens
+		this.completionTokens = tokenCount(usage.completion_tokens) ??
+			tokenCount(usage.output_tokens) ?? this.completionTokens
+	}
 
 	private ensureStart(chunk: Record<string, unknown>): string[] {
 		if (this.started) return []
 		this.started = true
 		this.msgId = typeof chunk.id === "string" ? chunk.id : genId("msg")
 		this.model = typeof chunk.model === "string" ? chunk.model : ""
+		this.ingestUsage(chunk)
 		return [encodeSseEvent("message_start", {
 			type: "message_start",
 			message: {
@@ -64,7 +118,9 @@ class OpenAIToAnthropic implements StreamConverter {
 				content: [],
 				stop_reason: null,
 				stop_sequence: null,
-				usage: { input_tokens: 0, output_tokens: 0 },
+				// Prompt tokens may still arrive on a later usage-only chunk; emit
+				// what we have and refresh via message_delta when finish/usage lands.
+				usage: { input_tokens: this.promptTokens, output_tokens: this.completionTokens },
 			},
 		})]
 	}
@@ -72,26 +128,70 @@ class OpenAIToAnthropic implements StreamConverter {
 	private closeBlocks(): string[] {
 		const out: string[] = []
 		if (this.textOpen && this.textIndex !== null) {
-			out.push(encodeSseEvent("content_block_stop", { type: "content_block_stop", index: this.textIndex }))
+			out.push(
+				encodeSseEvent("content_block_stop", { type: "content_block_stop", index: this.textIndex }),
+			)
 			this.textOpen = false
 		}
 		for (const entry of this.tools.values()) {
 			if (entry.open) {
-				out.push(encodeSseEvent("content_block_stop", { type: "content_block_stop", index: entry.index }))
+				out.push(
+					encodeSseEvent("content_block_stop", { type: "content_block_stop", index: entry.index }),
+				)
 				entry.open = false
 			}
 		}
 		return out
 	}
 
+	private emitTerminal(): string[] {
+		if (this.finished) return []
+		this.finished = true
+		const out = this.closeBlocks()
+		out.push(encodeSseEvent("message_delta", {
+			type: "message_delta",
+			delta: {
+				stop_reason: this.stopReason ?? "end_turn",
+				stop_sequence: null,
+			},
+			usage: {
+				input_tokens: this.promptTokens,
+				output_tokens: this.completionTokens,
+			},
+		}))
+		out.push(encodeSseEvent("message_stop", { type: "message_stop" }))
+		return out
+	}
+
 	transform(event: SseEvent): string[] {
+		// A provider terminal is final. Direct converter users receive the same
+		// idempotent behavior as convertStream and cannot leak late tail frames.
+		if (this.finished) return []
+		if (providerErrorFromSseEvent(event)) {
+			this.finished = true
+			return [encodeSseEvent("error", { type: "error", error: errorDetail(event) })]
+		}
 		if (event.data.trim() === "[DONE]") return this.flush()
 		const chunk = parseData(event) as Record<string, unknown> | undefined
 		if (!chunk) return []
 		const out: string[] = []
 		out.push(...this.ensureStart(chunk))
+		this.ingestUsage(chunk)
 
-		const choice = (chunk.choices as Array<Record<string, unknown>> | undefined)?.[0]
+		const choices = chunk.choices as Array<Record<string, unknown>> | undefined
+		const choice = choices?.[0]
+		// Late OpenAI usage frame often has choices: [] and only usage — if we
+		// already saw finish_reason, emit the terminal Anthropic events now with
+		// the complete token counts.
+		if (this.pendingStop && (!choices || choices.length === 0) && chunk.usage) {
+			out.push(...this.emitTerminal())
+			return out
+		}
+		// A finish_reason closes all content blocks. Only a late usage-only frame
+		// or the protocol's [DONE] marker may follow it; ignore malformed content
+		// tails so they cannot appear after content_block_stop.
+		if (this.pendingStop) return out
+
 		const delta = (choice?.delta as Record<string, unknown> | undefined) ?? {}
 
 		const content = delta.content
@@ -141,31 +241,25 @@ class OpenAIToAnthropic implements StreamConverter {
 
 		const finish = choice?.finish_reason
 		if (typeof finish === "string" && finish.length > 0) {
-			out.push(...this.closeBlocks())
-			const usage = chunk.usage as Record<string, unknown> | undefined
-			const outputTokens = typeof usage?.completion_tokens === "number" ? usage.completion_tokens : 0
-			out.push(encodeSseEvent("message_delta", {
-				type: "message_delta",
-				delta: { stop_reason: openAIFinishToAnthropic(finish, this.tools.size > 0), stop_sequence: null },
-				usage: { output_tokens: outputTokens },
-			}))
-			out.push(encodeSseEvent("message_stop", { type: "message_stop" }))
-			this.finished = true
+			this.stopReason = openAIFinishToAnthropic(finish, this.tools.size > 0)
+			// If this same frame already carries usage, finish now; otherwise wait
+			// for a subsequent usage-only chunk (or flush / [DONE]).
+			if (chunk.usage) {
+				out.push(...this.emitTerminal())
+			} else {
+				this.pendingStop = true
+				out.push(...this.closeBlocks())
+			}
 		}
 		return out
 	}
 
 	flush(): string[] {
 		if (this.finished || !this.started) return []
-		this.finished = true
-		const out = this.closeBlocks()
-		out.push(encodeSseEvent("message_delta", {
-			type: "message_delta",
-			delta: { stop_reason: "end_turn", stop_sequence: null },
-			usage: { output_tokens: 0 },
-		}))
-		out.push(encodeSseEvent("message_stop", { type: "message_stop" }))
-		return out
+		if (this.pendingStop || this.stopReason === null) {
+			this.stopReason = this.stopReason ?? "end_turn"
+		}
+		return this.emitTerminal()
 	}
 }
 
@@ -184,6 +278,7 @@ class AnthropicToOpenAI implements StreamConverter {
 	private stopReason: string | null = null
 	private promptTokens = 0
 	private completionTokens = 0
+	private cachedPromptTokens = 0
 
 	private chunk(delta: Record<string, unknown>, finishReason: string | null = null): string {
 		return encodeSseData({
@@ -196,6 +291,11 @@ class AnthropicToOpenAI implements StreamConverter {
 	}
 
 	transform(event: SseEvent): string[] {
+		if (this.done) return []
+		if (providerErrorFromSseEvent(event)) {
+			this.done = true
+			return [encodeSseData({ error: errorDetail(event) })]
+		}
 		const data = parseData(event) as Record<string, unknown> | undefined
 		if (!data) return []
 		const type = (data.type as string | undefined) ?? event.event
@@ -206,8 +306,10 @@ class AnthropicToOpenAI implements StreamConverter {
 				this.id = typeof message?.id === "string" ? message.id : genId("chatcmpl")
 				this.model = typeof message?.model === "string" ? message.model : ""
 				const usage = message?.usage as Record<string, unknown> | undefined
-				if (typeof usage?.input_tokens === "number") this.promptTokens = usage.input_tokens
-				if (typeof usage?.output_tokens === "number") this.completionTokens = usage.output_tokens
+				this.promptTokens = anthropicInputTokens(usage) ?? this.promptTokens
+				this.completionTokens = tokenCount(usage?.output_tokens) ?? this.completionTokens
+				this.cachedPromptTokens = tokenCount(usage?.cache_read_input_tokens) ??
+					this.cachedPromptTokens
 				this.started = true
 				return [this.chunk({ role: "assistant", content: "" })]
 			}
@@ -246,7 +348,11 @@ class AnthropicToOpenAI implements StreamConverter {
 				const delta = data.delta as Record<string, unknown> | undefined
 				if (typeof delta?.stop_reason === "string") this.stopReason = delta.stop_reason
 				const usage = data.usage as Record<string, unknown> | undefined
-				if (typeof usage?.output_tokens === "number") this.completionTokens = usage.output_tokens
+				this.completionTokens = tokenCount(usage?.output_tokens) ?? this.completionTokens
+				// Some Anthropic streams restate input/cache usage on message_delta.
+				this.promptTokens = anthropicInputTokens(usage) ?? this.promptTokens
+				this.cachedPromptTokens = tokenCount(usage?.cache_read_input_tokens) ??
+					this.cachedPromptTokens
 				return []
 			}
 			case "message_stop":
@@ -272,6 +378,9 @@ class AnthropicToOpenAI implements StreamConverter {
 				prompt_tokens: this.promptTokens,
 				completion_tokens: this.completionTokens,
 				total_tokens: this.promptTokens + this.completionTokens,
+				...(this.cachedPromptTokens > 0
+					? { prompt_tokens_details: { cached_tokens: this.cachedPromptTokens } }
+					: {}),
 			},
 		}))
 		out.push(SSE_DONE)

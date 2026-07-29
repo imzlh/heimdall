@@ -25,7 +25,7 @@ export interface EndpointSupport {
 
 /** Probe outcome for one wire protocol on a channel. */
 export interface ProbedProtocol {
-	/** True if any endpoint responded (i.e. base URL + auth reach something). */
+	/** True when inference checks, or a same-origin health override, make this protocol usable. */
 	reachable: boolean
 	/** Per-endpoint existence detected during probing. */
 	endpoints: EndpointSupport
@@ -39,6 +39,15 @@ export interface ProbedProtocol {
 export interface ChannelCapabilities {
 	openai?: ProbedProtocol
 	anthropic?: ProbedProtocol
+	/** Last valid result from the configured trusted plugin health hook. */
+	pluginHealth?: {
+		pluginId: string
+		healthy: boolean
+		latencyMs?: number
+		message?: string
+		/** Origin selected as the plugin's probe scope (when known). */
+		scopeOrigin?: string
+	}
 	/** Epoch ms when this snapshot was produced. */
 	probedAt: number
 	/** Top-level error summary, if probing could not run at all. */

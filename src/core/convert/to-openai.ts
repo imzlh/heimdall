@@ -14,6 +14,7 @@ import {
 	anthropicStopToOpenAI,
 	antImageSourceToUrl,
 	antToolResultToText,
+	copyPassthroughFields,
 	genId,
 } from "./shared.ts"
 
@@ -116,6 +117,9 @@ export function anthropicRequestToOpenAI(req: AntRequest): OAIChatRequest {
 	}
 	if (req.tool_choice) out.tool_choice = antToolChoiceToOpenAI(req.tool_choice)
 	// Note: Anthropic top_k has no OpenAI equivalent and is intentionally dropped.
+	// Forward generic sampling/control fields (response_format, seed, …) that the
+	// field-by-field mapping above would otherwise silently discard.
+	copyPassthroughFields(req, out)
 	return out
 }
 

@@ -3,613 +3,621 @@
 /* ── Base ──────────────────────────────────────────────────────────────────── */
 
 * {
-    box-sizing: border-box;
-    margin: 0;
-    padding: 0;
+	box-sizing: border-box;
+	margin: 0;
+	padding: 0;
 }
 
-html, body {
-    height: 100%;
-    overflow: hidden;
-    overflow-x: hidden;
-    font-family:
-        -apple-system,
-        BlinkMacSystemFont,
-        "Segoe UI",
-        Roboto,
-        Helvetica,
-        Arial,
-        "Noto Sans SC",
-        sans-serif;
-    font-size: 14px;
-    line-height: 1.6;
-    color: var(--text);
-    background: var(--bg);
-    transition: background 0.3s ease, color 0.3s ease;
+html,
+body {
+	height: 100%;
+	/* overflow: hidden 已覆盖两个轴，原先重复的 overflow-x 是死声明 */
+	overflow: hidden;
+	font-family:
+		-apple-system,
+		BlinkMacSystemFont,
+		"Segoe UI",
+		Roboto,
+		Helvetica,
+		Arial,
+		"Noto Sans SC",
+		sans-serif;
+	font-size: 14px;
+	line-height: 1.6;
+	color: var(--text);
+	background: var(--bg);
+	transition: background 0.3s ease, color 0.3s ease;
 }
 
 body {
-    display: flex;
-    width: 100%;
-    background:
-        radial-gradient(
-            circle at top left,
-            rgba(59, 130, 246, 0.08),
-            transparent 25%
-        ),
-        radial-gradient(
-            circle at top right,
-            rgba(16, 185, 129, 0.06),
-            transparent 28%
-        ),
-        var(--bg);
+	display: flex;
+	width: 100%;
+	background:
+		radial-gradient(
+		circle at top left,
+		rgba(59, 130, 246, 0.08),
+		transparent 25%
+	),
+		radial-gradient(
+		circle at top right,
+		rgba(16, 185, 129, 0.06),
+		transparent 28%
+	),
+		var(--bg);
 }
 
 /* ── Loading Overlay ───────────────────────────────────────────────────────── */
 
 .loading-overlay {
-    position: fixed;
-    inset: 0;
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    justify-content: center;
-    gap: 16px;
-    background: var(--bg);
-    z-index: 1000;
-    color: var(--text-secondary);
-    font-size: 14px;
+	position: fixed;
+	inset: 0;
+	display: flex;
+	flex-direction: column;
+	align-items: center;
+	justify-content: center;
+	gap: 16px;
+	background: var(--bg);
+	z-index: 1000;
+	color: var(--text-secondary);
+	font-size: 14px;
 }
 
 .loading-spinner {
-    width: 32px;
-    height: 32px;
-    border: 3px solid var(--border);
-    border-top-color: var(--accent);
-    border-radius: 50%;
-    animation: spin 0.8s linear infinite;
+	width: 32px;
+	height: 32px;
+	border: 3px solid var(--border);
+	border-top-color: var(--accent);
+	border-radius: 50%;
+	animation: spin 0.8s linear infinite;
 }
 
 @keyframes spin {
-    to {
-        transform: rotate(360deg);
-    }
+	to {
+		transform: rotate(360deg);
+	}
 }
 
 /* ── Sidebar ───────────────────────────────────────────────────────────────── */
 
 .sidebar {
-    width: 256px;
-    min-width: 256px;
-    height: 100vh;
-    background: var(--sidebar-bg);
-    border-right: none;
-    display: flex;
-    flex-direction: column;
-    transition: width 0.22s cubic-bezier(0.4, 0, 0.2, 1), min-width 0.22s cubic-bezier(0.4, 0, 0.2, 1);
-    overflow: hidden;
-    backdrop-filter: blur(20px);
-    -webkit-backdrop-filter: blur(20px);
-    z-index: 80;
+	width: 256px;
+	min-width: 256px;
+	height: 100vh;
+	background: var(--sidebar-bg);
+	border-right: none;
+	display: flex;
+	flex-direction: column;
+	transition:
+		width 0.22s cubic-bezier(0.4, 0, 0.2, 1),
+		min-width 0.22s cubic-bezier(0.4, 0, 0.2, 1);
+	overflow: hidden;
+	backdrop-filter: blur(20px);
+	-webkit-backdrop-filter: blur(20px);
+	z-index: 80;
 }
 
 .sidebar.collapsed {
-    width: 0;
-    min-width: 0;
+	width: 0;
+	min-width: 0;
 }
 
 .sidebar-header {
-    padding: 20px 16px 12px;
-    display: flex;
-    gap: 8px;
-    border-bottom: none;
+	padding: 20px 16px 12px;
+	display: flex;
+	gap: 8px;
+	border-bottom: none;
 }
 
 .sidebar-new {
-    flex: 1;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    gap: 6px;
-    padding: 10px;
-    background: var(--surface-2);
-    border: none;
-    border-radius: var(--radius-sm);
-    color: var(--text);
-    font-size: 13px;
-    font-weight: 600;
-    cursor: pointer;
-    transition: all 0.2s ease;
-    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.04);
+	flex: 1;
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	gap: 6px;
+	padding: 10px;
+	background: var(--surface-2);
+	border: none;
+	border-radius: var(--radius-sm);
+	color: var(--text);
+	font-size: 13px;
+	font-weight: 600;
+	cursor: pointer;
+	transition: all 0.2s ease;
+	box-shadow: 0 2px 8px rgba(0, 0, 0, 0.04);
 }
 
 .sidebar-new:hover {
-    background: var(--border);
-    transform: translateY(-1px);
-    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.08);
+	background: var(--border);
+	transform: translateY(-1px);
+	box-shadow: 0 4px 12px rgba(0, 0, 0, 0.08);
 }
 
 .sidebar-back {
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    width: 38px;
-    height: 38px;
-    border: none;
-    border-radius: var(--radius-sm);
-    background: var(--surface-2);
-    color: var(--text-secondary);
-    text-decoration: none;
-    transition: all 0.2s ease;
-    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.04);
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	width: 38px;
+	height: 38px;
+	border: none;
+	border-radius: var(--radius-sm);
+	background: var(--surface-2);
+	color: var(--text-secondary);
+	text-decoration: none;
+	transition: all 0.2s ease;
+	box-shadow: 0 2px 8px rgba(0, 0, 0, 0.04);
 }
 
 .sidebar-back:hover {
-    background: var(--border);
-    color: var(--text);
+	background: var(--border);
+	color: var(--text);
 }
 
 .conv-list {
-    flex: 1;
-    overflow-y: auto;
-    padding: 14px 10px;
+	flex: 1;
+	min-height: 0;
+	overflow-y: auto;
+	overscroll-behavior: contain;
+	padding: 14px 10px;
 }
 
 .conv-item {
-    position: relative;
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    padding: 12px 14px;
-    border-radius: var(--radius-sm);
-    cursor: pointer;
-    transition: all 0.2s ease;
-    margin-bottom: 6px;
-    border: none;
+	position: relative;
+	display: flex;
+	align-items: center;
+	gap: 10px;
+	padding: 12px 14px;
+	border-radius: var(--radius-sm);
+	cursor: pointer;
+	transition: all 0.2s ease;
+	margin-bottom: 6px;
+	border: none;
 }
 
 .conv-item:hover {
-    background: var(--sidebar-hover);
+	background: var(--sidebar-hover);
 }
 
 .conv-item.active {
-    background: var(--sidebar-active);
+	background: var(--sidebar-active);
 }
 
 .conv-item.active::before {
-    content: "";
-    position: absolute;
-    left: 0;
-    top: 10px;
-    bottom: 10px;
-    width: 3px;
-    border-radius: 999px;
-    background: var(--accent);
+	content: "";
+	position: absolute;
+	left: 0;
+	top: 10px;
+	bottom: 10px;
+	width: 3px;
+	border-radius: 999px;
+	background: var(--accent);
 }
 
 .conv-icon {
-    flex-shrink: 0;
-    color: var(--text-muted);
-    display: inline-flex;
-    align-items: center;
+	flex-shrink: 0;
+	color: var(--text-muted);
+	display: inline-flex;
+	align-items: center;
 }
 
 .conv-title {
-    flex: 1;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    font-size: 13.5px;
-    color: var(--text-secondary);
-    font-weight: 550;
+	flex: 1;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+	font-size: 13.5px;
+	color: var(--text-secondary);
+	font-weight: 550;
 }
 .conv-item.active .conv-title {
-    color: var(--text);
-    font-weight: 600;
+	color: var(--text);
+	font-weight: 600;
 }
 
 .conv-del {
-    flex-shrink: 0;
-    width: 22px;
-    height: 22px;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    background: none;
-    border: none;
-    border-radius: 50%;
-    color: var(--text-muted);
-    cursor: pointer;
-    opacity: 0;
-    transition: all 0.2s ease;
+	flex-shrink: 0;
+	width: 22px;
+	height: 22px;
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	background: none;
+	border: none;
+	border-radius: 50%;
+	color: var(--text-muted);
+	cursor: pointer;
+	opacity: 0;
+	transition: all 0.2s ease;
 }
 
 .conv-item:hover .conv-del {
-    opacity: 1;
+	opacity: 1;
 }
 
 .conv-del:hover {
-    background: rgba(239, 68, 68, 0.12);
-    color: var(--danger);
+	background: rgba(239, 68, 68, 0.12);
+	color: var(--danger);
 }
 
 .sidebar-footer {
-    padding: 14px 16px 18px;
-    border-top: none;
+	padding: 14px 16px 18px;
+	border-top: none;
 }
 
-.theme-toggle {
-    width: 100%;
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    padding: 10px 14px;
-    background: var(--surface-2);
-    border: none;
-    border-radius: var(--radius-sm);
-    color: var(--text-secondary);
-    font-size: 13px;
-    font-weight: 600;
-    cursor: pointer;
-    transition: all 0.2s ease;
-    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.04);
-}
-
-.theme-toggle:hover {
-    background: var(--border);
-    color: var(--text);
-}
+/* 已删除 .theme-toggle / .theme-toggle:hover：chat.html 使用的是
+   .theme-switch > .theme-option，没有任何元素带 .theme-toggle（死规则）。 */
 
 /* ── Sidebar Toggle ────────────────────────────────────────────────────────── */
 
 .sidebar-toggle {
-    position: fixed;
-    left: 256px;
-    top: 50%;
-    transform: translateY(-50%);
-    width: 24px;
-    height: 52px;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-left: none;
-    border-radius: 0 10px 10px 0;
-    color: var(--text-muted);
-    cursor: pointer;
-    z-index: 90;
-    transition: left 0.22s cubic-bezier(0.4, 0, 0.2, 1), color 0.2s ease;
-    backdrop-filter: blur(12px);
-    -webkit-backdrop-filter: blur(12px);
-    box-shadow: var(--shadow);
+	position: fixed;
+	left: 256px;
+	top: 50%;
+	transform: translateY(-50%);
+	width: 24px;
+	height: 52px;
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	background: var(--surface);
+	border: 1px solid var(--border);
+	border-left: none;
+	border-radius: 0 10px 10px 0;
+	color: var(--text-muted);
+	cursor: pointer;
+	z-index: 90;
+	transition: left 0.22s cubic-bezier(0.4, 0, 0.2, 1), color 0.2s ease;
+	backdrop-filter: blur(12px);
+	-webkit-backdrop-filter: blur(12px);
+	box-shadow: var(--shadow);
 }
 
 .sidebar.collapsed ~ .sidebar-toggle {
-    left: 0;
+	left: 0;
 }
 
 .sidebar-toggle:hover {
-    color: var(--text);
-    background: var(--surface-hover);
+	color: var(--text);
+	background: var(--surface-hover);
 }
 
 /* ── Main Chat Area ────────────────────────────────────────────────────────── */
 
 .chat-main {
-    flex: 1;
-    min-width: 0;
-    display: flex;
-    flex-direction: column;
-    height: 100vh;
-    overflow: hidden;
-    margin-left: 0;
-    transition: margin-left 0.22s cubic-bezier(0.4, 0, 0.2, 1);
-    position: relative;
+	flex: 1;
+	min-width: 0;
+	display: flex;
+	flex-direction: column;
+	height: 100vh;
+	overflow: hidden;
+	margin-left: 0;
+	transition: margin-left 0.22s cubic-bezier(0.4, 0, 0.2, 1);
+	position: relative;
 }
 
 /* ── Top Bar ───────────────────────────────────────────────────────────────── */
 
 .top-bar {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-    padding: 18px 28px 12px;
-    background: transparent;
-    flex-shrink: 0;
-    min-width: 0;
-    border-bottom: 1px solid transparent;
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 12px;
+	padding: 18px 28px 12px;
+	background: transparent;
+	flex-shrink: 0;
+	min-width: 0;
+	border-bottom: 1px solid transparent;
 }
 
 .mobile-sidebar-btn {
-    display: none;
-    width: 42px;
-    height: 42px;
-    align-items: center;
-    justify-content: center;
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-radius: var(--radius-sm);
-    color: var(--text-secondary);
-    cursor: pointer;
-    transition: all 0.2s ease;
+	display: none;
+	width: 42px;
+	height: 42px;
+	align-items: center;
+	justify-content: center;
+	background: var(--surface);
+	border: 1px solid var(--border);
+	border-radius: var(--radius-sm);
+	color: var(--text-secondary);
+	cursor: pointer;
+	transition: all 0.2s ease;
 }
 .mobile-sidebar-btn:hover {
-    background: var(--surface-hover);
-    color: var(--text);
+	background: var(--surface-hover);
+	color: var(--text);
 }
 
 .model-select {
-    flex: 1 1 auto;
-    min-width: 0;
+	flex: 1 1 auto;
+	min-width: 0;
 }
 
 .model-select select {
-    width: 100%;
-    min-width: 0;
-    height: 46px;
-    padding: 0 44px 0 16px;
-    background: var(--surface-2);
-    border: none;
-    border-radius: var(--radius-sm);
-    color: var(--text);
-    font-size: 15px;
-    font-weight: 600;
-    cursor: pointer;
-    appearance: none;
-    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%2364748b' stroke-width='2.5'%3E%3Cpolyline points='6 9 12 15 18 9'%3E%3C/polyline%3E%3C/svg%3E");
-    background-repeat: no-repeat;
-    background-position: right 16px center;
-    text-overflow: ellipsis;
-    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.04);
-    transition: all 0.2s ease;
+	width: 100%;
+	min-width: 0;
+	height: 46px;
+	padding: 0 44px 0 16px;
+	background: var(--surface-2);
+	border: none;
+	border-radius: var(--radius-sm);
+	color: var(--text);
+	font-size: 15px;
+	font-weight: 600;
+	cursor: pointer;
+	appearance: none;
+	background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%2364748b' stroke-width='2.5'%3E%3Cpolyline points='6 9 12 15 18 9'%3E%3C/polyline%3E%3C/svg%3E");
+	background-repeat: no-repeat;
+	background-position: right 16px center;
+	text-overflow: ellipsis;
+	box-shadow: 0 2px 8px rgba(0, 0, 0, 0.04);
+	transition: all 0.2s ease;
 }
 
+/* 不再写 outline: none —— 否则会盖掉 refresh.css 的 :focus-visible 焦点环。
+   这里只保留鼠标/键盘通用的柔和高亮，焦点环见文末「焦点可见性」小节。 */
 .model-select select:focus {
-    outline: none;
-    box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.18);
+	box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.18);
 }
 
 .sys-toggle {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    min-height: 42px;
-    padding: 0 16px;
-    background: var(--surface-2);
-    border: none;
-    border-radius: var(--radius-sm);
-    color: var(--text-secondary);
-    font-size: 13.5px;
-    font-weight: 600;
-    cursor: pointer;
-    transition: all 0.2s ease;
-    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.04);
+	display: flex;
+	align-items: center;
+	gap: 6px;
+	min-height: 42px;
+	padding: 0 16px;
+	background: var(--surface-2);
+	border: none;
+	border-radius: var(--radius-sm);
+	color: var(--text-secondary);
+	font-size: 13.5px;
+	font-weight: 600;
+	cursor: pointer;
+	transition: all 0.2s ease;
+	box-shadow: 0 2px 8px rgba(0, 0, 0, 0.04);
 }
 
 .sys-toggle:hover,
 .sys-toggle.active {
-    background: var(--border);
-    color: var(--text);
+	background: var(--border);
+	color: var(--text);
 }
 
 .top-actions {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    flex: 0 0 auto;
-    min-width: 0;
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	flex: 0 0 auto;
+	min-width: 0;
 }
 
 .save-btn {
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    width: 42px;
-    height: 42px;
-    background: var(--surface-2);
-    border: none;
-    border-radius: var(--radius-sm);
-    color: var(--text-secondary);
-    cursor: pointer;
-    transition: all 0.2s ease;
-    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.04);
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	width: 42px;
+	height: 42px;
+	background: var(--surface-2);
+	border: none;
+	border-radius: var(--radius-sm);
+	color: var(--text-secondary);
+	cursor: pointer;
+	transition: all 0.2s ease;
+	box-shadow: 0 2px 8px rgba(0, 0, 0, 0.04);
 }
 
 .save-btn:hover {
-    background: var(--border);
-    color: var(--text);
+	background: var(--border);
+	color: var(--text);
 }
 
 /* ── System Prompt Panel ───────────────────────────────────────────────────── */
 
 .sys-panel {
-    padding: 2px 28px 12px;
-    background: transparent;
-    flex-shrink: 0;
+	padding: 2px 28px 12px;
+	background: transparent;
+	flex-shrink: 0;
 }
 
 .sys-panel textarea {
-    width: 100%;
-    min-height: 110px;
-    padding: 16px;
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
-    color: var(--text);
-    font-size: 14px;
-    font-family: inherit;
-    resize: vertical;
-    outline: none;
-    line-height: 1.6;
-    box-shadow: var(--shadow);
-    transition: all 0.2s ease;
+	width: 100%;
+	min-height: 110px;
+	padding: 16px;
+	background: var(--surface);
+	border: 1px solid var(--border);
+	border-radius: var(--radius);
+	color: var(--text);
+	font-size: 14px;
+	font-family: inherit;
+	resize: vertical;
+	line-height: 1.6;
+	box-shadow: var(--shadow);
+	transition: all 0.2s ease;
+}
+
+.sys-panel .image-model-input {
+	width: 100%;
+	margin-top: 10px;
+	height: 42px;
+	padding: 0 14px;
+	background: var(--surface);
+	border: 1px solid var(--border);
+	border-radius: var(--radius-sm);
+	color: var(--text);
 }
 
 .sys-panel textarea:focus {
-    border-color: var(--accent);
-    box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.18);
+	border-color: var(--accent);
+	box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.18);
 }
 
 /* ── Messages ──────────────────────────────────────────────────────────────── */
 
 .messages {
-    flex: 1;
-    overflow-y: auto;
-    padding: 8px 0 28px;
-    scroll-behavior: smooth;
+	flex: 1;
+	/* min-height: 0 让 flex 子项真的可以收缩并自己滚动，而不是把输入区挤出视口 */
+	min-height: 0;
+	overflow-y: auto;
+	overflow-x: hidden;
+	padding: 8px 0 28px;
+	scroll-behavior: smooth;
+	/* 滚到顶/底时不把滚动继续传给 body，避免整页橡皮筋/滚动穿透 */
+	overscroll-behavior: contain;
+	/* 预留滚动条槽位，消息流出现/消失滚动条时不再左右抖动 */
+	scrollbar-gutter: stable;
 }
 
 .empty-state {
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    justify-content: center;
-    height: 100%;
-    gap: 16px;
-    color: var(--text-secondary);
-    padding: 32px 24px;
+	display: flex;
+	flex-direction: column;
+	align-items: center;
+	justify-content: center;
+	height: 100%;
+	gap: 16px;
+	color: var(--text-secondary);
+	padding: 32px 24px;
 }
 
 .empty-logo {
-    color: var(--accent);
-    opacity: 0.85;
+	color: var(--accent);
+	opacity: 0.85;
 }
 
 .empty-state h1 {
-    font-size: 32px;
-    font-weight: 750;
-    letter-spacing: -0.03em;
-    color: var(--text);
+	font-size: 32px;
+	font-weight: 750;
+	letter-spacing: -0.03em;
+	color: var(--text);
 }
 
 .empty-sub {
-    font-size: 15px;
-    color: var(--text-muted);
+	font-size: 15px;
+	color: var(--text-muted);
 }
 
-.empty-shortcuts {
-    display: flex;
-    gap: 16px;
-    margin-top: 12px;
-    font-size: 13px;
-    color: var(--text-muted);
-}
-
+/* .empty-shortcuts 由 refresh.css 设为 display:none，故此处不再重复排版，
+   仅保留 kbd 外观供 .input-hint 内的 kbd 复用。 */
 .empty-shortcuts kbd {
-    display: inline-block;
-    padding: 2px 8px;
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-radius: 6px;
-    font-family: inherit;
-    font-size: 12px;
-    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08);
+	display: inline-block;
+	padding: 2px 8px;
+	background: var(--surface);
+	border: 1px solid var(--border);
+	border-radius: 6px;
+	font-family: inherit;
+	font-size: 12px;
+	box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08);
 }
 
 /* ── Message Row ───────────────────────────────────────────────────────────── */
 
 .msg-row {
-    display: flex;
-    gap: 16px;
-    padding: 22px 28px;
-    max-width: 880px;
-    margin: 0 auto;
-    width: 100%;
+	display: flex;
+	gap: 16px;
+	padding: 22px 28px;
+	max-width: 880px;
+	margin: 0 auto;
+	width: 100%;
 }
 
 .msg-row.user {
-    background: transparent;
+	background: transparent;
 }
 
 .msg-row.assistant {
-    background: var(--assistant-bg);
+	background: var(--assistant-bg);
 }
 
 .msg-avatar {
-    flex-shrink: 0;
-    width: 32px;
-    height: 32px;
+	flex-shrink: 0;
+	width: 32px;
+	height: 32px;
 }
 
 .avatar {
-    width: 32px;
-    height: 32px;
-    border-radius: 50%;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.1);
-    font-size: 14px;
+	width: 32px;
+	height: 32px;
+	border-radius: 50%;
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	box-shadow: 0 2px 8px rgba(0, 0, 0, 0.1);
+	font-size: 14px;
 }
 
 .user-avatar {
-    background: linear-gradient(135deg, var(--accent), #1d4ed8);
-    color: #ffffff;
+	background: linear-gradient(135deg, var(--accent), #1d4ed8);
+	color: #ffffff;
 }
 
 .assistant-avatar {
-    background: rgba(16, 185, 129, 0.12);
-    color: var(--ok);
-    border: 1px solid rgba(16, 185, 129, 0.18);
+	background: rgba(16, 185, 129, 0.12);
+	color: var(--ok);
+	border: 1px solid rgba(16, 185, 129, 0.18);
 }
 
 .msg-body {
-    flex: 1;
-    min-width: 0;
+	flex: 1;
+	min-width: 0;
 }
 
 .msg-header {
-    display: flex;
-    align-items: center;
-    flex-wrap: wrap;
-    gap: 12px;
-    margin-bottom: 8px;
+	display: flex;
+	align-items: center;
+	flex-wrap: wrap;
+	gap: 12px;
+	margin-bottom: 8px;
 }
 
 .msg-role {
-    font-size: 13px;
-    font-weight: 700;
-    color: var(--text);
+	font-size: 13px;
+	font-weight: 700;
+	color: var(--text);
 }
 
 .msg-time {
-    font-size: 12px;
-    color: var(--text-muted);
+	font-size: 12px;
+	color: var(--text-muted);
 }
 
 .msg-content {
-    font-size: 15px;
-    line-height: 1.75;
-    color: var(--text);
-    word-wrap: break-word;
-    overflow-wrap: anywhere;
-    max-width: min(720px, 100%);
+	font-size: 15px;
+	line-height: 1.75;
+	color: var(--text);
+	/* 聊天最容易破版的地方：长 URL / 无空格长词必须能在任意位置断行。
+	   word-break: break-word 作为老浏览器兜底，anywhere 负责真正生效。 */
+	word-break: break-word;
+	overflow-wrap: anywhere;
+	/* min-width: 0 让它在 flex 父级里可以收缩，否则宽子元素会顶破气泡 */
+	min-width: 0;
+	max-width: 100%;
+}
+
+/* 用户消息由 chat.js 走 escHtml 塞进 <p>，换行会被吃掉；保留换行更易读 */
+.user-content {
+	white-space: pre-wrap;
 }
 
 .msg-content p {
-    margin-bottom: 14px;
+	margin-bottom: 14px;
 }
 
 .msg-content p:last-child {
-    margin-bottom: 0;
+	margin-bottom: 0;
 }
 
 .msg-row.user .msg-content {
-    display: inline-block;
-    padding: 14px 18px;
-    background: var(--user-bg);
-    border: none;
-    border-radius: 18px 18px 2px 18px;
-    box-shadow: var(--shadow);
+	display: inline-block;
+	max-width: 100%;
+	padding: 14px 18px;
+	background: var(--user-bg);
+	border: none;
+	border-radius: 18px 18px 2px 18px;
 }
-[data-theme="light"] .msg-row.user .msg-content {
-    background: #ffffff;
-}
+/* 已删除 [data-theme="light"] .msg-row.user .msg-content { background: #fff }：
+   它的特异度(0,4,0)高于 refresh.css 的 .msg-row.user .msg-content(0,3,0)，
+   在亮色主题下把气泡刷成纯白，而画布 --chat-canvas 也是纯白 —— 气泡完全看不见。
+   移除后由 refresh.css 的 --accent-soft 淡蓝底生效，明暗主题都有可见边界。 */
 
 .msg-row.assistant .msg-content {
-    max-width: 760px;
+	max-width: min(760px, 100%);
 }
 
 /* ── Markdown Content ──────────────────────────────────────────────────────── */
@@ -618,742 +626,1195 @@ body {
 .md-content h2,
 .md-content h3,
 .md-content h4 {
-    margin: 24px 0 12px;
-    font-weight: 700;
-    line-height: 1.35;
-    color: var(--text);
+	margin: 24px 0 12px;
+	font-weight: 700;
+	line-height: 1.35;
+	color: var(--text);
 }
 
-.md-content h1 { font-size: 22px; }
-.md-content h2 { font-size: 19px; }
-.md-content h3 { font-size: 17px; }
-.md-content h4 { font-size: 15px; }
+.md-content h1 {
+	font-size: 22px;
+}
+.md-content h2 {
+	font-size: 19px;
+}
+.md-content h3 {
+	font-size: 17px;
+}
+.md-content h4 {
+	font-size: 15px;
+}
 
 .md-content ul,
 .md-content ol {
-    margin: 14px 0;
-    padding-left: 24px;
+	margin: 14px 0;
+	padding-left: 24px;
 }
 
 .md-content li {
-    margin: 6px 0;
+	margin: 6px 0;
 }
 
 .md-content blockquote {
-    margin: 16px 0;
-    padding: 10px 18px;
-    border-left: 4px solid var(--accent);
-    background: var(--surface);
-    border-radius: 0 var(--radius) var(--radius) 0;
-    color: var(--text-secondary);
+	margin: 16px 0;
+	padding: 10px 18px;
+	border-left: 4px solid var(--accent);
+	background: var(--surface);
+	border-radius: 0 var(--radius) var(--radius) 0;
+	color: var(--text-secondary);
 }
 
 .md-content a {
-    color: var(--accent);
-    text-decoration: none;
-    font-weight: 600;
+	color: var(--accent);
+	text-decoration: none;
+	font-weight: 600;
 }
 
 .md-content a:hover {
-    text-decoration: underline;
+	text-decoration: underline;
 }
 
+/* 宽表格：marked 不会给 <table> 包滚动容器，而我们不能改 JS/HTML。
+   用 display: block + overflow-x: auto 让表格自身成为横向滚动容器
+   （内部仍由匿名表格盒排版，表头与单元格保持对齐），
+   代价是表格不再自动铺满整行宽度，换来的是永不撑破消息气泡。 */
 .md-content table {
-    width: 100%;
-    border-collapse: collapse;
-    margin: 16px 0;
-    font-size: 14px;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-sm);
-    overflow: hidden;
+	display: block;
+	width: max-content;
+	max-width: 100%;
+	overflow-x: auto;
+	overscroll-behavior-x: contain;
+	border-collapse: collapse;
+	margin: 16px 0;
+	font-size: 14px;
+	border: 1px solid var(--border);
+	border-radius: var(--radius-sm);
 }
 
 .md-content th,
 .md-content td {
-    padding: 10px 14px;
-    border: 1px solid var(--border);
-    text-align: left;
+	padding: 10px 14px;
+	border: 1px solid var(--border);
+	text-align: left;
+	/* 单元格内不做任意断行，宁可横向滚动也不要把字拆碎 */
+	overflow-wrap: normal;
+	word-break: normal;
 }
 
 .md-content th {
-    background: var(--surface-2);
-    font-weight: 600;
-    color: var(--text-secondary);
+	background: var(--surface-2);
+	font-weight: 600;
+	color: var(--text-secondary);
 }
 
 .md-content hr {
-    border: none;
-    border-top: 1px solid var(--border);
-    margin: 24px 0;
+	border: none;
+	border-top: 1px solid var(--border);
+	margin: 24px 0;
+}
+
+/* 正文里的图片/媒体不得溢出气泡 */
+.md-content img,
+.md-content video,
+.md-content canvas,
+.md-content svg {
+	max-width: 100%;
+	height: auto;
+}
+
+/* 长链接必须能断，否则一条裸 URL 就能把整行顶宽 */
+.md-content a {
+	overflow-wrap: anywhere;
+}
+
+.asset-figure {
+	margin: 12px 0;
+}
+
+.asset-figure img {
+	display: block;
+	max-width: min(520px, 100%);
+	max-height: 420px;
+	object-fit: contain;
+	border-radius: var(--radius);
+	border: 1px solid var(--border);
+	background: var(--surface);
+}
+
+.asset-figure figcaption {
+	margin-top: 6px;
+	font-size: 12px;
+	color: var(--text-muted);
+}
+
+.message-error {
+	color: var(--danger);
 }
 
 /* ── Code Blocks ───────────────────────────────────────────────────────────── */
 
 .code-block {
-    margin: 18px 0;
-    border-radius: var(--radius);
-    overflow: hidden;
-    border: none;
-    box-shadow: var(--shadow);
+	margin: 18px 0;
+	border-radius: var(--radius);
+	overflow: hidden;
+	border: none;
+	box-shadow: var(--shadow);
 }
 
 .code-header {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    padding: 8px 16px;
-    background: var(--code-bg);
-    border-bottom: none;
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	padding: 8px 16px;
+	background: var(--code-bg);
+	border-bottom: none;
 }
 
 .code-lang {
-    font-size: 12px;
-    color: var(--text-muted);
-    font-family: "SF Mono", "Cascadia Code", monospace;
-    font-weight: 600;
+	font-size: 12px;
+	/* --text-muted 在亮色主题下对 --code-bg 只有 4.41:1，差一点点不达 AA 4.5:1。
+	   换成 --text-secondary：亮色 7.25:1、暗色 9.73:1，两个主题都合格。 */
+	color: var(--text-secondary);
+	font-family: "SF Mono", "Cascadia Code", monospace;
+	font-weight: 600;
 }
 
 .code-copy {
-    padding: 4px 12px;
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-radius: 999px;
-    color: var(--text-secondary);
-    font-size: 11px;
-    font-weight: 600;
-    cursor: pointer;
-    transition: all 0.15s ease;
+	padding: 4px 12px;
+	background: var(--surface);
+	border: 1px solid var(--border);
+	border-radius: 999px;
+	color: var(--text-secondary);
+	font-size: 11px;
+	font-weight: 600;
+	cursor: pointer;
+	transition: all 0.15s ease;
 }
 
 .code-copy:hover {
-    background: var(--surface-hover);
-    color: var(--text);
+	background: var(--surface-hover);
+	color: var(--text);
 }
 
 .code-block pre {
-    padding: 16px;
-    overflow-x: auto;
-    background: var(--code-bg);
-    margin: 0;
+	padding: 16px;
+	/* 宽代码块横向滚动，不参与外层断行 */
+	overflow-x: auto;
+	overscroll-behavior-x: contain;
+	max-width: 100%;
+	background: var(--code-bg);
+	margin: 0;
 }
 
-.code-block code {
-    font-family: "SF Mono", "Cascadia Code", "Fira Code", Consolas, monospace;
-    font-size: 13px;
-    line-height: 1.65;
-    background: none;
-    padding: 0;
+.code-block code,
+.code-block pre code {
+	font-family: "SF Mono", "Cascadia Code", "Fira Code", Consolas, monospace;
+	/* 13px 偏小，13.5px + 1.7 行高在明暗主题下都更耐读 */
+	font-size: 13.5px;
+	line-height: 1.7;
+	background: none;
+	padding: 0;
+	/* 代码保持原样，交给 pre 横向滚动，绝不按字符硬断 */
+	white-space: pre;
+	overflow-wrap: normal;
+	word-break: normal;
+	tab-size: 4;
 }
 
 .inline-code {
-    font-family: "SF Mono", "Cascadia Code", "Fira Code", Consolas, monospace;
-    font-size: 13px;
-    padding: 2.5px 6px;
-    background: var(--code-bg);
-    border-radius: 4px;
-    border: none;
-    color: var(--accent);
+	font-family: "SF Mono", "Cascadia Code", "Fira Code", Consolas, monospace;
+	font-size: 13px;
+	padding: 2.5px 6px;
+	background: var(--code-bg);
+	border-radius: 4px;
+	border: none;
+	color: var(--accent);
+	/* 行内代码可能是很长的标识符，允许断行以免撑破气泡 */
+	overflow-wrap: anywhere;
 }
 
 /* ── Message Actions ───────────────────────────────────────────────────────── */
 
 .msg-actions {
-    display: flex;
-    gap: 6px;
-    margin-top: 12px;
-    opacity: 0;
-    transition: opacity 0.2s ease;
-    flex-wrap: wrap;
+	display: flex;
+	gap: 6px;
+	margin-top: 12px;
+	opacity: 0;
+	transition: opacity 0.2s ease;
+	flex-wrap: wrap;
 }
 
-.msg-row:hover .msg-actions {
-    opacity: 1;
+/* 键盘可达性：操作条原先只在 :hover 显形，纯键盘用户 Tab 进去时是隐形的
+   （opacity:0 仍可聚焦，等于"焦点丢失"）。补三条触发条件：
+   1) 鼠标悬停整行；2) 焦点落在操作条内部按钮上；3) 焦点落在该消息行任意位置。
+   :focus-within 会随后代焦点冒泡，Tab 到任一操作按钮即整条显形。 */
+.msg-row:hover .msg-actions,
+.msg-actions:focus-within,
+.msg-row:focus-within .msg-actions {
+	opacity: 1;
 }
 
 .msg-actions button {
-    min-height: 28px;
-    padding: 0 12px;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    gap: 6px;
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-radius: 999px;
-    color: var(--text-muted);
-    cursor: pointer;
-    transition: all 0.15s ease;
-    font-size: 11.5px;
-    font-weight: 600;
+	min-height: 28px;
+	padding: 0 12px;
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	gap: 6px;
+	background: var(--surface);
+	border: 1px solid var(--border);
+	border-radius: 999px;
+	color: var(--text-muted);
+	cursor: pointer;
+	transition: all 0.15s ease;
+	font-size: 11.5px;
+	font-weight: 600;
 }
 
 .msg-actions button:hover {
-    background: var(--surface-hover);
-    color: var(--text);
-    border-color: var(--text-muted);
+	background: var(--surface-hover);
+	color: var(--text);
+	border-color: var(--text-muted);
 }
 
 /* ── Streaming Cursor ──────────────────────────────────────────────────────── */
 
 .cursor {
-    display: inline-block;
-    width: 8px;
-    height: 16px;
-    background: var(--accent);
-    margin-left: 4px;
-    animation: blink 1s step-end infinite;
-    vertical-align: middle;
+	display: inline-block;
+	width: 8px;
+	height: 16px;
+	background: var(--accent);
+	margin-left: 4px;
+	border-radius: 2px;
+	/* 硬闪 step-end 比较刺眼，改成呼吸式淡入淡出，信息量相同但更安静。
+	   refresh.css 的 prefers-reduced-motion 规则会用 !important 把动画停掉，
+	   届时光标以静态方块常驻，仍然可见。 */
+	animation: cursorBreathe 1.2s ease-in-out infinite;
+	vertical-align: middle;
 }
 
-@keyframes blink {
-    0%, 100% { opacity: 1; }
-    50% { opacity: 0; }
+@keyframes cursorBreathe {
+	0%,
+	100% {
+		opacity: 1;
+	}
+	50% {
+		opacity: 0.25;
+	}
 }
 
 /* ── Error Banner ──────────────────────────────────────────────────────────── */
 
 .error-banner {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-    padding: 12px 18px;
-    margin: 8px 28px 0;
-    background: var(--error-bg);
-    border: 1px solid rgba(239, 68, 68, 0.2);
-    border-radius: var(--radius);
-    color: var(--error-text);
-    font-size: 14px;
-    font-weight: 600;
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 12px;
+	padding: 12px 18px;
+	margin: 8px 28px 0;
+	background: var(--error-bg);
+	border: 1px solid rgba(239, 68, 68, 0.2);
+	border-radius: var(--radius);
+	color: var(--error-text);
+	font-size: 14px;
+	font-weight: 600;
 }
 
 .error-banner button {
-    flex-shrink: 0;
-    width: 24px;
-    height: 24px;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    background: none;
-    border: none;
-    border-radius: 50%;
-    color: var(--error-text);
-    cursor: pointer;
-    opacity: 0.7;
-    transition: all 0.15s ease;
+	flex-shrink: 0;
+	width: 24px;
+	height: 24px;
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	background: none;
+	border: none;
+	border-radius: 50%;
+	color: var(--error-text);
+	cursor: pointer;
+	opacity: 0.7;
+	transition: all 0.15s ease;
 }
 
 .error-banner button:hover {
-    opacity: 1;
-    background: rgba(239, 68, 68, 0.1);
+	opacity: 1;
+	background: rgba(239, 68, 68, 0.1);
 }
 
 /* ── Input Area ────────────────────────────────────────────────────────────── */
 
 .input-area {
-    padding: 14px 28px 28px;
-    background: linear-gradient(
-        180deg,
-        rgba(8, 11, 16, 0),
-        rgba(8, 11, 16, 0.82) 25%,
-        var(--bg)
-    );
-    flex-shrink: 0;
+	padding: 14px 28px 28px;
+	/* 原先是写死的 rgba(8,11,16,...) 深色渐变，亮色主题下会在输入区上方糊一道
+	   灰黑带。改用主题令牌纯色（refresh.css 也是 var(--chat-canvas)）。 */
+	background: var(--bg);
+	flex-shrink: 0;
+}
+
+.asset-strip {
+	max-width: 880px;
+	margin: 0 auto 10px;
+	display: flex;
+	gap: 8px;
+	flex-wrap: wrap;
+}
+
+.asset-chip {
+	display: inline-flex;
+	align-items: center;
+	gap: 8px;
+	max-width: 260px;
+	height: 38px;
+	padding: 4px 8px;
+	background: var(--surface);
+	border: 1px solid var(--border);
+	border-radius: var(--radius-sm);
+	color: var(--text-secondary);
+	font-size: 12px;
+}
+
+.asset-chip img {
+	width: 28px;
+	height: 28px;
+	object-fit: cover;
+	border-radius: 6px;
+}
+
+.asset-chip span {
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.asset-chip button {
+	width: 20px;
+	height: 20px;
+	border: none;
+	border-radius: 50%;
+	background: var(--surface-2);
+	color: var(--text-muted);
+	cursor: pointer;
 }
 
 .input-box {
-    display: flex;
-    align-items: flex-end;
-    gap: 12px;
-    max-width: 880px;
-    min-width: 0;
-    margin: 0 auto;
-    padding: 12px 14px 12px 20px;
-    background: var(--input-bg);
-    border: none;
-    border-radius: 24px;
-    transition: all 0.2s ease;
-    box-shadow: var(--shadow-lg);
-    backdrop-filter: blur(16px);
-    -webkit-backdrop-filter: blur(16px);
+	display: flex;
+	align-items: flex-end;
+	gap: 12px;
+	max-width: 880px;
+	min-width: 0;
+	margin: 0 auto;
+	padding: 12px 14px 12px 20px;
+	background: var(--input-bg);
+	border: none;
+	border-radius: 24px;
+	transition: all 0.2s ease;
+	box-shadow: var(--shadow-lg);
+	backdrop-filter: blur(16px);
+	-webkit-backdrop-filter: blur(16px);
 }
 
 .input-box:focus-within {
-    box-shadow:
-        0 0 0 3px rgba(59, 130, 246, 0.2),
-        var(--shadow-lg);
+	box-shadow:
+		0 0 0 3px rgba(59, 130, 246, 0.2),
+		var(--shadow-lg);
 }
 
 .input-box textarea {
-    flex: 1;
-    min-width: 0;
-    padding: 6px 0;
-    background: transparent;
-    border: none;
-    color: var(--text);
-    font-size: 15px;
-    font-family: inherit;
-    line-height: 1.5;
-    resize: none;
-    outline: none;
-    max-height: 180px;
-    min-height: 24px;
+	flex: 1;
+	min-width: 0;
+	padding: 6px 0;
+	background: transparent;
+	border: none;
+	color: var(--text);
+	font-size: 15px;
+	font-family: inherit;
+	line-height: 1.5;
+	resize: none;
+	max-height: 180px;
+	min-height: 24px;
 }
 
 .input-box textarea::placeholder {
-    color: var(--text-muted);
+	color: var(--text-muted);
+}
+
+.file-input {
+	display: none;
+}
+
+.attach-btn {
+	width: 38px;
+	height: 38px;
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	background: var(--surface-2);
+	border: none;
+	border-radius: 50%;
+	color: var(--text-secondary);
+	cursor: pointer;
+	flex-shrink: 0;
+	transition: all 0.2s ease;
+}
+
+.attach-btn:hover {
+	background: var(--border);
+	color: var(--text);
 }
 
 .send-btn {
-    width: 38px;
-    height: 38px;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    background: var(--accent);
-    border: none;
-    border-radius: 50%;
-    color: #ffffff;
-    cursor: pointer;
-    flex-shrink: 0;
-    transition: all 0.2s ease;
-    box-shadow: 0 4px 12px rgba(59, 130, 246, 0.25);
+	width: 38px;
+	height: 38px;
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	background: var(--accent);
+	border: none;
+	border-radius: 50%;
+	color: #ffffff;
+	cursor: pointer;
+	flex-shrink: 0;
+	transition: all 0.2s ease;
+	box-shadow: 0 4px 12px rgba(59, 130, 246, 0.25);
 }
 
 .send-btn:hover:not(:disabled) {
-    background: var(--accent-hover);
-    transform: scale(1.05);
+	background: var(--accent-hover);
+	transform: scale(1.05);
 }
 
 .send-btn:disabled {
-    opacity: 0.4;
-    cursor: not-allowed;
-    box-shadow: none;
+	opacity: 0.4;
+	cursor: not-allowed;
+	box-shadow: none;
 }
 
 .input-hint {
-    text-align: center;
-    margin-top: 10px;
-    font-size: 11px;
-    color: var(--text-muted);
-    letter-spacing: 0.03em;
+	text-align: center;
+	margin-top: 10px;
+	font-size: 11px;
+	color: var(--text-muted);
+	letter-spacing: 0.03em;
 }
 
 /* ── Toast ─────────────────────────────────────────────────────────────────── */
 
 .toast {
-    position: fixed;
-    bottom: 24px;
-    left: 50%;
-    transform: translateX(-50%);
-    padding: 10px 20px;
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
-    color: var(--text);
-    font-size: 14px;
-    font-weight: 600;
-    box-shadow: var(--shadow-lg);
-    z-index: 200;
-    animation: toastIn 0.22s cubic-bezier(0.175, 0.885, 0.32, 1.275);
+	position: fixed;
+	bottom: 24px;
+	left: 50%;
+	transform: translateX(-50%);
+	padding: 10px 20px;
+	background: var(--surface);
+	border: 1px solid var(--border);
+	border-radius: var(--radius);
+	color: var(--text);
+	font-size: 14px;
+	font-weight: 600;
+	box-shadow: var(--shadow-lg);
+	z-index: 200;
+	animation: toastIn 0.22s cubic-bezier(0.175, 0.885, 0.32, 1.275);
 }
 
 .editor-modal-backdrop {
-    position: fixed;
-    inset: 0;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    padding: 20px;
-    background: rgba(8, 11, 16, 0.7);
-    backdrop-filter: blur(12px);
-    -webkit-backdrop-filter: blur(12px);
-    z-index: 300;
+	position: fixed;
+	inset: 0;
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	padding: 20px;
+	background: rgba(8, 11, 16, 0.7);
+	backdrop-filter: blur(12px);
+	-webkit-backdrop-filter: blur(12px);
+	z-index: 300;
 }
 
 .editor-modal {
-    width: min(720px, 100%);
-    display: flex;
-    flex-direction: column;
-    gap: 16px;
-    padding: 24px;
-    border-radius: var(--radius);
-    border: 1px solid var(--border);
-    background:
-        radial-gradient(
-            circle at top right,
-            rgba(59, 130, 246, 0.08),
-            transparent 35%
-        ),
-        var(--surface);
-    box-shadow: var(--shadow-lg);
+	width: min(720px, 100%);
+	display: flex;
+	flex-direction: column;
+	gap: 16px;
+	padding: 24px;
+	border-radius: var(--radius);
+	border: 1px solid var(--border);
+	background:
+		radial-gradient(
+		circle at top right,
+		rgba(59, 130, 246, 0.08),
+		transparent 35%
+	),
+		var(--surface);
+	box-shadow: var(--shadow-lg);
 }
 
 .editor-modal-head {
-    display: flex;
-    justify-content: space-between;
-    align-items: flex-start;
-    gap: 16px;
+	display: flex;
+	justify-content: space-between;
+	align-items: flex-start;
+	gap: 16px;
 }
 
 .editor-modal-head h3 {
-    font-size: 18px;
-    font-weight: 700;
-    margin-bottom: 4px;
-    color: var(--text);
+	font-size: 18px;
+	font-weight: 700;
+	margin-bottom: 4px;
+	color: var(--text);
 }
 
 .editor-modal-head p {
-    color: var(--text-secondary);
-    font-size: 13px;
+	color: var(--text-secondary);
+	font-size: 13px;
 }
 
 .editor-close {
-    width: 32px;
-    height: 32px;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-sm);
-    background: var(--surface);
-    color: var(--text-secondary);
-    cursor: pointer;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    transition: all 0.2s ease;
+	width: 32px;
+	height: 32px;
+	border: 1px solid var(--border);
+	border-radius: var(--radius-sm);
+	background: var(--surface);
+	color: var(--text-secondary);
+	cursor: pointer;
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	transition: all 0.2s ease;
 }
 .editor-close:hover {
-    background: var(--surface-hover);
-    color: var(--text);
-    border-color: var(--text-muted);
+	background: var(--surface-hover);
+	color: var(--text);
+	border-color: var(--text-muted);
 }
 
 .editor-modal textarea {
-    width: 100%;
-    min-height: 220px;
-    padding: 14px 16px;
-    border-radius: var(--radius-sm);
-    border: 1px solid var(--border);
-    background: var(--bg);
-    color: var(--text);
-    font: inherit;
-    resize: vertical;
-    outline: none;
-    box-shadow: inset 0 2px 4px rgba(0, 0, 0, 0.03);
-    transition: all 0.2s ease;
+	width: 100%;
+	min-height: 220px;
+	padding: 14px 16px;
+	border-radius: var(--radius-sm);
+	border: 1px solid var(--border);
+	background: var(--bg);
+	color: var(--text);
+	font: inherit;
+	resize: vertical;
+	box-shadow: inset 0 2px 4px rgba(0, 0, 0, 0.03);
+	transition: all 0.2s ease;
 }
 
 .editor-modal textarea:focus {
-    border-color: var(--accent);
-    box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.18);
+	border-color: var(--accent);
+	box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.18);
 }
 
 .editor-modal-actions {
-    display: flex;
-    justify-content: flex-end;
-    gap: 10px;
+	display: flex;
+	justify-content: flex-end;
+	gap: 10px;
 }
 
 .editor-primary,
 .editor-secondary {
-    min-height: 42px;
-    padding: 0 18px;
-    border-radius: var(--radius-sm);
-    font-size: 14px;
-    font-weight: 600;
-    cursor: pointer;
-    transition: all 0.2s ease;
+	min-height: 42px;
+	padding: 0 18px;
+	border-radius: var(--radius-sm);
+	font-size: 14px;
+	font-weight: 600;
+	cursor: pointer;
+	transition: all 0.2s ease;
 }
 
 .editor-primary {
-    border: none;
-    background: var(--accent);
-    color: #ffffff;
-    box-shadow: 0 4px 12px rgba(59, 130, 246, 0.2);
+	border: none;
+	background: var(--accent);
+	color: #ffffff;
+	box-shadow: 0 4px 12px rgba(59, 130, 246, 0.2);
 }
 .editor-primary:hover:not(:disabled) {
-    background: var(--accent-hover);
+	background: var(--accent-hover);
 }
 .editor-primary:disabled {
-    opacity: 0.45;
-    cursor: not-allowed;
-    box-shadow: none;
+	opacity: 0.45;
+	cursor: not-allowed;
+	box-shadow: none;
 }
 
 .editor-secondary {
-    border: 1px solid var(--border);
-    background: var(--surface);
-    color: var(--text-secondary);
+	border: 1px solid var(--border);
+	background: var(--surface);
+	color: var(--text-secondary);
 }
 .editor-secondary:hover {
-    background: var(--surface-hover);
-    color: var(--text);
-    border-color: var(--text-muted);
+	background: var(--surface-hover);
+	color: var(--text);
+	border-color: var(--text-muted);
 }
 
 @keyframes toastIn {
-    from {
-        opacity: 0;
-        transform: translateX(-50%) translateY(12px);
-    }
-    to {
-        opacity: 1;
-        transform: translateX(-50%) translateY(0);
-    }
+	from {
+		opacity: 0;
+		transform: translateX(-50%) translateY(12px);
+	}
+	to {
+		opacity: 1;
+		transform: translateX(-50%) translateY(0);
+	}
 }
 
 /* ── Scrollbar ─────────────────────────────────────────────────────────────── */
 
+/* Firefox / 标准属性：WebKit 伪元素在 FF 下无效，补一份保证两边观感一致 */
+html {
+	scrollbar-width: thin;
+	scrollbar-color: var(--border) transparent;
+}
+
+.messages,
+.conv-list,
+.md-content table,
+.code-block pre,
+.sys-panel textarea,
+.editor-modal textarea {
+	scrollbar-width: thin;
+	scrollbar-color: var(--border) transparent;
+}
+
 ::-webkit-scrollbar {
-    width: 6px;
-    height: 6px;
+	width: 6px;
+	height: 6px;
 }
 
 ::-webkit-scrollbar-track {
-    background: transparent;
+	background: transparent;
 }
 
 ::-webkit-scrollbar-thumb {
-    background: var(--border);
-    border-radius: 999px;
+	background: var(--border);
+	border-radius: 999px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-    background: var(--text-muted);
+	background: var(--text-muted);
+}
+
+/* 横向滚动条（宽代码块/宽表格）稍粗一点，触屏和鼠标都更容易抓住 */
+.code-block pre::-webkit-scrollbar,
+.md-content table::-webkit-scrollbar {
+	height: 9px;
 }
 
 /* ── Responsive ────────────────────────────────────────────────────────────── */
 
 @media (max-width: 980px) {
-    .sidebar {
-        position: fixed;
-        left: 0;
-        top: 0;
-        z-index: 100;
-        box-shadow: var(--shadow-lg);
-    }
+	.sidebar {
+		position: fixed;
+		left: 0;
+		top: 0;
+		z-index: 100;
+		box-shadow: var(--shadow-lg);
+	}
 
-    .sidebar.collapsed {
-        width: 0;
-        min-width: 0;
-    }
+	/* 已删除此处重复的 .sidebar.collapsed（与基础规则完全相同）
+	   和 .model-select { flex: 1 1 auto }（被 refresh.css 的 flex: 0 1 320px 覆盖）。 */
 
-    .sidebar-toggle {
-        left: 256px;
-    }
+	.sidebar-toggle {
+		left: 256px;
+	}
 
-    .top-bar {
-        padding: 16px 16px 8px;
-    }
+	.top-bar {
+		padding: 16px 16px 8px;
+	}
 
-    .mobile-sidebar-btn {
-        display: inline-flex;
-    }
+	.mobile-sidebar-btn {
+		display: inline-flex;
+	}
 
-    .model-select {
-        flex: 1 1 auto;
-    }
+	.sys-toggle {
+		white-space: nowrap;
+	}
 
-    .sys-toggle {
-        white-space: nowrap;
-    }
+	.msg-row {
+		padding: 18px 16px;
+		gap: 12px;
+	}
 
-    .msg-row {
-        padding: 18px 16px;
-        gap: 12px;
-    }
+	.msg-avatar,
+	.avatar {
+		width: 28px;
+		height: 28px;
+		font-size: 12px;
+	}
 
-    .msg-avatar,
-    .avatar {
-        width: 28px;
-        height: 28px;
-        font-size: 12px;
-    }
+	.empty-state {
+		padding: 24px 16px;
+		text-align: center;
+	}
 
-    .empty-state {
-        padding: 24px 16px;
-        text-align: center;
-    }
+	.empty-state h1 {
+		font-size: 26px;
+	}
 
-    .empty-state h1 {
-        font-size: 26px;
-    }
+	/* 已删除此处的 .empty-shortcuts 排版：refresh.css 已将其 display:none */
 
-    .empty-shortcuts {
-        flex-direction: column;
-        align-items: center;
-        gap: 10px;
-    }
+	.error-banner {
+		margin: 6px 16px 0;
+	}
 
-    .error-banner {
-        margin: 6px 16px 0;
-    }
+	.input-area {
+		padding: 10px 16px 16px;
+	}
 
-    .input-area {
-        padding: 10px 16px 16px;
-    }
-
-    .editor-modal {
-        padding: 18px;
-    }
+	.editor-modal {
+		padding: 18px;
+	}
 }
 
 @media (max-width: 640px) {
-    .model-select select,
-    .sys-toggle,
-    .save-btn {
-        min-height: 42px;
-    }
+	.model-select select,
+	.sys-toggle,
+	.save-btn {
+		min-height: 42px;
+	}
 
-    .sys-label {
-        display: none;
-    }
+	/* 已删除 .sys-label { display: none }：chat.html 里没有 .sys-label 元素。 */
 
-    .sys-toggle {
-        width: 42px;
-        padding: 0;
-        gap: 0;
-        justify-content: center;
-    }
+	.sys-toggle {
+		width: 42px;
+		padding: 0;
+		gap: 0;
+		justify-content: center;
+	}
 
-    .save-btn {
-        width: 42px;
-        height: 42px;
-    }
+	.save-btn {
+		width: 42px;
+		height: 42px;
+	}
 
-    .msg-actions {
-        opacity: 1;
-        gap: 6px;
-    }
+	/* 小屏没有 hover，操作条常驻显示（触屏用户无从"悬停"） */
+	.msg-actions {
+		opacity: 1;
+	}
 
-    .msg-actions button {
-        min-height: 32px;
-        padding: 0 10px;
-        font-size: 11px;
-    }
+	.sidebar-toggle {
+		display: none;
+	}
 
-    .sidebar-toggle {
-        display: none;
-    }
+	.editor-modal-backdrop {
+		padding: 0;
+		align-items: flex-end;
+	}
 
-    .editor-modal-backdrop {
-        padding: 0;
-        align-items: flex-end;
-    }
+	.editor-modal {
+		width: 100%;
+		border-radius: 20px 20px 0 0;
+		border-bottom: none;
+		min-height: min(72vh, 640px);
+	}
 
-    .editor-modal {
-        width: 100%;
-        border-radius: 20px 20px 0 0;
-        border-bottom: none;
-        min-height: min(72vh, 640px);
-    }
-
-    .editor-modal textarea {
-        min-height: 180px;
-    }
+	.editor-modal textarea {
+		min-height: 180px;
+	}
 }
 
 @media (max-width: 480px) {
-    .msg-header {
-        gap: 8px;
-    }
+	.msg-header {
+		gap: 8px;
+	}
 
-    .msg-content {
-        font-size: 14px;
-    }
+	.msg-content {
+		font-size: 14px;
+	}
 
-    .top-bar {
-        padding: 10px;
-    }
+	.top-bar {
+		padding: 10px;
+	}
 
-    .sys-panel {
-        padding: 0 10px 10px;
-    }
+	.sys-panel {
+		padding: 0 10px 10px;
+	}
 
-    .msg-row {
-        padding: 16px 10px;
-    }
+	.msg-row {
+		padding: 16px 10px;
+	}
 
-    .input-area {
-        padding: 10px 10px 12px;
-    }
+	.input-area {
+		padding: 10px 10px 12px;
+	}
 
-    .editor-modal-head {
-        gap: 12px;
-    }
+	.editor-modal-head {
+		gap: 12px;
+	}
 }
 
-/* ── Welcome Screen Quick Cards ── */
-.quick-cards-grid {
-    display: grid;
-    grid-template-columns: repeat(2, 1fr);
-    gap: 16px;
-    max-width: 720px;
-    width: 100%;
-    margin: 28px auto 14px;
-    padding: 0 16px;
+/* 已删除整段 .quick-cards-grid / .quick-card* （含其 640px 媒体查询）：
+   chat.html 与 chat.js 均无这些 class，欢迎页现在用的是 .starter-prompt。 */
+
+/* 停止按钮：与发送按钮同一元素、切换 class，用双类选择器 (0,2,0) 稳定压过
+   .send-btn (0,1,0)，因此不需要 !important（原先四处 !important 已移除）。 */
+.send-btn.stop-btn {
+	background: rgba(239, 68, 68, 0.15);
+	border-color: rgba(239, 68, 68, 0.3);
+	color: var(--danger);
+	box-shadow: none;
 }
 
-.quick-card {
-    display: flex;
-    align-items: center;
-    gap: 16px;
-    padding: 18px 22px;
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
-    cursor: pointer;
-    transition: all 0.22s cubic-bezier(0.4, 0, 0.2, 1);
-    text-align: left;
-    box-shadow: var(--shadow);
+.send-btn.stop-btn:hover:not(:disabled) {
+	background: rgba(239, 68, 68, 0.25);
+	color: var(--danger);
 }
 
-.quick-card:hover {
-    transform: translateY(-2px);
-    border-color: var(--accent);
-    box-shadow: var(--shadow-lg);
-    background: var(--surface-hover);
+/* ══════════════════════════════════════════════════════════════════════════════
+   以下为对话体验补强区：焦点可见性、缺失 class、状态反馈、触摸目标、窄屏。
+   放在文件末尾是为了在同特异度时压过前面的旧规则；对 refresh.css 则一律
+   靠"更高特异度"取胜，不使用 !important。
+   ══════════════════════════════════════════════════════════════════════════ */
+
+/* ── 焦点可见性 ────────────────────────────────────────────────────────────────
+   refresh.css 有 :where(button, a, input, select, textarea):focus-visible，
+   但 :where() 特异度为 0，任何带 class 的规则都能盖掉它，且它不覆盖
+   [tabindex] 元素。这里用元素/类选择器重申一遍，确保焦点环一定可见。
+   全文件已不再出现 outline: none。 */
+
+button:focus-visible,
+a:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible,
+[tabindex]:focus-visible {
+	outline: 2px solid var(--accent);
+	outline-offset: 2px;
+	/* 深色底上单靠蓝环对比可能不足，叠一层描边保证任何背景都看得见 */
+	box-shadow: 0 0 0 4px rgba(59, 130, 246, 0.22);
 }
 
-.quick-card-icon {
-    font-size: 26px;
-    flex-shrink: 0;
+/* 位于 overflow: hidden 容器内的按钮：外扩焦点环会被裁掉，改用内描边 */
+.conv-item .conv-title:focus-visible,
+.conv-item .conv-del:focus-visible,
+.sidebar-new:focus-visible,
+.sidebar-back:focus-visible,
+.code-header .code-copy:focus-visible,
+.sidebar .chat-theme-switch .theme-option:focus-visible {
+	outline: 2px solid var(--accent);
+	outline-offset: -2px;
+	box-shadow: none;
 }
 
-.quick-card-text {
-    display: flex;
-    flex-direction: column;
-    gap: 3px;
-    min-width: 0;
+/* 这三个控件前面已有 :focus 的柔光（同特异度），若不显式重申，本节的补充
+   box-shadow 会被它们压掉。放在文件末尾靠"同特异度后来者胜"拿回控制权，
+   焦点环(outline)本身不受影响，这里只是让键盘焦点的强调更一致。 */
+.model-select select:focus-visible,
+.sys-panel textarea:focus-visible,
+.editor-modal textarea:focus-visible {
+	border-color: var(--accent);
+	box-shadow: 0 0 0 4px rgba(59, 130, 246, 0.22);
 }
 
-.quick-card-text strong {
-    color: var(--text);
-    font-size: 14.5px;
-    font-weight: 700;
+/* 会话项：焦点落在标题按钮上时整行给出背景反馈，并让删除按钮显形，
+   否则键盘用户永远看不到"删除"这个操作。 */
+.conv-item:focus-within {
+	background: var(--sidebar-hover);
 }
 
-.quick-card-text span {
-    color: var(--text-secondary);
-    font-size: 12.5px;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+.conv-item:focus-within .conv-del,
+.conv-item .conv-del:focus-visible {
+	opacity: 1;
 }
 
-@media (max-width: 640px) {
-    .quick-cards-grid {
-        grid-template-columns: 1fr;
-        gap: 12px;
-    }
+/* 代码块的复制按钮同理：hover 之外补 focus-within，键盘可发现 */
+.code-block:focus-within .code-copy {
+	background: var(--surface-hover);
+	color: var(--text);
 }
 
-
-.stop-btn {
-    background: rgba(239, 68, 68, 0.15) !important;
-    border-color: rgba(239, 68, 68, 0.3) !important;
-    color: rgb(239, 68, 68) !important;
+/* ── 缺口补齐 1/2：.msg-channel ────────────────────────────────────────────────
+   chat.html 用了 .msg-channel 但已加载的 CSS 里没有任何定义，目前完全靠内联
+   style（opacity: .6 / font-size: .85em / margin-left: 8px）撑着。内联样式
+   优先级最高且不能改 HTML，所以这三条属性这里不去争夺（也不用 !important），
+   只补它没管的部分：颜色、字重、行内不换行与超长渠道名截断。
+   对比度：内联 opacity .6 会把文字与背景混合。选 var(--text) 而非
+   --text-muted 正是为此 —— 暗色 #f3f4f6 混到 --chat-canvas #0b0d12 上等效
+   约 #96979a，对比度约 6.7:1；亮色 #15181e 混到 #ffffff 上等效约 #8e9095，
+   对比度约 4.7:1。两种主题都过 WCAG AA 正文 4.5:1。
+   （若改用 --text-muted，暗色下会掉到约 2.7:1，不合格。） */
+.msg-channel {
+	display: inline-block;
+	max-width: 22ch;
+	overflow: hidden;
+	color: var(--text);
+	font-weight: 500;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+	vertical-align: baseline;
 }
 
-.stop-btn:hover {
-    background: rgba(239, 68, 68, 0.25) !important;
+/* ── 缺口补齐 2/2：.starter-icon.idea ──────────────────────────────────────────
+   refresh.css 定义了 .starter-icon 以及 .code / .image 两个变体，唯独漏了
+   chat.html 里实际使用的 .idea，导致"梳理想法"卡片图标与默认态无差别。
+   补一个紫色系变体与另两张卡区分；用双类选择器 (0,2,0) 压过
+   refresh.css 的 .starter-icon (0,1,0)。 */
+.starter-icon.idea {
+	background: rgba(139, 92, 246, 0.14);
+	color: #8b5cf6;
+}
+
+[data-theme="light"] .starter-icon.idea {
+	/* 亮色主题下加深，保证图标描边在淡紫底上足够清晰 */
+	background: rgba(109, 40, 217, 0.1);
+	color: #6d28d9;
+}
+
+/* ── 生成中 / 加载中（aria-busy）──────────────────────────────────────────────
+   纯 CSS、无新增 DOM：靠 aria-busy 属性选择器给出轻量提示。 */
+
+/* 正在流式输出的那条消息：左侧描出一条强调色轨道 */
+.msg-row[aria-busy="true"] .msg-body {
+	position: relative;
+}
+
+.msg-row[aria-busy="true"] .msg-body::before {
+	content: "";
+	position: absolute;
+	top: 2px;
+	bottom: 2px;
+	left: -12px;
+	width: 2px;
+	border-radius: 999px;
+	background: var(--accent);
+	opacity: 0.55;
+	animation: busyPulse 1.6s ease-in-out infinite;
+}
+
+/* 会话列表加载中：轻微降透明表示"内容还没定稿"。
+   不加 pointer-events: none —— loading 只在启动期为真（chat.js init 的 finally
+   里清掉），且那段时间 .loading-overlay 已铺满全屏，再禁用点击既无收益，
+   又有把用户永久卡住的风险。 */
+.conv-list[aria-busy="true"] {
+	opacity: 0.6;
+}
+
+/* 正在保存的编辑器按钮：等待光标 + 呼吸，配合按钮内既有的"处理中…"文案 */
+.editor-primary[aria-busy="true"] {
+	cursor: progress;
+	animation: busyPulse 1.6s ease-in-out infinite;
+}
+
+/* 消息容器整体 busy 时，空白区用等待光标提示"还在生成" */
+.messages[aria-busy="true"] {
+	cursor: progress;
+}
+
+/* 但落到正文与按钮上要恢复正常光标，否则选中复制/点操作会感觉卡住 */
+.messages[aria-busy="true"] .msg-content {
+	cursor: auto;
+}
+
+.messages[aria-busy="true"] button {
+	cursor: pointer;
+}
+
+@keyframes busyPulse {
+	0%,
+	100% {
+		opacity: 0.55;
+	}
+	50% {
+		opacity: 1;
+	}
+}
+
+/* ── 禁用态：:disabled 与 [aria-disabled="true"] 一致化 ────────────────────────
+   HTML 里两种写法都在用（发送/附件用 :disabled，消息操作与重试上传用
+   aria-disabled）。aria-disabled 的元素仍可聚焦、仍会触发 click，视觉上
+   必须和真禁用一样明确，否则用户不知道为什么点了没反应。 */
+.msg-actions button[aria-disabled="true"],
+.asset-chip button[aria-disabled="true"],
+.asset-chip[aria-disabled="true"],
+.attach-btn[aria-disabled="true"],
+.send-btn[aria-disabled="true"],
+.editor-primary[aria-disabled="true"],
+button:disabled {
+	opacity: 0.45;
+	cursor: not-allowed;
+	box-shadow: none;
+}
+
+/* 禁用态不应再有 hover 变化，否则看起来"还能点"。
+   （不含 .asset-chip button：它的基础规则 .asset-chip button 与本选择器
+   同特异度但位置更靠后，写在这里也争不过，靠上面的 opacity 表达禁用即可。） */
+.msg-actions button[aria-disabled="true"]:hover,
+.attach-btn[aria-disabled="true"]:hover,
+.attach-btn:disabled:hover {
+	background: transparent;
+	color: var(--text-muted);
+	transform: none;
+}
+
+.attach-btn:disabled,
+.attach-btn[aria-disabled="true"] {
+	/* refresh.css 把 .attach-btn 背景改成 transparent 且没写禁用态，这里补上 */
+	opacity: 0.45;
+	cursor: not-allowed;
+}
+
+/* 已禁用的按钮仍要能被看见焦点（aria-disabled 元素可聚焦） */
+.msg-actions button[aria-disabled="true"]:focus-visible,
+.asset-chip button[aria-disabled="true"]:focus-visible {
+	opacity: 0.75;
+}
+
+/* ── 可读性微调 ────────────────────────────────────────────────────────────────
+   refresh.css 把若干辅助文案压到 10px，中文在该字号下笔画粘连、难读。
+   用更高特异度小幅回调，不动布局。 */
+.input-area .input-hint {
+	font-size: 11px;
+	line-height: 1.6;
+}
+
+.starter-prompt .starter-copy small {
+	font-size: 11.5px;
+	line-height: 1.45;
+}
+
+.starter-prompt .starter-copy strong {
+	font-size: 12.5px;
+}
+
+/* 时间戳保持 12px/--text-muted：暗色 #7d838e 对 #0b0d12 约 5.1:1、
+   亮色 #6d737e 对 #ffffff 约 5.0:1，均满足 AA。此处不再改色。 */
+
+/* ── 触摸目标 ≥ 40×40（≤768px）───────────────────────────────────────────────
+   refresh.css 把图标按钮压到 32/36px（.msg-actions button、.code-copy 32px，
+   .conv-del 28px，.attach-btn/.send-btn 36px），移动端低于 40px 的可点区域
+   容易误触。这里在窄屏用更高特异度放大到 40×40，图标本身尺寸不变。 */
+@media (max-width: 768px) {
+	.msg-body .msg-actions button,
+	.code-header .code-copy {
+		width: 40px;
+		min-width: 40px;
+		height: 40px;
+		min-height: 40px;
+	}
+
+	/* 图标不跟着放大，只扩大命中区。
+	   （.code-copy 内是 .copy-glyph 纯 CSS 图形而非 svg，故不列入此选择器。） */
+	.msg-body .msg-actions svg {
+		width: 16px;
+		height: 16px;
+	}
+
+	.input-box .attach-btn,
+	.input-box .send-btn {
+		width: 40px;
+		min-width: 40px;
+		height: 40px;
+	}
+
+	.top-bar .mobile-sidebar-btn,
+	.top-bar .sys-toggle,
+	.top-bar .save-btn {
+		width: 40px;
+		min-width: 40px;
+		height: 40px;
+		min-height: 40px;
+	}
+
+	/* 会话项整体加高，删除按钮撑到 40×40 且常驻可见（触屏没有 hover） */
+	.sidebar .conv-item {
+		min-height: 44px;
+		padding: 2px 6px 2px 10px;
+	}
+
+	.sidebar .conv-item .conv-del {
+		width: 40px;
+		min-width: 40px;
+		height: 40px;
+		opacity: 1;
+	}
+
+	.sidebar .chat-theme-switch .theme-option {
+		min-height: 40px;
+	}
+
+	.sidebar .sidebar-new,
+	.sidebar .sidebar-back {
+		min-height: 40px;
+	}
+
+	.sidebar .sidebar-back {
+		width: 40px;
+		height: 40px;
+	}
+
+	/* 附件 chip 内的小按钮不适合直接放大到 40px（会撑破 chip），
+	   改用伪元素把命中区向外扩到 40×40，视觉尺寸不变。 */
+	.asset-strip .asset-chip {
+		min-height: 44px;
+	}
+
+	.asset-strip .asset-chip button {
+		position: relative;
+		width: 24px;
+		height: 24px;
+	}
+
+	.asset-strip .asset-chip button::after {
+		content: "";
+		position: absolute;
+		/* (40 - 24) / 2 = 8 */
+		inset: -8px;
+	}
+
+	/* 错误横幅里的关闭/重连按钮同样偏小 */
+	.error-banner button {
+		width: 40px;
+		height: 40px;
+	}
+}
+
+/* ── 窄屏（<768px）：侧栏抽屉 + 输入区始终可用 ──────────────────────────────── */
+@media (max-width: 768px) {
+	/* 侧栏在 ≤980px 已是 position: fixed 抽屉。展开时给主区盖一层压暗遮罩，
+	   明确"抽屉是浮在上面的临时层"，并拦住主区的误触 —— 抽屉展开时若能点到
+	   下方内容，一次误触就可能直接把消息发出去。用 .chat-main 的伪元素实现，
+	   不新增 DOM。
+	   纯 CSS 无法"点遮罩关闭抽屉"，所以必须保证关闭入口浮在遮罩之上：
+	   .sidebar(z 100) / .sidebar-toggle(z 90) / 下面把 .top-bar 提到 z 70，
+	   遮罩本身 z 60。任一宽度下都至少有一个可点的关闭按钮，不会形成死锁。 */
+	.sidebar:not(.collapsed) ~ .chat-main::before {
+		content: "";
+		position: absolute;
+		inset: 0;
+		z-index: 60;
+		background: rgba(0, 0, 0, 0.38);
+	}
+
+	/* 顶栏（含"打开会话列表"按钮）必须浮在遮罩之上，否则 ≤640px 时
+	   .sidebar-toggle 已 display:none，用户将无法关闭抽屉。 */
+	.chat-main .top-bar {
+		position: relative;
+		z-index: 70;
+	}
+
+	/* 消息气泡宽度：.msg-content 的 max-width 已用 min(...,100%) 封顶，
+	   窄屏无需再写一遍（避免制造新的冗余规则）。 */
+
+	/* 输入区在小屏必须始终可见可提交：
+	   .chat-main 是列向 flex，.input-area 已 flex-shrink: 0，
+	   这里再显式钉住它不被消息流挤压，并给底部安全区留白（刘海屏/手势条）。 */
+	.chat-main .input-area {
+		flex: 0 0 auto;
+		padding-bottom: max(12px, env(safe-area-inset-bottom));
+	}
+
+	/* 软键盘弹出时输入框最多占 30vh，保证发送按钮不被顶出可视区 */
+	.input-box textarea {
+		max-height: 30vh;
+	}
+}
+
+/* 软键盘会压缩视口：100vh 在移动浏览器里是"不含键盘"的固定高度，
+   导致键盘弹出后输入区被顶到屏幕外。dvh 随可视视口收缩，输入区始终在屏内。
+   放在 @supports 里，不支持 dvh 的浏览器仍用原来的 100vh。
+   （不在此处改 .sidebar 高度：refresh.css 后加载且同特异度，改了也是死规则。） */
+@supports (height: 100dvh) {
+	.chat-main {
+		height: 100dvh;
+	}
 }

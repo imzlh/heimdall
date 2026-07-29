@@ -1,0 +1,395 @@
+import { assertEquals, assertExists, assertLess } from "@std/assert"
+import { setCapabilities } from "../store/capabilities.ts"
+import { KV_KEYS, setKvForTesting } from "../store/kv.ts"
+import { upsertChannel } from "../store/channels.ts"
+import type { Channel } from "../types/channel.ts"
+import { forwardInference, type ForwardOutcome } from "./forward.ts"
+import { parseInbound } from "./request.ts"
+
+function channel(id: string, model: string, priority: number): Channel {
+	return {
+		id,
+		name: id,
+		enabled: true,
+		priority,
+		apiKey: `key-${id}`,
+		compat: {
+			openai: {
+				baseUrl: `https://${id}.example.com`,
+				models: [model],
+				onlyEndpoint: "chat",
+			},
+		},
+		createdAt: "2026-01-01T00:00:00.000Z",
+		updatedAt: "2026-01-01T00:00:00.000Z",
+	}
+}
+
+function inbound(model: string, idempotencyKey = false, stream = false) {
+	const headers = new Headers({ "content-type": "application/json" })
+	if (idempotencyKey) headers.set("idempotency-key", "retry-test")
+	const value = parseInbound({
+		method: "POST",
+		path: "/v1/chat/completions",
+		headers,
+		bodyBytes: new TextEncoder().encode(JSON.stringify({
+			model,
+			messages: [{ role: "user", content: "hello" }],
+			stream,
+		})),
+	})
+	assertExists(value)
+	return value
+}
+
+Deno.test({
+	name: "all rate-limited upstreams return 429 with the earliest Retry-After",
+	permissions: { env: true, read: true, write: true },
+	fn: async () => {
+		const kv = await Deno.openKv(":memory:")
+		setKvForTesting(kv)
+		const model = "rate-limited-model"
+		await upsertChannel(channel("rate-a", model, 2))
+		await upsertChannel(channel("rate-b", model, 1))
+
+		const originalFetch = globalThis.fetch
+		let calls = 0
+		globalThis.fetch = (() => {
+			calls++
+			return Promise.resolve(
+				new Response("busy", {
+					status: 429,
+					headers: { "retry-after": calls === 1 ? "17" : "5" },
+				}),
+			)
+		}) as typeof fetch
+		try {
+			const response = await forwardInference(inbound(model))
+			assertEquals(response.status, 429)
+			assertEquals(response.headers.get("retry-after"), "5")
+			assertEquals(calls, 2)
+		} finally {
+			globalThis.fetch = originalFetch
+			kv.close()
+		}
+	},
+})
+
+Deno.test({
+	name: "OpenAI reset headers supply Retry-After when a 429 omits it",
+	permissions: { env: true, read: true, write: true },
+	fn: async () => {
+		const kv = await Deno.openKv(":memory:")
+		setKvForTesting(kv)
+		const model = "provider-reset-model"
+		await upsertChannel(channel("provider-reset", model, 1))
+		const originalFetch = globalThis.fetch
+		globalThis.fetch = (() =>
+			Promise.resolve(
+				new Response("busy", {
+					status: 429,
+					headers: {
+						"x-ratelimit-remaining-requests": "0",
+						"x-ratelimit-reset-requests": "3s",
+					},
+				}),
+			)) as typeof fetch
+		try {
+			const response = await forwardInference(inbound(model))
+			assertEquals(response.status, 429)
+			assertEquals(response.headers.get("retry-after"), "3")
+		} finally {
+			globalThis.fetch = originalFetch
+			kv.close()
+		}
+	},
+})
+
+Deno.test({
+	name: "configured NDJSON upstream is normalized to SSE with usage",
+	permissions: { env: true, read: true, write: true },
+	fn: async () => {
+		const kv = await Deno.openKv(":memory:")
+		setKvForTesting(kv)
+		const model = "ndjson-model"
+		const configured = channel("ndjson", model, 1)
+		configured.compat.openai!.transport = { streamFormat: "ndjson" }
+		await upsertChannel(configured)
+		const originalFetch = globalThis.fetch
+		globalThis.fetch = (() =>
+			Promise.resolve(
+				new Response(
+					'{"choices":[{"delta":{"content":"hello"}}]}\n' +
+						'{"choices":[],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}\n',
+					{ headers: { "content-type": "application/json" } },
+				),
+			)) as typeof fetch
+		const outcomes: ForwardOutcome[] = []
+		try {
+			const response = await forwardInference(inbound(model, false, true), {
+				onResult: (outcome) => {
+					outcomes.push(outcome)
+				},
+			})
+			assertEquals(response.headers.get("content-type"), "text/event-stream; charset=utf-8")
+			assertEquals(
+				await response.text(),
+				'data: {"choices":[{"delta":{"content":"hello"}}]}\n\n' +
+					'data: {"choices":[],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}\n\n',
+			)
+			assertEquals(outcomes[0]?.terminal, "success")
+			assertEquals(outcomes[0]?.usage, {
+				promptTokens: 3,
+				completionTokens: 2,
+				totalTokens: 5,
+			})
+		} finally {
+			globalThis.fetch = originalFetch
+			kv.close()
+		}
+	},
+})
+
+Deno.test({
+	name: "Retry-After on 503 suppresses immediate same-channel replay",
+	permissions: { env: true, read: true, write: true },
+	fn: async () => {
+		const kv = await Deno.openKv(":memory:")
+		setKvForTesting(kv)
+		const model = "maintenance-model"
+		await upsertChannel(channel("maintenance", model, 1))
+
+		const originalFetch = globalThis.fetch
+		let calls = 0
+		globalThis.fetch = (() => {
+			calls++
+			return Promise.resolve(
+				new Response("maintenance", {
+					status: 503,
+					headers: { "retry-after": "11" },
+				}),
+			)
+		}) as typeof fetch
+		try {
+			const response = await forwardInference(inbound(model, true))
+			assertEquals(response.status, 503)
+			assertEquals(response.headers.get("retry-after"), "11")
+			assertEquals(calls, 1)
+		} finally {
+			globalThis.fetch = originalFetch
+			kv.close()
+		}
+	},
+})
+
+Deno.test({
+	name: "an empty 200 inference response is treated as an upstream failure",
+	permissions: { env: true, read: true, write: true },
+	fn: async () => {
+		const kv = await Deno.openKv(":memory:")
+		setKvForTesting(kv)
+		const model = "empty-response-model"
+		await upsertChannel(channel("empty", model, 1))
+		const originalFetch = globalThis.fetch
+		globalThis.fetch = (() =>
+			Promise.resolve(
+				new Response(null, {
+					status: 200,
+					headers: { "content-type": "application/json" },
+				}),
+			)) as typeof fetch
+		try {
+			const response = await forwardInference(inbound(model))
+			assertEquals(response.status, 502)
+			assertEquals((await response.json()).error, "upstream returned an empty response")
+		} finally {
+			globalThis.fetch = originalFetch
+			kv.close()
+		}
+	},
+})
+
+Deno.test({
+	name: "an HTTP 200 provider error envelope is a 502 and is not replayed",
+	permissions: { env: true, read: true, write: true },
+	fn: async () => {
+		const kv = await Deno.openKv(":memory:")
+		setKvForTesting(kv)
+		const model = "error-envelope-model"
+		await upsertChannel(channel("error-envelope-a", model, 2))
+		await upsertChannel(channel("error-envelope-b", model, 1))
+		const originalFetch = globalThis.fetch
+		let calls = 0
+		globalThis.fetch = (() => {
+			calls++
+			return Promise.resolve(Response.json({ error: { message: "quota backend failed" } }))
+		}) as typeof fetch
+		const outcomes: ForwardOutcome[] = []
+		try {
+			const response = await forwardInference(inbound(model), {
+				onResult: (outcome) => {
+					outcomes.push(outcome)
+				},
+			})
+			assertEquals(response.status, 502)
+			assertEquals(await response.json(), {
+				error: { message: "quota backend failed", type: "upstream_error" },
+			})
+			assertEquals(calls, 1)
+			assertEquals(outcomes.map(({ status, terminal }) => ({ status, terminal })), [{
+				status: 502,
+				terminal: "upstream_error",
+			}])
+		} finally {
+			globalThis.fetch = originalFetch
+			kv.close()
+		}
+	},
+})
+
+Deno.test({
+	name: "client abort cancels a stalled non-stream upstream body",
+	permissions: { env: true, read: true, write: true },
+	fn: async () => {
+		const kv = await Deno.openKv(":memory:")
+		setKvForTesting(kv)
+		const model = "abort-body-model"
+		await upsertChannel(channel("abort-body", model, 1))
+		const originalFetch = globalThis.fetch
+		globalThis.fetch = (() =>
+			Promise.resolve(
+				new Response(new ReadableStream<Uint8Array>({}), {
+					status: 200,
+					headers: { "content-type": "application/json" },
+				}),
+			)) as typeof fetch
+		const controller = new AbortController()
+		const started = performance.now()
+		try {
+			const pending = forwardInference(inbound(model), {}, { signal: controller.signal })
+			setTimeout(() => controller.abort(), 5)
+			const response = await pending
+			assertEquals(response.status, 499)
+			assertLess(performance.now() - started, 500)
+		} finally {
+			globalThis.fetch = originalFetch
+			kv.close()
+		}
+	},
+})
+
+Deno.test({
+	name: "client abort while copying an upstream 4xx returns 499",
+	permissions: { env: true, read: true, write: true },
+	fn: async () => {
+		const kv = await Deno.openKv(":memory:")
+		setKvForTesting(kv)
+		const model = "abort-error-body-model"
+		await upsertChannel(channel("abort-error-body", model, 1))
+		const originalFetch = globalThis.fetch
+		globalThis.fetch = (() =>
+			Promise.resolve(
+				new Response(new ReadableStream<Uint8Array>({}), {
+					status: 400,
+					headers: { "content-type": "application/json" },
+				}),
+			)) as typeof fetch
+		const controller = new AbortController()
+		try {
+			const pending = forwardInference(inbound(model), {}, { signal: controller.signal })
+			setTimeout(() => controller.abort(), 5)
+			const response = await pending
+			assertEquals(response.status, 499)
+			assertEquals((await response.json()).error, "client cancelled request")
+		} finally {
+			globalThis.fetch = originalFetch
+			kv.close()
+		}
+	},
+})
+
+Deno.test({
+	name: "a split-origin alternate can succeed after the distinct-channel attempt budget is full",
+	permissions: { env: true, read: true, write: true },
+	fn: async () => {
+		const kv = await Deno.openKv(":memory:")
+		setKvForTesting(kv)
+		const model = "split-origin-fallback-model"
+		const split: Channel = {
+			...channel("split-origin", model, 3),
+			compat: {
+				openai: {
+					baseUrl: "https://split-openai.example.com",
+					models: [model],
+					onlyEndpoint: "chat",
+				},
+				anthropic: {
+					baseUrl: "https://split-anthropic.example.com",
+					models: [model],
+					onlyEndpoint: "messages",
+				},
+			},
+		}
+		const limitA = channel("limit-a", model, 2)
+		const limitB = channel("limit-b", model, 1)
+		for (const candidate of [split, limitA, limitB]) await upsertChannel(candidate)
+		await setCapabilities(split.id, {
+			probedAt: Date.now(),
+			openai: { reachable: true, endpoints: { chat: true }, models: [model] },
+			anthropic: { reachable: true, endpoints: { messages: true }, models: [model] },
+		})
+		for (const candidate of [limitA, limitB]) {
+			await setCapabilities(candidate.id, {
+				probedAt: Date.now(),
+				openai: { reachable: true, endpoints: { chat: true }, models: [model] },
+			})
+		}
+		await kv.set(KV_KEYS.protocolHealth(split.id, "openai"), {
+			channelId: split.id,
+			status: "available",
+			consecutiveFailures: 0,
+		})
+		// Keep the alternate selectable but behind all available native routes.
+		await kv.set(KV_KEYS.protocolHealth(split.id, "anthropic"), {
+			channelId: split.id,
+			status: "uncertain",
+			consecutiveFailures: 0,
+		})
+
+		const originalFetch = globalThis.fetch
+		const calls: string[] = []
+		globalThis.fetch = ((input: RequestInfo | URL) => {
+			calls.push(String(input))
+			if (new URL(String(input)).origin !== "https://split-anthropic.example.com") {
+				return Promise.resolve(new Response("temporarily unavailable", { status: 503 }))
+			}
+			return Promise.resolve(Response.json({
+				id: "msg_alternate",
+				type: "message",
+				role: "assistant",
+				model,
+				content: [{ type: "text", text: "alternate worked" }],
+				stop_reason: "end_turn",
+				stop_sequence: null,
+				usage: { input_tokens: 2, output_tokens: 3 },
+			}))
+		}) as typeof fetch
+		try {
+			const response = await forwardInference(inbound(model))
+			assertEquals(response.status, 200)
+			const body = await response.json() as {
+				choices: Array<{ message: { content: string } }>
+			}
+			assertEquals(body.choices[0]?.message.content, "alternate worked")
+			assertEquals(calls.map((url) => new URL(url).origin), [
+				"https://split-openai.example.com",
+				"https://limit-a.example.com",
+				"https://limit-b.example.com",
+				"https://split-anthropic.example.com",
+			])
+		} finally {
+			globalThis.fetch = originalFetch
+			kv.close()
+		}
+	},
+})

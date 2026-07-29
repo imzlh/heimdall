@@ -1,8 +1,8 @@
 import type { Channel, ProtocolCompat, ResolvedRoute } from "../types/channel.ts"
 import type { ChannelCapabilities, EndpointSupport, ProbedProtocol } from "../types/capability.ts"
 import {
-	ENDPOINT_PROTOCOL,
 	type CompatLevel,
+	ENDPOINT_PROTOCOL,
 	type EndpointKind,
 	isModelListing,
 	type WireProtocol,
@@ -32,7 +32,13 @@ export function otherProtocol(p: WireProtocol): WireProtocol {
 export function normalizeBaseUrl(url: string | undefined): string | undefined {
 	if (!url) return undefined
 	const trimmed = url.trim().replace(/\/+$/, "")
-	return trimmed.length > 0 ? trimmed : undefined
+	const normalized = trimmed.replace(/\/v1$/, "").replace(/\/+$/, "")
+	return normalized.length > 0 ? normalized : undefined
+}
+
+/** Resolve a client-visible model id to the id expected by this channel. */
+export function mapRequestedModel(channel: Channel, model: string): string {
+	return channel.modelMap?.[model] ?? model
 }
 
 /** Declared with a base URL and not manually disabled (`none`). */
@@ -99,7 +105,7 @@ export function canServeModel(
 	model: string,
 	caps: ChannelCapabilities | undefined,
 ): boolean {
-	return effectiveModels(channel, protocol, caps).includes(model)
+	return effectiveModels(channel, protocol, caps).includes(mapRequestedModel(channel, model))
 }
 
 /**
@@ -156,6 +162,11 @@ export function validateChannel(
 	if (isServable(oa)) {
 		if (caps?.openai && !caps.openai.reachable) {
 			errors.push("OpenAI 源探测不可达（baseUrl 或密钥无效），已打回")
+		} else if (
+			caps?.openai &&
+			!hasInferenceEndpoint("openai", effectiveEndpoints("openai", oa, caps.openai))
+		) {
+			errors.push("OpenAI 源未探测到可用推理端点，请指定 onlyEndpoint，已打回")
 		} else if (!isEnumerable(channel, "openai", caps)) {
 			errors.push("OpenAI 源无 /v1/models 且未手动指定模型，无法枚举，已打回")
 		}
@@ -164,6 +175,11 @@ export function validateChannel(
 	if (isServable(an)) {
 		if (caps?.anthropic && !caps.anthropic.reachable) {
 			errors.push("Anthropic 源探测不可达（baseUrl 或密钥无效），已打回")
+		} else if (
+			caps?.anthropic &&
+			!hasInferenceEndpoint("anthropic", effectiveEndpoints("anthropic", an, caps.anthropic))
+		) {
+			errors.push("Anthropic 源未探测到可用推理端点，请指定 onlyEndpoint，已打回")
 		} else if (!isEnumerable(channel, "anthropic", caps)) {
 			errors.push(
 				"Anthropic 源未手动指定模型，且无完全兼容（可枚举）的 OpenAI 源可继承，已打回",
@@ -182,6 +198,15 @@ function defaultEndpoints(protocol: WireProtocol): EndpointSupport {
 	return protocol === "openai" ? { chat: true } : { messages: true }
 }
 
+function hasInferenceEndpoint(protocol: WireProtocol, endpoints: EndpointSupport): boolean {
+	return protocol === "openai"
+		? Boolean(
+			endpoints.chat || endpoints.completions || endpoints.responses || endpoints.embeddings ||
+				endpoints.images,
+		)
+		: Boolean(endpoints.messages)
+}
+
 function singleEndpoint(only: NonNullable<ProtocolCompat["onlyEndpoint"]>): EndpointSupport {
 	switch (only) {
 		case "chat":
@@ -193,10 +218,6 @@ function singleEndpoint(only: NonNullable<ProtocolCompat["onlyEndpoint"]>): Endp
 	}
 }
 
-function anyTrue(ep: EndpointSupport): boolean {
-	return Object.values(ep).some(Boolean)
-}
-
 /** Effective endpoint support: manual override -> probed -> optimistic default. */
 export function effectiveEndpoints(
 	protocol: WireProtocol,
@@ -204,7 +225,21 @@ export function effectiveEndpoints(
 	probed: ProbedProtocol | undefined,
 ): EndpointSupport {
 	if (manual.onlyEndpoint) return singleEndpoint(manual.onlyEndpoint)
-	if (probed?.endpoints && anyTrue(probed.endpoints)) return probed.endpoints
+	// Once a probe has produced an endpoint map, an all-false map is meaningful:
+	// it says the configured inference paths were observed missing. Falling back
+	// to the optimistic chat/messages defaults here would let a separate health
+	// URL (or a manual model list) route traffic to a known 404 endpoint.
+	if (probed?.endpoints) {
+		const inferenceKeys = protocol === "openai"
+			? ["chat", "completions", "responses", "embeddings", "images"]
+			: ["messages"]
+		// Older snapshots may only contain a model-listing bit. Preserve the
+		// historical optimistic default in that case; an explicit inference key,
+		// including `false`, is authoritative.
+		if (inferenceKeys.some((key) => Object.hasOwn(probed.endpoints, key))) {
+			return probed.endpoints
+		}
+	}
 	return defaultEndpoints(protocol)
 }
 
@@ -270,26 +305,33 @@ export function resolveRoute(
 	inbound: EndpointKind,
 	model: string,
 	caps: ChannelCapabilities | undefined,
+	preferredProtocol?: WireProtocol,
 ): ResolvedRoute | null {
 	if (isModelListing(inbound)) return null
 	if (!channel.enabled) return null
 
 	const inboundProto = ENDPOINT_PROTOCOL[inbound]
-	const order: WireProtocol[] = [inboundProto, otherProtocol(inboundProto)]
+	const order: WireProtocol[] = preferredProtocol
+		? [preferredProtocol, otherProtocol(preferredProtocol)]
+		: [inboundProto, otherProtocol(inboundProto)]
 
 	for (const upstreamProto of order) {
 		const manual = channel.compat[upstreamProto]
 		if (!isServable(manual)) continue
+		// Capability reachability is protocol-scoped. On split-origin channels a
+		// healthy sibling must not make an explicitly failed protocol routable.
+		const probed = caps?.[upstreamProto]
+		if (probed && !probed.reachable) continue
 		if (!canServeModel(channel, upstreamProto, model, caps)) continue
 
-		const endpoints = effectiveEndpoints(upstreamProto, manual, caps?.[upstreamProto])
+		const endpoints = effectiveEndpoints(upstreamProto, manual, probed)
 		const target = chooseTarget(inbound, upstreamProto, endpoints)
 		if (!target) continue
 
 		return {
 			channel,
 			upstreamProtocol: upstreamProto,
-			level: deriveLevel(upstreamProto, manual.level, caps?.[upstreamProto]),
+			level: deriveLevel(upstreamProto, manual.level, probed),
 			baseUrl: normalizeBaseUrl(manual.baseUrl)!,
 			requiresConversion: target !== inbound,
 		}

@@ -1,4 +1,4 @@
-import { assertEquals } from "jsr:@std/assert"
+import { assertEquals } from "@std/assert"
 import type { AntRequest, AntResponse, OAIChatRequest, OAIChatResponse } from "./types.ts"
 import {
 	anthropicRequestToOpenAI,
@@ -35,7 +35,7 @@ Deno.test("anthropic->openai: image block becomes image_url data URL", () => {
 		}],
 	}
 	const out = anthropicRequestToOpenAI(req)
-	const parts = out.messages[0].content as Array<Record<string, unknown>>
+	const parts = out.messages[0].content as unknown as Array<Record<string, unknown>>
 	assertEquals(parts[1], { type: "image_url", image_url: { url: "data:image/png;base64,AAAA" } })
 })
 
@@ -44,7 +44,10 @@ Deno.test("anthropic->openai: tool_use becomes tool_calls, tool_result becomes t
 		model: "m",
 		max_tokens: 10,
 		messages: [
-			{ role: "assistant", content: [{ type: "tool_use", id: "t1", name: "get", input: { q: 1 } }] },
+			{
+				role: "assistant",
+				content: [{ type: "tool_use", id: "t1", name: "get", input: { q: 1 } }],
+			},
 			{ role: "user", content: [{ type: "tool_result", tool_use_id: "t1", content: "42" }] },
 		],
 	}
@@ -71,7 +74,7 @@ Deno.test("openai->anthropic response: tool_calls -> tool_use + stop_reason", ()
 			message: {
 				role: "assistant",
 				content: null,
-				tool_calls: [{ id: "c1", type: "function", function: { name: "f", arguments: "{\"a\":1}" } }],
+				tool_calls: [{ id: "c1", type: "function", function: { name: "f", arguments: '{"a":1}' } }],
 			},
 			finish_reason: "tool_calls",
 		}],
@@ -105,7 +108,11 @@ Deno.test("openai->anthropic request: consecutive tool + user merge into one use
 		model: "m",
 		max_tokens: 50,
 		messages: [
-			{ role: "assistant", content: null, tool_calls: [{ id: "t1", type: "function", function: { name: "f", arguments: "{}" } }] },
+			{
+				role: "assistant",
+				content: null,
+				tool_calls: [{ id: "t1", type: "function", function: { name: "f", arguments: "{}" } }],
+			},
 			{ role: "tool", tool_call_id: "t1", content: "result" },
 			{ role: "user", content: "thanks" },
 		],
@@ -115,7 +122,7 @@ Deno.test("openai->anthropic request: consecutive tool + user merge into one use
 	assertEquals(out.messages[0].role, "assistant")
 	const user = out.messages[1]
 	assertEquals(user.role, "user")
-	const blocks = user.content as Array<Record<string, unknown>>
+	const blocks = user.content as unknown as Array<Record<string, unknown>>
 	assertEquals(blocks[0].type, "tool_result")
 	assertEquals(blocks[1], { type: "text", text: "thanks" })
 })
@@ -137,4 +144,86 @@ Deno.test("anthropic->openai response: max_tokens stop maps to length", () => {
 	assertEquals(out.choices[0].finish_reason, "length")
 	assertEquals(out.choices[0].message.content, "hello")
 	assertEquals(out.usage, { prompt_tokens: 3, completion_tokens: 4, total_tokens: 7 })
+})
+
+// ── generic field passthrough (response_format, seed, …) ──────────────
+
+Deno.test("openai->anthropic request: passes through response_format and sampling controls", () => {
+	const req: OAIChatRequest = {
+		model: "m",
+		max_tokens: 10,
+		messages: [{ role: "user", content: "hi" }],
+		response_format: { type: "json_schema", json_schema: { name: "x", schema: {} } },
+		seed: 42,
+		presence_penalty: 0.5,
+		frequency_penalty: -0.25,
+		n: 2,
+		logprobs: true,
+		user: "u-1",
+		metadata: { trace: "abc" },
+		reasoning_effort: "high",
+	}
+	const out = openAIRequestToAnthropic(req) as unknown as Record<string, unknown>
+	assertEquals(out.response_format, {
+		type: "json_schema",
+		json_schema: { name: "x", schema: {} },
+	})
+	assertEquals(out.seed, 42)
+	assertEquals(out.presence_penalty, 0.5)
+	assertEquals(out.frequency_penalty, -0.25)
+	assertEquals(out.n, 2)
+	assertEquals(out.logprobs, true)
+	assertEquals(out.user, "u-1")
+	assertEquals(out.metadata, { trace: "abc" })
+	assertEquals(out.reasoning_effort, "high")
+})
+
+Deno.test("anthropic->openai request: passes through response_format and sampling controls", () => {
+	const req: AntRequest = {
+		model: "m",
+		max_tokens: 10,
+		messages: [{ role: "user", content: "hi" }],
+		response_format: { type: "json_object" },
+		seed: 7,
+		presence_penalty: 0.1,
+		metadata: { user_id: "u-9" },
+		reasoning_effort: "low",
+	}
+	const out = anthropicRequestToOpenAI(req) as unknown as Record<string, unknown>
+	assertEquals(out.response_format, { type: "json_object" })
+	assertEquals(out.seed, 7)
+	assertEquals(out.presence_penalty, 0.1)
+	assertEquals(out.metadata, { user_id: "u-9" })
+	assertEquals(out.reasoning_effort, "low")
+})
+
+Deno.test("passthrough never clobbers converter-owned fields (max_tokens/top_p/stop)", () => {
+	// A malicious/odd inbound body carrying protocol-native keys must not
+	// override the values the converter deliberately computed.
+	const req = {
+		model: "m",
+		messages: [{ role: "user", content: "hi" }],
+		max_tokens: 30,
+		top_p: 0.9,
+		stop: ["END"],
+		// Not in the allowlist -> must be dropped, not forwarded.
+		anthropic_only_secret: "leak",
+	} as unknown as OAIChatRequest
+	const out = openAIRequestToAnthropic(req) as unknown as Record<string, unknown>
+	assertEquals(out.max_tokens, 30)
+	assertEquals(out.top_p, 0.9)
+	assertEquals(out.stop_sequences, ["END"])
+	assertEquals("stop" in out, false)
+	assertEquals("anthropic_only_secret" in out, false)
+})
+
+Deno.test("openai->anthropic: tool_choice none removes tools instead of enabling auto", () => {
+	const out = openAIRequestToAnthropic({
+		model: "claude",
+		messages: [{ role: "user", content: "answer directly" }],
+		tools: [{ type: "function", function: { name: "dangerous" } }],
+		tool_choice: "none",
+	})
+	assertEquals(out.tools, undefined)
+	assertEquals(out.tool_choice, undefined)
 })

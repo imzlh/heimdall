@@ -4,8 +4,9 @@
 > **兼容性（compatibility）** 而非固定类型，将其路由到可用的上游渠道，必要时
 > 在协议之间做格式转换，并提供管理后台、计费/统计、插件、对话记录等能力。
 
-本项目是对旧实现 (`/data/proj`) 的**全面重写**。旧代码保持只读，不被覆盖。
-前端 (`ui/`) 也全新重写：精简的管理控制台 + 直连网关的对话台（见 §10）。
+本项目是对旧实现的继续演进。仓库内的 `heimdall/` 是旧实现参考目录：
+它可能更乱，但功能覆盖更全，迁移完成前不要把它当作垃圾删除。
+`src/` 与 `ui/` 是当前目标实现。
 
 ---
 
@@ -18,14 +19,17 @@
 
 ```ts
 interface ChannelCompat {
-  openai?:    { level, baseUrl?, models?, onlyEndpoint? }
-  anthropic?: { level, baseUrl?, models?, onlyEndpoint? }
+  openai?:    { level, baseUrl?, models?, onlyEndpoint?, transport? }
+  anthropic?: { level, baseUrl?, models?, onlyEndpoint?, transport? }
 }
 ```
 
 - `level` ∈ `full | partial | none`
 - 两个协议可以**只配其一**，也可以都配（各自独立的 baseUrl）。
 - **协议与模型解耦**：协议只描述「会说哪种话」，模型来源另算。
+- `transport` 是高级 HTTP 适配层：集中声明 Azure deployment、base path、
+  认证头、固定 API version 与显式流 framing，不把品牌分支散落进转发器。
+  凭据请求默认拒绝重定向，避免认证头被带到未知 origin。
 
 ### 1.1 各级别语义
 
@@ -72,6 +76,12 @@ tool_use / tool_result、stop_reason、流式增量帧、usage 字段。每个�
 路由器在选中渠道时计算 `requiresConversion`：当入站端点协议 ≠ 上游所讲协议，
 或上游 `onlyEndpoint` 与入站端点不一致时，挂载相应转换器。
 
+运行时健康以 `(channelId, upstreamProtocol)` 为路由粒度，渠道级 health 只是供管理界面
+和调度器使用的聚合视图。split-origin 渠道的一侧失败不会屏蔽另一侧；如果原生协议
+正在 cooldown/dead，selector 会保留同渠道的另一协议；原生请求现场出现可切换失败
+时也会尝试该 alternate route。只有其能力和健康都满足时才选择该路由并挂载双向转换，
+同渠道两种协议不会重复消耗 distinct-channel attempt 预算。
+
 ---
 
 ## 3. 请求生命周期
@@ -87,17 +97,73 @@ router/selector ──► core/compat        选出候选渠道：协议可服�
   │                                      按 priority 排序
   ▼
 proxy/attempt ──► (每次尝试)
-  │   ├─ proxy/request   构造上游请求（鉴权头、baseUrl、可选转换入站）
-  │   ├─ fetch 上游（流式/非流式各自超时）
-  │   ├─ streaming/*     流式：转发 + 解析 usage（修正尾帧丢失、512B 截断）
+  │   ├─ core/upstream-transport 统一构造路径、query 与鉴权（真实请求/探测共用）
+  │   ├─ proxy/request   构造上游 body（模型映射、可选转换入站）
+  │   ├─ fetch 上游（headers 与 body 都有硬 deadline，且不依赖上游配合 abort）
+	│   ├─ proxy/rate-limit 归一化 OpenAI/Anthropic limit、remaining、reset；429 退避优先 Retry-After
+  │   ├─ streaming/*     流式：严格校验事件；标准 SSE 透传；显式 single-line/NDJSON 规范化；解析 usage
   │   ├─ convert/*       必要时转换回包
   │   └─ router/health   据状态码更新健康（429/503/网络错误/401）
   ▼
 store/stats  记录 token 与请求统计（今日 / 近 7 天，修正旧版 24 小时误标）
 ```
 
-失败重试：同渠道 5xx 重试 `SAME_CHANNEL_5XX_RETRIES` 次，跨渠道最多
-`MAX_UPSTREAM_ATTEMPTS` 个渠道，绝对上限 `MAX_TOTAL_ATTEMPTS`。
+失败重试：只有 GET/HEAD 或带 idempotency key 的可重放请求才会在同渠道使用
+`SAME_CHANNEL_5XX_RETRIES`；候选同时包含 native/alternate route，跨渠道最多
+`MAX_UPSTREAM_ATTEMPTS` 个 distinct channel（同渠道 alternate 不重复计数），绝对上限
+`MAX_TOTAL_ATTEMPTS`。路由快照读取受 `ROUTE_SELECTION_TIMEOUT_MS` 限制。
+
+非流式成功响应必须是 JSON object，且满足目标端点的最小数组 shape（`choices`、
+`output`、`data` 或 `content`）。上游即使返回 HTTP 200，只要 body 是 HTML、非法
+JSON、JSON scalar、负向 wrapper 或错误 shape，网关就返回 502、记录 upstream failure
+并更新实际使用协议的 health，不能把 WAF/代理错误页误算成成功。已完成的 200
+generation 不做透明重放，以免产生重复费用。上游 4xx 会转换为入站协议的安全 JSON
+envelope，限制消息长度、脱敏 channel key 并设置 `nosniff`。
+
+流式 relay 在看到第一个 `[DONE]`、`message_stop` 或 Responses terminal event 后主动
+取消上游并丢弃同 chunk 尾部；error/畸形 JSON、comment-only/无 data event 的 body
+不会记成功。客户端在 headers 返回后断开时，relay 只取消上游一次、回调
+`client_cancel`/499，并不降低渠道 health。
+
+selector 的 channel/capability/health 三路 KV 扫描会等待所有分支 settle；一次读取
+超过路由 deadline 后可以启动恢复代际，但最多保留两个底层 generation，永久卡住的
+KV iterator 不会随请求持续累积。模型目录的 `TtlCache` 使用同样的双代际上限和
+generation token：invalidate 后的旧 load 可以完成自己的 caller，却不能覆盖新缓存；
+channel/capability 两路目录扫描也会完整 settle。
+
+health 与 stats 都是 best-effort 控制面数据。health sink 固定 4 个 worker、总 pending
+上限 64，单个调用最多等待 `HEALTH_UPDATE_TIMEOUT_MS`；stats sink 固定 4 个 worker、
+总 pending 上限 256，调用路径 fire-and-forget。KV 永久卡住或队列满时丢弃后续观测
+更新并限频告警，真实上游响应、fallback 和客户端 SLA 不依赖这些写入成功。
+OpenAI/Anthropic 响应中的 request/token 配额快照随协议 health 保存，管理面可观察，
+但 remaining 数值不直接决定路由；只有 429 的标准 Retry-After 或 reset 兜底会进入冷却。
+
+插件 account hook 的总 deadline 为 60s，并限制全局及每渠道的 cancellation-ignoring
+generation；SMTP 通知把 settings+sendMail 纳入 10s 总 deadline和固定 active cap。
+每日签到使用 4 个 worker，manual/scheduled 共享 channel singleflight；整批 settings+
+签到 sweep 有 2min deadline，失败按 5min backoff 重试，只有所有 due channel 成功才写入
+当日完成标记。
+
+### 3.1 Web Chat 请求生命周期
+
+Web 产品主入口不是 `/v1`，而是 `/api/chat/*`。部署时由 nginx basic auth
+保护 `/ui`、`/api`，后端不做多用户权限隔离。
+
+```
+ui/chat.html
+  ├─ GET/POST /api/chat/conversations
+  ├─ POST    /api/chat/assets
+  ├─ GET     /api/chat/assets/:id
+  └─ WS      /api/chat/message
+            └─ chat/ChatOrchestrator
+               ├─ SQLite: conversations/messages/runs/events/assets metadata
+               ├─ data/files: 上传图片、附件、生成图片二进制
+               └─ proxy/forward: 复用 /v1/chat/completions 与 /v1/images/generations
+```
+
+`/v1/chat/message` 仍保留，但定位是轻量兼容入口：proxy key 鉴权，
+接受 `messages` 风格请求，复用同一底层 forwarding；不承诺 OpenAI
+Threads/Assistants 语义，也不承接 Web 会话和资产模型。
 
 ---
 
@@ -113,24 +179,26 @@ heimdall-next/
 │   └── migrate.test.ts
 ├── ui/                         全新前端（见 §10）
 │   ├── index.html app.js style.css     管理控制台（Alpine + Chart.js）
-│   └── chat.html chat.js chat.css       对话台（直连 /v1，本地保存）
+│   └── chat.html chat.js chat.css       对话台（/api/chat + WS，后端持久化）
 └── src/
     ├── config/    constants.ts env.ts
     ├── types/     protocol.ts channel.ts stats.ts plugin.ts capability.ts
     ├── core/
     │   ├── compat.ts           兼容性/模型可服务性判定（纯函数，易测）
+    │   ├── upstream-transport.ts 路径/query/认证/部署适配（探测与转发共用）
     │   ├── convert/  index.ts to-openai.ts to-anthropic.ts shared.ts stream.ts
     │   ├── models/   cache.ts discovery.ts
     │   └── probe/    capability.ts save.ts
     ├── router/    selector.ts health.ts probe.ts
     ├── proxy/     forward.ts request.ts model.ts attempt.ts
     ├── streaming/ sse.ts usage.ts pump.ts convert.ts
-    ├── store/     kv.ts channels.ts settings.ts stats.ts capabilities.ts
+    ├── store/     kv.ts channels.ts settings.ts stats.ts capabilities.ts chat.ts
+    ├── chat/      orchestrator.ts
     ├── api/
     │   ├── proxy-routes.ts static.ts
     │   └── admin/  index.ts auth.ts channels.ts stats.ts settings.ts plugins.ts logs.ts serialize.ts
     ├── plugins/   base.ts registry.ts context.ts builtin/*
-    ├── services/  notify.ts scheduler.ts logger.ts
+    ├── services/  notify.ts scheduler.ts logger.ts readiness.ts
     └── util/      log.ts time.ts id.ts http.ts auth.ts ratelimit.ts
 ```
 
@@ -159,17 +227,65 @@ interface Plugin {
 }
 ```
 
-内置插件：`openai-balance`（openai 兼容余额）、`newapi-balance`、`generic-checkin`。
-余额查询是核心能力，插件负责适配不同来源的查询方式。
+内置插件：`openai-balance`（openai 兼容余额）、`newapi-balance`、
+`generic-checkin`、`custom-model-discovery`、`custom-health-probe`。
+余额查询是核心能力，插件负责适配不同来源的查询方式。手动查询把 remaining/total/unit/
+summary 和时间写入独立 balance 快照，raw payload 不持久化；失败保留最后成功值并记录
+有界错误。快照绑定 channel `updatedAt`，旧配置查询结果不会跟随新凭据，且不参与路由。
+
+`discoverModels` 与 `healthProbe` 已接入保存渠道和后台周期探测。模型发现失败时
+保留标准 `/v1/models` 结果；健康钩子与默认协议探测并行，单次受
+`PLUGIN_HEALTH_PROBE_TIMEOUT_MS` 硬时限和 `AbortSignal` 约束。只有结构有效的
+结果才覆盖 `reachable`，且不会伪造端点或模型能力；健康结果也不能掩盖推理端点
+明确返回的 401/403。结果只作用于与健康 URL 同源的协议，避免 split-origin 渠道
+互相污染。插件异常、超时或非法结果回退默认探测。有效结果随 capabilities 的
+`pluginHealth` 持久化。
+
+`custom-health-probe` 支持 GET/HEAD、Bearer/x-api-key/自定义认证头、指定状态码
+和有限响应关键词检查；健康 URL 必须与渠道 base URL 同源、禁止重定向，避免凭据
+跨源泄露。插件在进程内运行且能读取渠道密钥，只允许静态注册的可信代码，不能把
+`PluginContext` 当安全沙箱。
+
+管理 API 回显的 `pluginExtra` 密钥只保留 mask。更新时，mask 仅能在原凭据作用域内
+复用：插件的 check-in/balance/catalog/health URL（或其依赖的渠道 base URL）一旦换到
+另一 origin，password/token/cookie/API-key 类字段必须重新提交；同源路径变化仍可
+保留。这避免管理员只改 URL 时把不可见的旧凭据发送给新站点。
+
+`transformRequest`、`transformResponse`、`signRequest`（以及 `onLoad`）仍只是
+保留契约，代理数据面不调用。启用前必须定义重试时的 body 重放、每次尝试的签名
+顺序、跨源 header 策略、流式响应所有权和严格 deadline，详见
+`UPSTREAM_COMPATIBILITY.md`。
 
 ---
 
 ## 6. 存储与迁移（用户裁定：默认全新 + 迁移脚本）
 
 - **Deno KV**：渠道、能力（capabilities）、健康、设置、统计（今日/按日、按模型）、签到状态。
-- **对话历史**：不再由后端持久化。新「对话台」完全在浏览器本地（localStorage）保存会话，直连网关 `/v1`。这从根上消除了旧实现「读对话时写库」的缺陷，也让后端更瘦。
+  默认位于 `DATA_DIR/heimdall.db`；可用 `KV_PATH` 指向独立持久卷，或为临时实例设为
+  `:memory:`。
+- **SQLite Chat Store**：Web 对话产品的会话、消息、资产元数据、消息资产关联、
+  run/event 记录。实现使用 Deno 内置的 `node:sqlite`，启动和离线验证都不需要下载
+  平台动态库。二进制资产不进 DB，落盘到 `DATA_DIR/files`。
+- **浏览器 localStorage**：只保存 UI 偏好，例如主题、侧栏状态、最后选用模型。
+  会话历史、上传图片、生成图结果都以后端为准。浏览器本地保存完整对话会在图片/
+  附件场景下迅速失控，不作为产品存储层。
 - 新项目**默认全新**，不读旧数据。
 - `scripts/migrate.ts` 提供从旧 KV 到新结构的一次性迁移（渠道/设置/统计/健康/签到），显式运行；附 `migrate.test.ts` 覆盖纯映射逻辑。
+
+health 同时保存 `['health', channelId, protocol]` 路由状态与
+`['health', channelId]` 聚合状态；探测时 capabilities、各协议 health 与聚合 health
+在一个 KV atomic transaction 中发布。渠道配置重新保存会清空旧 health，删除渠道会
+同时清理 capability/health/check-in/balance，避免旧控制面结论套到新配置。
+
+### 6.1 管理面信任边界
+
+`ADMIN_TOKEN` 未配置时并不代表管理 API 对外开放：判定依据是**真实传输层 peer
+地址**（`getConnInfo(c).remote.address`）必须是 `127.0.0.0/8` 或 `::1`（含 IPv4-mapped）。
+**绝不信任客户端可伪造的 `Host`/URL authority 来判定 loopback**，否则远程攻击者发送
+`Host: localhost` 即可绕过（DNS-rebinding）。`Host`/`Origin` 一致性校验仅作为额外的
+CSRF/same-origin 辅助：无论是否配置 token，`Host` 都必须与请求 URL authority 一致；
+浏览器携带 `Origin` 时必须完整匹配 scheme、host 和 port。远程管理必须配置
+`ADMIN_TOKEN`，可用 Bearer 或 Basic 提交，同时仍受同源校验。
 
 ---
 
@@ -179,13 +295,24 @@ interface Plugin {
    保证 uncertain 一定进入探测队列。
 2. 非流式超时过短（10s）→ `NONSTREAM_RESPONSE_TIMEOUT_MS = 120s`。
 3. 统计今日/本周被错标为「24 小时」→ 改为自然日「今日 / 近 7 天」。
-4. SSE 尾帧 usage 丢失（忽略残留 buffer）→ `finalizeStreamUsage` 处理残留。
+4. SSE 尾帧 usage 丢失（忽略残留 buffer）→ 增量 parser 在 EOF flush 残留；显式
+   `sse-single-line` / `ndjson` 在转发前规范化为标准 SSE。
 5. `extractModel` 只解析前 512B → 完整读取 body 再解析。
 6. 管理接口泄露完整 `apiKey` / `pluginExtra` → `serialize.ts` 脱敏。
 7. 管理 API 无内建鉴权 → `ADMIN_TOKEN` + `admin/auth.ts`。
-8. 其它：400 误判可切换、读对话时写库（新设计移除服务端对话存储，从根上消除）、logger 每次 flush 读 KV、429 误增
+8. 其它：400 误判可切换、读对话时写库、logger 每次 flush 读 KV、429 误增
    `_failures`、main 与 proxy 重复的请求日志逻辑、四处散落的 channel-type 判断
    （改为集中在 `core/compat.ts`）。
+9. split-origin 渠道一侧失败会错误屏蔽另一侧 → health 改为协议粒度，并允许
+   native cooldown 时选择另一协议做转换回退。
+10. 200 HTML/非法 JSON/scalar 被误报成功 → 非流式响应现在必须是 JSON object，
+    否则 502 并计入上游失败。
+11. 控制面永久 stall 会积累未决 Promise → selector/model cache、health、stats
+   都增加有界 generation/worker/pending 上限，观测失败不阻断数据面。
+12. 上游在 headers 后忽略取消、或以 HTTP 200 包装失败 → HTTP/body 使用硬 deadline，
+   stream 终态主动截断，非流 shape/wrapper 严格校验并返回安全 envelope。
+13. split-origin native 现场失败后无法使用 sibling → selector 保留两种协议，forward
+   按 distinct channel 计数并在同一请求内尝试 alternate。
 
 ---
 
@@ -195,23 +322,26 @@ interface Plugin {
 手动 `level/onlyEndpoint/models` 降级为“高级模式”可选覆盖，自动探测优先。
 
 - **探测什么**：每协议探测各端点是否存在 — OpenAI 侧重点是 `chat` vs `completions` 谁可用、是否支持画图（images）；若是 OpenAI 兼容源，连带探测 `responses`/`embeddings`/`models`。Anthropic 侧探测 `messages` 与 `models`。`/v1/models` 命中即拉取模型列表。
-- **成本**：端点“是否存在”用空 body 请求靠 `404`(missing) vs 其它(exists) 判定 — 空/畸形 body 会在产生任何生成前被 400/422 拒绝，**几乎 0 token**；`/v1/models` 是免费 GET。预算控制在用户许可的 ≤100 token 内（当前实现实际不触发真实推理）。
+- **成本**：端点“是否存在”用空 body 请求区分 `404`(missing)、`401/403`(unauthorized)、`400/409/415/422`(请求校验但端点存在) 与 `429/5xx`(暂时不可用) — 空/畸形 body 会在产生任何生成前被拒绝，**几乎 0 token**；`/v1/models` 是免费 GET。Azure 的每个 deployment 都会检查，预算仍控制在用户许可的 ≤100 token 内（当前实现实际不触发真实推理）。
+- **时间与取消**：一个渠道的 OpenAI/Anthropic、Azure deployment wave、模型发现和健康插件共享 `CHANNEL_PROBE_TIMEOUT_MS = 5s` 总墙钟 deadline；调用方的 `AbortSignal` 会联动取消上游请求。手动/后台 `probeOne` 在返回后再次检查 caller abort，取消结果不写入 capabilities 或 health。
 - **结果**：写入 `capabilities`（与 health 分离存储），`core/compat.ts` 据此推导 effective level / endpoints / models。
-- **触发时机**：添加/保存渠道时（后续可加周期刷新与后台手动按钮）。
+- **并发代际**：发布 capabilities、协议 health 和聚合 health 时同时检查 channel/versionstamp、旧 snapshot versionstamp 以及 probe 时间戳。较新的配置、删除操作或较新的 probe 一旦先提交，旧 probe 即丢弃；因此慢 probe 不能回写旧配置或重建孤儿状态。
+- **触发时机**：添加渠道、连接/插件/模型映射配置变化、后台周期刷新或手动探测；仅元数据变化不重复访问上游。
 - **打回（拒绝）规则**（探测后在 `validateChannel` 中校验，不过不入库）：
 	- OpenAI 源无 `/v1/models` 且未手动指定模型 → 无法枚举，无效 OpenAI 源，**打回**。
 	- Anthropic 源未手动指定模型，且既无可继承的 OpenAI 兄弟、也非完全兼容（不可枚举）→ **打回**。
 	- 至少一个协议需可服务（有 baseUrl）。
 	- 由于有效 OpenAI 源必须可枚举，Anthropic “继承 OpenAI”即继承其具体模型清单；不再有“信任任意模型（any）”的宽松回退。
-- **保存编排**：`core/probe/save.ts` 中 `saveChannelWithProbe()` = 探测 → 校验 →（通过才）先写 capabilities 再写 channel；失败抛 `ChannelValidationError`（admin 映射为 400 + 原因）。
+- **保存编排**：`core/probe/save.ts` 中 `saveChannelWithProbe()` = 探测 → 校验 →（通过才）用一个 atomic transaction 写 capabilities/channel 并清理旧 health；更新时检查管理员最初读取的 channel versionstamp，旧表单慢探测不能覆盖已提交的新配置，冲突返回 409。管理员 DELETE 同样携带读取到的 versionstamp 做 CAS；并发 PUT 已改变配置时返回 409，不删除新记录。校验失败抛 `ChannelValidationError`（admin 映射为 400 + 原因）。
 - **代码**：`core/probe/capability.ts`（探测器）、`store/capabilities.ts`（持久化）、`types/capability.ts`（`EndpointSupport`/`ProbedProtocol`/`ChannelCapabilities`）。
 
 ## 9. 验证
 
-沙箱暂无 Deno（用户稍后上传）。在此之前以**静态检查 + 单元测试设计**为主：
-纯函数模块编写 `*.test.ts`，待 Deno 就位后 `deno task check` + `deno test` 一并验证。
+当前实现可直接运行 Deno 验证：`deno task verify`（格式、lint、类型检查和
+单元测试）。纯函数与上游交互边界均有 `*.test.ts`，测试默认不依赖外网。
 
-已就位的测试：`core/compat.test.ts`、`core/convert/convert.test.ts`、
+已就位的测试：`api/proxy-routes.test.ts`、`chat/orchestrator.test.ts`、
+`store/chat.test.ts`、`core/compat.test.ts`、`core/convert/convert.test.ts`、
 `core/convert/stream.test.ts`、`core/models/cache.test.ts`、`router/health.test.ts`、
 `store/stats.test.ts`、`streaming/streaming.test.ts`、`scripts/migrate.test.ts`。
 
@@ -233,9 +363,12 @@ interface Plugin {
   （代理密钥只读展示、邮件通知、每日签到时刻）。
 - 密钥从不回显：`apiKeyMasked`/`hasApiKey`，保存时省略 apiKey 即保留原值。
 
-**对话台**（`chat.html` + `chat.js` + `chat.css`）——直连公共网关 `/v1`：
+**对话台**（`chat.html` + `chat.js` + `chat.css`）——走 `/api/chat/*`：
 
-- 用网关代理密钥（`localStorage.hm_proxy_key`）调 `/v1/models` 与
-  `/v1/chat/completions`，支持 SSE 流式（可中断）与非流式。
-- 多会话、系统提示词、温度等参数均存 `localStorage`；轻量 Markdown 渲染。
-- 不依赖任何后端对话存储，契合 §6 的瘦后端取向。
+- `GET /api/chat/models` 加载可用模型，`GET/POST/PUT/DELETE /api/chat/conversations`
+  管理会话，`POST /api/chat/assets` 上传图片/附件，`WS /api/chat/message`
+  发送消息并接收 token、资产、错误、完成、中止事件。
+- 多会话、消息历史、图片预览、上传队列、生成图结果均来自后端。前端只保留 UI 偏好。
+- 支持停止生成、重试、编辑后分叉、复制、删除消息。重试/分叉/删除会写入 SQLite，
+  不做只改 DOM 的假状态。
+- Markdown 渲染后再 sanitize；代码复制使用事件委托，不使用 inline `onclick`。

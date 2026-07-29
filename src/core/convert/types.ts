@@ -1,9 +1,17 @@
 /**
  * Pragmatic request/response shapes for the two wire protocols we convert
  * between. These are intentionally NOT exhaustive mirrors of each vendor's API
- * — they cover the fields we actually transform. Unknown fields are preserved
- * via index signatures on the request types so we don't silently drop
- * provider-specific options on the request path.
+ * — they cover the fields we actually transform.
+ *
+ * The request types carry an index signature so callers may read arbitrary
+ * provider-specific options. Note that the converters rebuild the request
+ * object field-by-field rather than spreading the original, so a field is only
+ * carried across a cross-protocol route if it is either (a) explicitly
+ * transformed by the converter or (b) listed in
+ * `PASSTHROUGH_REQUEST_FIELDS` in `shared.ts`, which forwards generic
+ * sampling/control fields (response_format, seed, top_p, presence_penalty, …).
+ * Fields outside both sets are intentionally dropped rather than blindly
+ * forwarded, since many are protocol-specific and would be invalid upstream.
  */
 
 // ── OpenAI Chat Completions ────────────────────────────────────────────────

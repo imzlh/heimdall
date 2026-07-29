@@ -1,23 +1,34 @@
 {
   "version": "5",
   "specifiers": {
-    "jsr:@hono/hono@*": "4.12.16",
+    "jsr:@hono/hono@4.12.16": "4.12.16",
+    "jsr:@std/assert@1.0.19": "1.0.19",
+    "jsr:@std/internal@^1.0.12": "1.0.14",
     "npm:nodemailer@^6.9.0": "6.10.1"
   },
   "jsr": {
     "@hono/hono@4.12.16": {
       "integrity": "d3a3ca0d713852c91881541e74d5ffac0b4af38b8c1285e8ed5ee47b68c58f94"
+    },
+    "@std/assert@1.0.19": {
+      "integrity": "eaada96ee120cb980bc47e040f82814d786fe8162ecc53c91d8df60b8755991e",
+      "dependencies": [
+        "jsr:@std/internal"
+      ]
+    },
+    "@std/internal@1.0.14": {
+      "integrity": "291516b3d4c35024d6ffbc0a9df5bf4c64116e05b50012cf846710152d2ffdf7"
     }
   },
   "npm": {
     "nodemailer@6.10.1": {
-      "integrity": "sha512-Z+iLaBGVaSjbIzQ4pX6XV41HrooLsQ10ZWPUehGmuantvzWoDVBnmsdUcOIDM1t+yPor5pDhVlDESgOMEGxhHA==",
-      "tarball": "https://registry.npmmirror.com/nodemailer/-/nodemailer-6.10.1.tgz"
+      "integrity": "sha512-Z+iLaBGVaSjbIzQ4pX6XV41HrooLsQ10ZWPUehGmuantvzWoDVBnmsdUcOIDM1t+yPor5pDhVlDESgOMEGxhHA=="
     }
   },
   "workspace": {
     "dependencies": [
-      "jsr:@hono/hono@*",
+      "jsr:@hono/hono@4.12.16",
+      "jsr:@std/assert@1.0.19",
       "npm:nodemailer@^6.9.0"
     ]
   }

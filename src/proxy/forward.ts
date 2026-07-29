@@ -2,16 +2,26 @@ import type { ResolvedRoute } from "../types/channel.ts"
 import type { Usage } from "../types/stats.ts"
 import type { InboundRequest } from "./request.ts"
 import type { AttemptOutcome } from "./attempt.ts"
-import { MAX_TOTAL_ATTEMPTS, MAX_UPSTREAM_ATTEMPTS } from "../config/constants.ts"
+import { ENDPOINT_PROTOCOL, type EndpointKind } from "../types/protocol.ts"
+import {
+	HEALTH_UPDATE_TIMEOUT_MS,
+	MAX_NONSTREAM_RESPONSE_BYTES,
+	MAX_TOTAL_ATTEMPTS,
+	MAX_UPSTREAM_ATTEMPTS,
+	NONSTREAM_RESPONSE_TIMEOUT_MS,
+	ROUTE_SELECTION_TIMEOUT_MS,
+} from "../config/constants.ts"
 import { getConverter } from "../core/convert/index.ts"
 import { getStreamConverter } from "../core/convert/stream.ts"
 import { convertStream } from "../streaming/convert.ts"
-import { relayWithUsage } from "../streaming/pump.ts"
+import { type RelayEndReason, relayFramedWithUsage } from "../streaming/pump.ts"
+import { providerErrorFromSseEvent } from "../streaming/sse.ts"
 import { extractUsageFromPayload } from "../streaming/usage.ts"
 import { recordFailure, recordSuccess } from "../router/health.ts"
 import { selectCandidates } from "../router/selector.ts"
 import { runAttempt } from "./attempt.ts"
 import { log } from "../util/log.ts"
+import { BodyTooLargeError, readResponseBody } from "../util/http.ts"
 
 /**
  * Inference forwarding orchestrator.
@@ -29,6 +39,16 @@ export interface ForwardOutcome {
 	requestedModel: string
 	upstreamProtocol: "openai" | "anthropic"
 	stream: boolean
+	status: number
+	/**
+	 * Terminal classification for observability:
+	 * - success: upstream completed OK
+	 * - upstream_error: stream/body failure after a channel was selected
+	 * - client_error: non-retryable upstream 4xx (channel known)
+	 * - client_cancel: client aborted a stream
+	 * - no_upstream: gateway could not select/serve any channel
+	 */
+	terminal: "success" | "upstream_error" | "client_error" | "client_cancel" | "no_upstream"
 	usage?: Usage
 }
 
@@ -37,11 +57,107 @@ export interface ForwardHooks {
 	onResult?: (outcome: ForwardOutcome) => void | Promise<void>
 }
 
+export interface ForwardOptions {
+	signal?: AbortSignal
+}
+
+class RouteSelectionTimeoutError extends Error {
+	constructor(timeoutMs: number) {
+		super(`upstream selection timed out after ${timeoutMs}ms`)
+		this.name = "RouteSelectionTimeoutError"
+	}
+}
+
+/**
+ * Bound the control-plane snapshot read used by the hot routing path. Deno KV
+ * has no per-operation AbortSignal, so the losing read may still settle later,
+ * but it can no longer hold an inference request open indefinitely.
+ */
+export async function withRouteSelectionDeadline<T>(
+	select: () => Promise<T>,
+	timeoutMs = ROUTE_SELECTION_TIMEOUT_MS,
+	signal?: AbortSignal,
+): Promise<T> {
+	if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+		throw new RangeError("route selection timeout must be positive")
+	}
+	if (signal?.aborted) {
+		throw signal.reason ?? new DOMException("Aborted", "AbortError")
+	}
+
+	let timer: ReturnType<typeof setTimeout> | undefined
+	let abort: (() => void) | undefined
+	try {
+		const blockers: Promise<never>[] = [
+			new Promise((_, reject) => {
+				timer = setTimeout(() => reject(new RouteSelectionTimeoutError(timeoutMs)), timeoutMs)
+			}),
+		]
+		if (signal) {
+			blockers.push(
+				new Promise((_, reject) => {
+					abort = () => reject(signal.reason ?? new DOMException("Aborted", "AbortError"))
+					signal.addEventListener("abort", abort, { once: true })
+				}),
+			)
+		}
+		return await Promise.race([Promise.resolve().then(select), ...blockers])
+	} finally {
+		if (timer) clearTimeout(timer)
+		if (abort) signal?.removeEventListener("abort", abort)
+	}
+}
+
 function jsonResponse(status: number, body: unknown): Response {
 	return new Response(JSON.stringify(body), {
 		status,
-		headers: { "content-type": "application/json" },
+		headers: {
+			"content-type": "application/json",
+			"x-content-type-options": "nosniff",
+		},
 	})
+}
+
+const MAX_PROVIDER_MESSAGE_CHARS = 2_048
+
+function safeProviderMessage(message: string, secret: string, fallback: string): string {
+	const redacted = secret.length > 0 ? message.replaceAll(secret, "[REDACTED]") : message
+	return redacted.trim().slice(0, MAX_PROVIDER_MESSAGE_CHARS) || fallback
+}
+
+function providerEnvelopeResponse(
+	inbound: InboundRequest,
+	status: number,
+	message: string,
+): Response {
+	const errorType = status >= 400 && status < 500 ? "invalid_request_error" : "upstream_error"
+	if (ENDPOINT_PROTOCOL[inbound.endpoint] === "anthropic") {
+		return jsonResponse(status, {
+			type: "error",
+			error: {
+				type: errorType === "upstream_error" ? "api_error" : errorType,
+				message,
+			},
+		})
+	}
+	return jsonResponse(status, {
+		error: { message, type: errorType },
+	})
+}
+
+function unavailableResponse(
+	status: 429 | 503,
+	body: unknown,
+	retryAfterMs: number | undefined,
+): Response {
+	const headers = new Headers({
+		"content-type": "application/json",
+		"x-content-type-options": "nosniff",
+	})
+	if (retryAfterMs !== undefined) {
+		headers.set("retry-after", String(Math.max(1, Math.ceil(retryAfterMs / 1000))))
+	}
+	return new Response(JSON.stringify(body), { status, headers })
 }
 
 function sseHeaders(): HeadersInit {
@@ -60,11 +176,242 @@ function safeJson(text: string): unknown {
 	}
 }
 
+function isJsonObject(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value)
+}
+
+function providerMessageFromPayload(value: unknown): string | undefined {
+	if (typeof value === "string" && value.trim()) return value
+	if (!isJsonObject(value)) return undefined
+
+	const error = isJsonObject(value.error) ? value.error : undefined
+	const detail = isJsonObject(value.detail) ? value.detail : undefined
+	const response = isJsonObject(value.response) ? value.response : undefined
+	const responseError = isJsonObject(response?.error) ? response.error : undefined
+	for (
+		const candidate of [
+			error?.message,
+			typeof value.error === "string" ? value.error : undefined,
+			value.message,
+			detail?.message,
+			typeof value.detail === "string" ? value.detail : undefined,
+			value.error_description,
+			responseError?.message,
+			typeof response?.error === "string" ? response.error : undefined,
+		]
+	) {
+		if (typeof candidate === "string" && candidate.trim()) return candidate
+	}
+	return undefined
+}
+
+function isFailureCode(value: unknown): boolean {
+	if (typeof value === "number") return Number.isInteger(value) && value >= 400 && value < 600
+	return typeof value === "string" && /^[45]\d\d$/.test(value.trim())
+}
+
+function isNegativeProviderWrapper(data: Record<string, unknown>): boolean {
+	if (data.success === false || data.ok === false || isFailureCode(data.code)) return true
+	return typeof data.status === "string" &&
+		["failed", "error", "cancelled", "canceled"].includes(data.status.trim().toLowerCase())
+}
+
+function expectedArrayField(endpoint: EndpointKind): string | undefined {
+	switch (endpoint) {
+		case "openai.chat":
+		case "openai.completions":
+			return "choices"
+		case "openai.responses":
+			return "output"
+		case "openai.embeddings":
+		case "openai.images":
+			return "data"
+		case "anthropic.messages":
+			return "content"
+		case "openai.models":
+		case "anthropic.models":
+			return undefined
+	}
+}
+
+async function notifyResult(hooks: ForwardHooks, outcome: ForwardOutcome): Promise<void> {
+	try {
+		await hooks.onResult?.(outcome)
+	} catch (err) {
+		log.warn("forward result hook failed", { error: String(err) })
+	}
+}
+
+const HEALTH_ACTION_CONCURRENCY = 4
+/** Includes running actions, so stalled KV calls retain only bounded state. */
+const MAX_PENDING_HEALTH_ACTIONS = 64
+const HEALTH_DROP_LOG_INTERVAL_MS = 30_000
+
+interface PendingHealthAction {
+	action: () => Promise<unknown>
+	resolve: () => void
+	reject: (reason: unknown) => void
+}
+
+export interface BestEffortHealthSink {
+	enqueue(action: () => Promise<unknown>): Promise<void>
+	snapshot(): { active: number; queued: number; dropped: number }
+}
+
+/**
+ * Run health actions behind fixed concurrency and total-pending limits. A KV
+ * call that never settles permanently occupies one worker, but cannot cause
+ * later requests to create an unbounded number of additional calls/promises.
+ */
+export function createBestEffortHealthSink(
+	options: {
+		concurrency?: number
+		maxPending?: number
+		onDrop?: (state: { active: number; queued: number; dropped: number }) => void
+	} = {},
+): BestEffortHealthSink {
+	const requestedConcurrency = options.concurrency ?? HEALTH_ACTION_CONCURRENCY
+	const requestedMaxPending = options.maxPending ?? MAX_PENDING_HEALTH_ACTIONS
+	if (!Number.isSafeInteger(requestedConcurrency) || requestedConcurrency < 1) {
+		throw new RangeError("health sink concurrency must be a positive integer")
+	}
+	if (!Number.isSafeInteger(requestedMaxPending) || requestedMaxPending < 1) {
+		throw new RangeError("health sink pending limit must be a positive integer")
+	}
+	const concurrency = requestedConcurrency
+	const maxPending = Math.max(
+		concurrency,
+		requestedMaxPending,
+	)
+	const queue: PendingHealthAction[] = []
+	let active = 0
+	let dropped = 0
+
+	const snapshot = () => ({ active, queued: queue.length, dropped })
+	const drain = (): void => {
+		while (active < concurrency && queue.length > 0) {
+			const job = queue.shift()!
+			active++
+			void (async () => {
+				try {
+					await job.action()
+					job.resolve()
+				} catch (err) {
+					job.reject(err)
+				} finally {
+					active--
+					drain()
+				}
+			})()
+		}
+	}
+
+	return {
+		enqueue(action) {
+			if (active + queue.length >= maxPending) {
+				dropped++
+				try {
+					options.onDrop?.(snapshot())
+				} catch {
+					// Observability must not make the data path fail.
+				}
+				return Promise.resolve()
+			}
+			return new Promise<void>((resolve, reject) => {
+				queue.push({ action, resolve, reject })
+				drain()
+			})
+		},
+		snapshot,
+	}
+}
+
+let nextHealthDropLogAt = 0
+const healthActionSink = createBestEffortHealthSink({
+	onDrop: (state) => {
+		const now = Date.now()
+		if (now < nextHealthDropLogAt) return
+		nextHealthDropLogAt = now + HEALTH_DROP_LOG_INTERVAL_MS
+		log.warn("upstream health update dropped because the queue is full", state)
+	},
+})
+
+/**
+ * Health is control-plane telemetry. A KV outage must not turn an upstream
+ * response into a gateway error or stop us from trying the next channel.
+ * Await the bounded sink so healthy writes normally land before returning, but
+ * swallow persistence failures and leave the data-plane outcome authoritative.
+ */
+export async function bestEffortHealthUpdate(
+	action: () => Promise<unknown>,
+	context: Record<string, unknown>,
+	timeoutMs = HEALTH_UPDATE_TIMEOUT_MS,
+): Promise<void> {
+	let timer: ReturnType<typeof setTimeout> | undefined
+	let timedOut = false
+	try {
+		// Attach the rejection handler before racing the deadline. The sink action
+		// can reject after its caller has timed out, and must not become an unhandled
+		// rejection in that case.
+		const completion = healthActionSink.enqueue(action).catch((err) => {
+			log.warn("upstream health update failed", { ...context, error: String(err) })
+		})
+		await Promise.race([
+			completion,
+			new Promise<void>((resolve) => {
+				timer = setTimeout(() => {
+					timedOut = true
+					resolve()
+				}, timeoutMs)
+			}),
+		])
+		if (timedOut) {
+			log.warn("upstream health update timed out", {
+				...context,
+				timeoutMs,
+			})
+		}
+	} finally {
+		if (timer) clearTimeout(timer)
+	}
+}
+
+async function clientErrorResponse(
+	inbound: InboundRequest,
+	route: ResolvedRoute,
+	res: Response,
+	signal?: AbortSignal,
+): Promise<Response> {
+	try {
+		const body = await readResponseBody(
+			res,
+			MAX_NONSTREAM_RESPONSE_BYTES,
+			NONSTREAM_RESPONSE_TIMEOUT_MS,
+			signal,
+		)
+		const payload = safeJson(new TextDecoder().decode(body))
+		const message = safeProviderMessage(
+			providerMessageFromPayload(payload) ?? "",
+			route.channel.apiKey,
+			`upstream rejected the request (HTTP ${res.status})`,
+		)
+		return providerEnvelopeResponse(inbound, res.status, message)
+	} catch (err) {
+		// A caller disappearing while we are copying an upstream 4xx is still a
+		// client cancellation. The caller reports the terminal outcome only after
+		// this copy completes, so response status and accounting stay aligned.
+		if (signal?.aborted) return jsonResponse(499, { error: "client cancelled request" })
+		log.warn("failed to read upstream client-error response", { error: String(err) })
+		return providerEnvelopeResponse(inbound, 502, "invalid upstream error response")
+	}
+}
+
 async function buildSuccess(
 	inbound: InboundRequest,
 	route: ResolvedRoute,
 	outcome: Extract<AttemptOutcome, { kind: "success" }>,
 	hooks: ForwardHooks,
+	options: ForwardOptions,
 ): Promise<Response> {
 	const base: ForwardOutcome = {
 		channelId: route.channel.id,
@@ -72,35 +419,250 @@ async function buildSuccess(
 		requestedModel: inbound.model ?? "",
 		upstreamProtocol: route.upstreamProtocol,
 		stream: outcome.stream,
+		status: outcome.response.status,
+		terminal: "success",
 	}
 
 	if (outcome.stream) {
 		if (!outcome.response.body) {
+			await bestEffortHealthUpdate(
+				() =>
+					recordFailure(
+						route.channel,
+						{ error: "upstream returned empty stream", rateLimit: outcome.rateLimit },
+						{ protocol: route.upstreamProtocol },
+					),
+				{ channel: route.channel.id, transition: "failure", reason: "empty_stream" },
+			)
+			await notifyResult(hooks, {
+				...base,
+				status: 502,
+				terminal: "upstream_error",
+			})
 			return jsonResponse(502, { error: "upstream returned empty stream" })
 		}
 		const callbacks = {
-			onComplete: (usage: Usage | undefined) => hooks.onResult?.({ ...base, usage }),
+			onComplete: async (usage: Usage | undefined, reason: RelayEndReason) => {
+				if (reason === "complete") {
+					await bestEffortHealthUpdate(
+						() =>
+							recordSuccess(route.channel, {
+								protocol: route.upstreamProtocol,
+								rateLimit: outcome.rateLimit,
+							}),
+						{ channel: route.channel.id, transition: "success", reason: "stream_complete" },
+					)
+				} else if (reason === "error") {
+					await bestEffortHealthUpdate(
+						() =>
+							recordFailure(
+								route.channel,
+								{ error: "upstream stream failed", rateLimit: outcome.rateLimit },
+								{ protocol: route.upstreamProtocol },
+							),
+						{ channel: route.channel.id, transition: "failure", reason: "stream_error" },
+					)
+				}
+				await notifyResult(hooks, {
+					...base,
+					usage,
+					status: reason === "complete" ? 200 : reason === "cancel" ? 499 : 502,
+					terminal: reason === "complete"
+						? "success"
+						: reason === "cancel"
+						? "client_cancel"
+						: "upstream_error",
+				})
+			},
 			onError: (err: unknown) =>
 				log.warn("stream relay error", { channel: route.channel.id, error: String(err) }),
 		}
+		// Response frames flow from the selected upstream endpoint back to the
+		// client's inbound endpoint, the reverse of request conversion.
 		const streamConverter = route.requiresConversion
-			? getStreamConverter(inbound.endpoint, outcome.target)
+			? getStreamConverter(outcome.target, inbound.endpoint)
 			: null
 		const out = streamConverter
-			? convertStream(outcome.response.body, streamConverter, callbacks)
-			: relayWithUsage(outcome.response.body, callbacks)
+			? convertStream(
+				outcome.response.body,
+				streamConverter,
+				callbacks,
+				undefined,
+				outcome.framing,
+				options.signal,
+			)
+			: relayFramedWithUsage(
+				outcome.response.body,
+				callbacks,
+				outcome.framing,
+				undefined,
+				options.signal,
+			)
 		return new Response(out, { status: 200, headers: sseHeaders() })
 	}
 
 	// Non-streaming: buffer, convert if needed, sniff usage.
-	const text = await outcome.response.text()
-	const data = safeJson(text)
-	let outText = text
-	if (route.requiresConversion && data !== undefined) {
-		const converter = getConverter(inbound.endpoint, outcome.target)
-		if (converter) outText = JSON.stringify(converter.convertResponse(data))
+	let bytes: Uint8Array
+	try {
+		bytes = await readResponseBody(
+			outcome.response,
+			MAX_NONSTREAM_RESPONSE_BYTES,
+			NONSTREAM_RESPONSE_TIMEOUT_MS,
+			options.signal,
+		)
+	} catch (err) {
+		if (options.signal?.aborted) {
+			await notifyResult(hooks, {
+				...base,
+				status: 499,
+				terminal: "client_cancel",
+			})
+			return jsonResponse(499, { error: "client cancelled request" })
+		}
+		await bestEffortHealthUpdate(
+			() =>
+				recordFailure(
+					route.channel,
+					{ error: String(err), rateLimit: outcome.rateLimit },
+					{ protocol: route.upstreamProtocol },
+				),
+			{ channel: route.channel.id, transition: "failure", reason: "response_read" },
+		)
+		const status = err instanceof BodyTooLargeError ? 502 : 502
+		await notifyResult(hooks, {
+			...base,
+			status,
+			terminal: "upstream_error",
+		})
+		if (err instanceof BodyTooLargeError) {
+			return jsonResponse(502, { error: "upstream response exceeded gateway limit" })
+		}
+		return jsonResponse(502, { error: "failed to read upstream response" })
 	}
-	await hooks.onResult?.({ ...base, usage: extractUsageFromPayload(data) })
+	if (bytes.byteLength === 0) {
+		await bestEffortHealthUpdate(
+			() =>
+				recordFailure(
+					route.channel,
+					{ error: "upstream returned an empty response", rateLimit: outcome.rateLimit },
+					{ protocol: route.upstreamProtocol },
+				),
+			{ channel: route.channel.id, transition: "failure", reason: "empty_response" },
+		)
+		await notifyResult(hooks, {
+			...base,
+			status: 502,
+			terminal: "upstream_error",
+		})
+		return jsonResponse(502, { error: "upstream returned an empty response" })
+	}
+	const text = new TextDecoder().decode(bytes)
+	const data = safeJson(text)
+	const providerError = providerErrorFromSseEvent({ data: text })
+	const negativeWrapper = isJsonObject(data) && isNegativeProviderWrapper(data)
+	if (providerError || negativeWrapper) {
+		const message = safeProviderMessage(
+			providerMessageFromPayload(data) ?? providerError?.providerMessage ?? "",
+			route.channel.apiKey,
+			"upstream reported an error",
+		)
+		// The provider has already returned a complete HTTP 200 body. Do not replay
+		// a potentially non-idempotent generation, but also never count an explicit
+		// OpenAI/Anthropic error envelope as a successful inference.
+		await bestEffortHealthUpdate(
+			() =>
+				recordFailure(
+					route.channel,
+					{ error: message, rateLimit: outcome.rateLimit },
+					{ protocol: route.upstreamProtocol },
+				),
+			{ channel: route.channel.id, transition: "failure", reason: "error_envelope" },
+		)
+		await notifyResult(hooks, {
+			...base,
+			status: 502,
+			terminal: "upstream_error",
+		})
+		return providerEnvelopeResponse(inbound, 502, message)
+	}
+	if (!isJsonObject(data)) {
+		await bestEffortHealthUpdate(
+			() =>
+				recordFailure(
+					route.channel,
+					{ error: "upstream returned invalid JSON", rateLimit: outcome.rateLimit },
+					{ protocol: route.upstreamProtocol },
+				),
+			{ channel: route.channel.id, transition: "failure", reason: "invalid_json_response" },
+		)
+		await notifyResult(hooks, {
+			...base,
+			status: 502,
+			terminal: "upstream_error",
+		})
+		return jsonResponse(502, { error: "upstream returned an invalid JSON response" })
+	}
+	const requiredArray = expectedArrayField(outcome.target)
+	if (requiredArray !== undefined && !Array.isArray(data[requiredArray])) {
+		await bestEffortHealthUpdate(
+			() =>
+				recordFailure(
+					route.channel,
+					{
+						error: `upstream response is missing a valid ${requiredArray} array`,
+						rateLimit: outcome.rateLimit,
+					},
+					{ protocol: route.upstreamProtocol },
+				),
+			{
+				channel: route.channel.id,
+				transition: "failure",
+				reason: "invalid_response_shape",
+			},
+		)
+		await notifyResult(hooks, {
+			...base,
+			status: 502,
+			terminal: "upstream_error",
+		})
+		return jsonResponse(502, { error: "upstream returned an incompatible response" })
+	}
+	let outText = text
+	if (route.requiresConversion) {
+		try {
+			const converter = getConverter(inbound.endpoint, outcome.target)
+			if (converter) outText = JSON.stringify(converter.convertResponse(data))
+		} catch (err) {
+			log.warn("upstream response conversion failed", {
+				channel: route.channel.id,
+				error: String(err),
+			})
+			await bestEffortHealthUpdate(
+				() =>
+					recordFailure(
+						route.channel,
+						{ error: "upstream response conversion failed", rateLimit: outcome.rateLimit },
+						{ protocol: route.upstreamProtocol },
+					),
+				{ channel: route.channel.id, transition: "failure", reason: "response_conversion" },
+			)
+			await notifyResult(hooks, {
+				...base,
+				status: 502,
+				terminal: "upstream_error",
+			})
+			return jsonResponse(502, { error: "upstream returned an incompatible response" })
+		}
+	}
+	await bestEffortHealthUpdate(
+		() =>
+			recordSuccess(route.channel, {
+				protocol: route.upstreamProtocol,
+				rateLimit: outcome.rateLimit,
+			}),
+		{ channel: route.channel.id, transition: "success", reason: "response_complete" },
+	)
+	await notifyResult(hooks, { ...base, usage: extractUsageFromPayload(data) })
 	return new Response(outText, {
 		status: outcome.response.status,
 		headers: { "content-type": "application/json" },
@@ -111,45 +673,200 @@ async function buildSuccess(
 export async function forwardInference(
 	inbound: InboundRequest,
 	hooks: ForwardHooks = {},
+	options: ForwardOptions = {},
 ): Promise<Response> {
 	if (!inbound.model) {
+		await notifyResult(hooks, {
+			channelId: "",
+			channelName: "",
+			requestedModel: "",
+			upstreamProtocol: "openai",
+			stream: inbound.stream,
+			status: 400,
+			terminal: "no_upstream",
+		})
 		return jsonResponse(400, { error: "missing or invalid 'model' in request body" })
 	}
 
-	const tried = new Set<string>()
 	const notes: string[] = []
-	let fallback: Response | null = null
-	let attempts = 0
+	const failureStatuses: number[] = []
+	const retryAfterValues: number[] = []
 	let total = 0
+	let candidates: Awaited<ReturnType<typeof selectCandidates>>
 
-	while (attempts < MAX_UPSTREAM_ATTEMPTS && total < MAX_TOTAL_ATTEMPTS) {
-		total++
-		// Re-select each round so health changes (cooldowns) take effect.
-		const candidates = await selectCandidates(inbound.endpoint, inbound.model)
-		const next = candidates.find((c) => !tried.has(c.route.channel.id))
-		if (!next) break
-		tried.add(next.route.channel.id)
-		attempts++
-
-		const outcome = await runAttempt(inbound, next.route)
-		if (outcome.kind === "switch") {
-			await recordFailure(next.route.channel, outcome.failure)
-			notes.push(`${next.route.channel.id}:${outcome.failure.status ?? "net"}`)
-			continue
+	try {
+		// One bounded snapshot is enough for this request. Re-scanning KV after each
+		// failed candidate multiplies the deadline and leaves additional uncancellable
+		// reads behind during a store outage.
+		candidates = await withRouteSelectionDeadline(
+			() => selectCandidates(inbound.endpoint, inbound.model!),
+			ROUTE_SELECTION_TIMEOUT_MS,
+			options.signal,
+		)
+	} catch (err) {
+		if (options.signal?.aborted) {
+			await notifyResult(hooks, {
+				channelId: "",
+				channelName: "",
+				requestedModel: inbound.model,
+				upstreamProtocol: "openai",
+				stream: inbound.stream,
+				status: 499,
+				terminal: "client_cancel",
+			})
+			return jsonResponse(499, { error: "client cancelled request" })
 		}
-		if (outcome.kind === "client_error") {
-			// Client's fault: don't penalize the channel. Keep the first such response
-			// as a fallback and try other channels in case another accepts it.
-			if (!fallback) fallback = outcome.response
-			else await outcome.response.body?.cancel().catch(() => {})
-			notes.push(`${next.route.channel.id}:${outcome.status}`)
-			continue
-		}
-		await recordSuccess(next.route.channel.id)
-		return buildSuccess(inbound, next.route, outcome, hooks)
+		// A control-plane read failure should surface as a retriable gateway
+		// response, not an uncaught 500 or an indefinitely stalled request.
+		log.error("upstream selection failed", { model: inbound.model, error: String(err) })
+		await notifyResult(hooks, {
+			channelId: "",
+			channelName: "",
+			requestedModel: inbound.model,
+			upstreamProtocol: "openai",
+			stream: inbound.stream,
+			status: 503,
+			terminal: "no_upstream",
+		})
+		return unavailableResponse(503, {
+			error: "upstream selection unavailable",
+			model: inbound.model,
+		}, undefined)
 	}
 
-	if (fallback) return fallback
-	log.warn("no available upstream", { model: inbound.model, tried: notes })
-	return jsonResponse(503, { error: "no available upstream", model: inbound.model, tried: notes })
+	let candidateIndex = 0
+	const attemptedChannels = new Set<string>()
+	while (total < MAX_TOTAL_ATTEMPTS) {
+		const next = candidates[candidateIndex++]
+		if (!next) break
+		const channelId = next.route.channel.id
+		if (!attemptedChannels.has(channelId)) {
+			if (attemptedChannels.size >= MAX_UPSTREAM_ATTEMPTS) continue
+			attemptedChannels.add(channelId)
+		}
+		total++
+
+		let outcome: AttemptOutcome
+		try {
+			outcome = await runAttempt(inbound, next.route, { signal: options.signal })
+		} catch (err) {
+			if (options.signal?.aborted) {
+				await notifyResult(hooks, {
+					channelId: next.route.channel.id,
+					channelName: next.route.channel.name,
+					requestedModel: inbound.model,
+					upstreamProtocol: next.route.upstreamProtocol,
+					stream: inbound.stream,
+					status: 499,
+					terminal: "client_cancel",
+				})
+				return jsonResponse(499, { error: "client cancelled request" })
+			}
+			throw err
+		}
+		if (outcome.kind === "switch") {
+			await bestEffortHealthUpdate(
+				() =>
+					recordFailure(next.route.channel, outcome.failure, {
+						protocol: next.route.upstreamProtocol,
+					}),
+				{ channel: next.route.channel.id, transition: "failure", reason: "attempt_switch" },
+			)
+			notes.push(`${next.route.channel.id}:${outcome.failure.status ?? "net"}`)
+			if (outcome.failure.status !== undefined) failureStatuses.push(outcome.failure.status)
+			if (outcome.failure.retryAfterMs !== undefined) {
+				retryAfterValues.push(outcome.failure.retryAfterMs)
+			}
+			continue
+		}
+		if (outcome.kind === "request_error") {
+			await notifyResult(hooks, {
+				channelId: next.route.channel.id,
+				channelName: next.route.channel.name,
+				requestedModel: inbound.model,
+				upstreamProtocol: next.route.upstreamProtocol,
+				stream: inbound.stream,
+				status: 400,
+				terminal: "client_error",
+			})
+			return jsonResponse(400, { error: outcome.message })
+		}
+		if (outcome.kind === "client_error") {
+			// Replaying a non-idempotent request on another provider can duplicate cost.
+			// A regular 4xx belongs to the client and is returned immediately.
+			// Copy its bounded body before reporting the terminal outcome: the client
+			// may cancel during that read, or a broken body may turn this into an
+			// upstream protocol failure.
+			const response = await clientErrorResponse(
+				inbound,
+				next.route,
+				outcome.response,
+				options.signal,
+			)
+			const terminal: ForwardOutcome["terminal"] = response.status === 499
+				? "client_cancel"
+				: response.status === 502
+				? "upstream_error"
+				: "client_error"
+			if (terminal === "upstream_error") {
+				await bestEffortHealthUpdate(
+					() =>
+						recordFailure(
+							next.route.channel,
+							{ error: "invalid upstream error response" },
+							{ protocol: next.route.upstreamProtocol },
+						),
+					{
+						channel: next.route.channel.id,
+						transition: "failure",
+						reason: "client_error_response_read",
+					},
+				)
+			}
+			await notifyResult(hooks, {
+				channelId: next.route.channel.id,
+				channelName: next.route.channel.name,
+				requestedModel: inbound.model ?? "",
+				upstreamProtocol: next.route.upstreamProtocol,
+				stream: inbound.stream,
+				status: response.status,
+				terminal,
+			})
+			return response
+		}
+		return buildSuccess(inbound, next.route, outcome, hooks, options)
+	}
+	if (options.signal?.aborted) {
+		await notifyResult(hooks, {
+			channelId: "",
+			channelName: "",
+			requestedModel: inbound.model,
+			upstreamProtocol: "openai",
+			stream: inbound.stream,
+			status: 499,
+			terminal: "client_cancel",
+		})
+		return jsonResponse(499, { error: "client cancelled request" })
+	}
+
+	const status: 429 | 503 = failureStatuses.length > 0 &&
+			failureStatuses.every((value) => value === 429)
+		? 429
+		: 503
+	const retryAfterMs = retryAfterValues.length > 0 ? Math.min(...retryAfterValues) : undefined
+	log.warn("no available upstream", { model: inbound.model, tried: notes, status, retryAfterMs })
+	await notifyResult(hooks, {
+		channelId: "",
+		channelName: "",
+		requestedModel: inbound.model ?? "",
+		upstreamProtocol: "openai",
+		stream: inbound.stream,
+		status,
+		terminal: "no_upstream",
+	})
+	return unavailableResponse(
+		status,
+		{ error: "no available upstream", model: inbound.model, tried: notes },
+		retryAfterMs,
+	)
 }

@@ -1,10 +1,10 @@
 import type { Channel } from "../../types/channel.ts"
 import type { ChannelCapabilities } from "../../types/capability.ts"
 import { validateChannel } from "../compat.ts"
-import { probeChannel } from "./capability.ts"
-import { setCapabilities } from "../../store/capabilities.ts"
-import { upsertChannel } from "../../store/channels.ts"
+import { probeChannel, type ProbeChannelOptions } from "./capability.ts"
 import { log } from "../../util/log.ts"
+import { getKv, KV_KEYS } from "../../store/kv.ts"
+import { invalidateModelCatalog } from "../models/discovery.ts"
 
 /**
  * Thrown when a channel fails save-time validation. The admin API maps this to
@@ -20,9 +20,21 @@ export class ChannelValidationError extends Error {
 	}
 }
 
+export class ChannelWriteConflictError extends Error {
+	constructor(channelId: string) {
+		super(`channel ${channelId} changed while the update was being validated`)
+		this.name = "ChannelWriteConflictError"
+	}
+}
+
 export interface SaveResult {
 	channel: Channel
 	capabilities: ChannelCapabilities
+}
+
+export interface SaveChannelOptions extends ProbeChannelOptions {
+	/** KV version read before probing; null means the channel must not exist. */
+	expectedVersionstamp: string | null
 }
 
 /**
@@ -33,17 +45,29 @@ export interface SaveResult {
  * The caller is responsible for assigning `channel.id` / timestamps before
  * calling (see api/admin/channels.ts).
  */
-export async function saveChannelWithProbe(channel: Channel): Promise<SaveResult> {
-	const capabilities = await probeChannel(channel)
+export async function saveChannelWithProbe(
+	channel: Channel,
+	options: SaveChannelOptions,
+): Promise<SaveResult> {
+	const capabilities = await probeChannel(channel, options)
 	const result = validateChannel(channel, capabilities)
 	if (!result.ok) {
 		log.warn("channel rejected at save", { channelId: channel.id, errors: result.errors })
 		throw new ChannelValidationError(result.errors)
 	}
-	// Persist capabilities first so a routing read can never see a channel
-	// without its capability snapshot.
-	await setCapabilities(channel.id, capabilities)
-	await upsertChannel(channel)
+	const saved = await getKv().atomic()
+		.check({
+			key: KV_KEYS.channel(channel.id),
+			versionstamp: options.expectedVersionstamp,
+		})
+		.set(KV_KEYS.capability(channel.id), capabilities)
+		.set(KV_KEYS.channel(channel.id), channel)
+		.delete(KV_KEYS.health(channel.id))
+		.delete(KV_KEYS.protocolHealth(channel.id, "openai"))
+		.delete(KV_KEYS.protocolHealth(channel.id, "anthropic"))
+		.commit()
+	if (!saved.ok) throw new ChannelWriteConflictError(channel.id)
+	invalidateModelCatalog()
 	log.info("channel saved", { channelId: channel.id })
 	return { channel, capabilities }
 }

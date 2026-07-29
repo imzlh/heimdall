@@ -1,7 +1,7 @@
 import type { Plugin, PluginContext } from "../base.ts"
 import { normalizeBase } from "../base.ts"
-import { fetchWithTimeout } from "../../util/http.ts"
-import { COMPACT_REQUEST_TIMEOUT_MS } from "../../config/constants.ts"
+import { fetchWithTimeout, readResponseBody } from "../../util/http.ts"
+import { COMPACT_REQUEST_TIMEOUT_MS, MAX_COMPACT_RESPONSE_BYTES } from "../../config/constants.ts"
 
 /**
  * Balance query for OpenAI-compatible upstreams that expose the legacy
@@ -22,11 +22,20 @@ export const openaiBalance: Plugin = {
 		ctx.log(`querying balance from ${url}`)
 		const res = await fetchWithTimeout(
 			url,
-			{ headers: { Authorization: `Bearer ${ctx.apiKey}` } },
+			{ headers: { Authorization: `Bearer ${ctx.apiKey}` }, signal: ctx.signal },
 			COMPACT_REQUEST_TIMEOUT_MS,
 		)
 		if (!res.ok) throw new Error(`HTTP ${res.status}`)
-		const data = await res.json() as { total_available?: number; total_granted?: number }
+		const bytes = await readResponseBody(
+			res,
+			MAX_COMPACT_RESPONSE_BYTES,
+			COMPACT_REQUEST_TIMEOUT_MS,
+			ctx.signal,
+		)
+		const data = JSON.parse(new TextDecoder().decode(bytes)) as {
+			total_available?: number
+			total_granted?: number
+		}
 		const remaining = Number(data.total_available ?? 0)
 		const total = data.total_granted !== undefined ? Number(data.total_granted) : undefined
 		return {

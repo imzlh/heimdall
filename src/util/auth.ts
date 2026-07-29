@@ -30,3 +30,23 @@ export function extractBearer(header: string | null | undefined): string | null 
 export function extractClientKey(headers: Headers): string | null {
 	return extractBearer(headers.get("authorization")) ?? headers.get("x-api-key")
 }
+
+/**
+ * True when a raw IP address (or loopback hostname) refers to the local host.
+ * Used for control-plane gating: only the real transport peer address should be
+ * trusted here, never a client-supplied `Host`/URL authority which can be forged
+ * to enable DNS-rebinding style bypasses.
+ */
+export function isLoopbackAddress(raw: string): boolean {
+	const host = raw.trim().toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "")
+	if (!host) return false
+	if (host === "localhost" || host.endsWith(".localhost")) return true
+	// IPv6 loopback (and IPv4-mapped forms).
+	if (host === "::1" || host === "::ffff:127.0.0.1") return true
+	const ipv4 = host.startsWith("::ffff:") ? host.slice(7) : host
+	const parts = ipv4.split(".")
+	if (parts.length !== 4 || !parts.every((p) => /^\d{1,3}$/.test(p) && Number(p) <= 255)) {
+		return false
+	}
+	return Number(parts[0]) === 127
+}

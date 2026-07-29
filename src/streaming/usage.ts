@@ -1,5 +1,16 @@
 import type { Usage } from "../types/stats.ts"
-import { SseParser } from "./sse.ts"
+import {
+	providerErrorFromSseEvent,
+	providerProtocolErrorFromSseEvent,
+	ProviderStreamError,
+	ProviderStreamProtocolError,
+	type ProviderStreamTerminal,
+	providerTerminalFromSseEvent,
+	type SseEvent,
+	SseParser,
+	StreamEventParser,
+	type StreamFraming,
+} from "./sse.ts"
 
 /**
  * Usage extraction from streamed and non-streamed bodies.
@@ -8,18 +19,44 @@ import { SseParser } from "./sse.ts"
  * (`input_tokens`/`output_tokens`) shapes, and the various places usage hides
  * inside SSE payloads (top-level, `response.usage`, `message.usage`,
  * `delta.usage`).
+ *
+ * Anthropic prompt caching reports `cache_creation_input_tokens` and
+ * `cache_read_input_tokens` *separately* from `input_tokens`, so both must be
+ * added to the billed input total or caching upstreams are systematically
+ * under-counted. OpenAI's `prompt_tokens` already includes cached tokens, so
+ * `prompt_tokens_details.cached_tokens` is only recorded, never re-added.
  */
 
 function num(value: unknown): number | undefined {
-	return typeof value === "number" && Number.isFinite(value) ? value : undefined
+	return typeof value === "number" && Number.isFinite(value) && value >= 0
+		? Math.trunc(value)
+		: undefined
+}
+
+/** Read a nested numeric field, e.g. prompt_tokens_details.cached_tokens. */
+function nestedNum(raw: Record<string, unknown>, outer: string, inner: string): number | undefined {
+	const obj = raw[outer]
+	if (!obj || typeof obj !== "object") return undefined
+	return num((obj as Record<string, unknown>)[inner])
 }
 
 export function normalizeUsage(raw: Record<string, unknown>): Usage | undefined {
-	const promptTokens = num(raw.prompt_tokens) ?? num(raw.input_tokens) ?? 0
+	const inputTokens = num(raw.prompt_tokens) ?? num(raw.input_tokens) ?? 0
+	// Anthropic cache tokens are independent of input_tokens and must be summed
+	// into the billed input total.
+	const cacheCreation = num(raw.cache_creation_input_tokens) ?? 0
+	const cacheRead = num(raw.cache_read_input_tokens) ?? 0
+	const promptTokens = inputTokens + cacheCreation + cacheRead
 	const completionTokens = num(raw.completion_tokens) ?? num(raw.output_tokens) ?? 0
-	const totalTokens = num(raw.total_tokens) ?? promptTokens + completionTokens
+	const totalTokens = Math.max(num(raw.total_tokens) ?? 0, promptTokens + completionTokens)
+	// OpenAI reports cached tokens as a subset of prompt_tokens; Anthropic's
+	// cache_read is the equivalent already-included-in-total figure.
+	const cachedPromptTokens = nestedNum(raw, "prompt_tokens_details", "cached_tokens") ??
+		(cacheRead > 0 ? cacheRead : undefined)
 	if (promptTokens === 0 && completionTokens === 0 && totalTokens === 0) return undefined
-	return { promptTokens, completionTokens, totalTokens }
+	const usage: Usage = { promptTokens, completionTokens, totalTokens }
+	if (cachedPromptTokens !== undefined) usage.cachedPromptTokens = cachedPromptTokens
+	return usage
 }
 
 /**
@@ -40,7 +77,13 @@ export function mergeUsage(
 		next.totalTokens,
 		promptTokens + completionTokens,
 	)
-	return { promptTokens, completionTokens, totalTokens }
+	const cachedPromptTokens = Math.max(
+		current.cachedPromptTokens ?? 0,
+		next.cachedPromptTokens ?? 0,
+	)
+	const merged: Usage = { promptTokens, completionTokens, totalTokens }
+	if (cachedPromptTokens > 0) merged.cachedPromptTokens = cachedPromptTokens
+	return merged
 }
 
 export function extractUsageFromPayload(payload: unknown): Usage | undefined {
@@ -64,22 +107,43 @@ export function extractUsageFromPayload(payload: unknown): Usage | undefined {
  * end to process the residual buffered frame (the legacy tail-frame bug fix).
  */
 export class SseUsageTracker {
-	private parser = new SseParser()
+	private parser: StreamEventParser
 	usage: Usage | undefined
+	providerError: ProviderStreamError | undefined
+	protocolError: ProviderStreamProtocolError | undefined
+	terminal: ProviderStreamTerminal | undefined
+	/** Number of logical events seen (comments and blank blocks are excluded). */
+	eventCount = 0
+	/** Number of non-empty data events, including a `[DONE]` sentinel. */
+	dataEventCount = 0
+
+	constructor(framing: StreamFraming = "sse", maxBufferedChars?: number) {
+		this.parser = framing === "sse"
+			? new SseParser(maxBufferedChars)
+			: new StreamEventParser(framing, maxBufferedChars)
+	}
 
 	feed(text: string): void {
-		for (const ev of this.parser.push(text)) this.consume(ev.data)
+		for (const ev of this.parser.push(text)) this.consumeEvent(ev)
 	}
 
 	finish(): Usage | undefined {
 		const ev = this.parser.flush()
-		if (ev) this.consume(ev.data)
+		if (ev) this.consumeEvent(ev)
 		return this.usage
 	}
 
-	private consume(data: string): void {
-		const payload = data.trim()
-		if (!payload || payload === "[DONE]") return
+	/** Add one already-parsed event (used by normalized relays). */
+	consumeEvent(event: SseEvent): void {
+		this.eventCount++
+		this.providerError ??= providerErrorFromSseEvent(event)
+		this.protocolError ??= providerProtocolErrorFromSseEvent(event)
+		const terminal = providerTerminalFromSseEvent(event)
+		if (terminal === "error" || this.terminal === undefined) this.terminal = terminal
+		const payload = event.data.trim()
+		if (!payload) return
+		this.dataEventCount++
+		if (payload === "[DONE]") return
 		try {
 			this.usage = mergeUsage(this.usage, extractUsageFromPayload(JSON.parse(payload)))
 		} catch {

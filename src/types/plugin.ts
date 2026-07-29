@@ -35,6 +35,21 @@ export interface BalanceInfo {
 	summary?: string
 }
 
+/** Persisted, display-safe result of a channel balance query. */
+export interface BalanceSnapshot {
+	remaining?: number
+	total?: number
+	unit?: string
+	summary?: string
+	/** Last successful query time, epoch ms. */
+	checkedAt?: number
+	/** Last query attempt time, including failures, epoch ms. */
+	lastAttemptAt: number
+	lastError?: string
+	/** Prevents an old credential/provider result from following edited config. */
+	channelUpdatedAt: string
+}
+
 /** Result of a check-in attempt. */
 export interface CheckinResult {
 	success: boolean
@@ -53,7 +68,9 @@ export interface ProbeResult {
 /**
  * Execution context handed to plugin hooks. Carries the resolved credential
  * and channel info plus narrow capability handles (log, kv) — never the whole
- * app, to keep plugins sandboxed and testable.
+ * app, to keep plugins testable and limit accidental coupling. Plugins run in
+ * process and receive channel credentials, so only statically trusted code may
+ * be registered; this context is not a security sandbox.
  */
 export interface PluginContext {
 	channel: Channel
@@ -62,6 +79,8 @@ export interface PluginContext {
 	baseUrl?: string
 	/** Per-channel free-form plugin settings (validated against `fields`). */
 	extra: Record<string, unknown>
+	/** Cooperative cancellation for bounded plugin operations. */
+	signal?: AbortSignal
 	log: (msg: string, meta?: Record<string, unknown>) => void
 	/** Scoped KV helpers for plugin persistence (namespaced by plugin id). */
 	kv: {
@@ -87,15 +106,15 @@ export interface Plugin {
 	// --- Routing participation ---
 	/** Provide a custom model list (overrides/augments protocol discovery). */
 	discoverModels?(ctx: PluginContext): Promise<string[]>
-	/** Custom health probe (overrides the default lightweight probe). */
+	/** Bounded control-plane health probe; a valid result overrides default reachability. */
 	healthProbe?(ctx: PluginContext): Promise<ProbeResult>
 
-	// --- Request/response interception (applied in order around fetch) ---
+	// --- Reserved data-plane interception hooks (not invoked by the proxy yet) ---
 	transformRequest?(ctx: PluginContext, req: Request): Promise<Request> | Request
 	transformResponse?(
 		ctx: PluginContext,
 		res: Response,
 	): Promise<Response> | Response
-	/** Inject custom auth/signing headers (applied last before fetch). */
+	/** Intended to inject auth/signing after transformation once hook policy is defined. */
 	signRequest?(ctx: PluginContext, req: Request): Promise<Request> | Request
 }

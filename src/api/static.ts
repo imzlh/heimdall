@@ -1,5 +1,5 @@
-import { Hono } from "jsr:@hono/hono"
-import { serveStatic } from "jsr:@hono/hono/deno"
+import { Hono } from "hono"
+import { serveStatic } from "hono/deno"
 
 /**
  * Serves the bundled web UI. Static assets live under `./ui` (relative to the

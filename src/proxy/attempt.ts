@@ -2,11 +2,17 @@ import type { ResolvedRoute } from "../types/channel.ts"
 import type { EndpointKind } from "../types/protocol.ts"
 import type { FailureInfo } from "../router/health.ts"
 import type { InboundRequest } from "./request.ts"
+import type { StreamFraming } from "../streaming/sse.ts"
 import { ENDPOINT_PROTOCOL } from "../types/protocol.ts"
 import { getConverter } from "../core/convert/index.ts"
-import { drain, fetchWithTimeout, joinUrl, openaiUrl } from "../util/http.ts"
+import { drain, fetchWithTimeout } from "../util/http.ts"
 import { NONSTREAM_RESPONSE_TIMEOUT_MS, SAME_CHANNEL_5XX_RETRIES } from "../config/constants.ts"
+import type { RateLimitSnapshot } from "../types/stats.ts"
 import { mapModel } from "./request.ts"
+import { buildUpstreamTarget, configuredStreamFraming } from "../core/upstream-transport.ts"
+import { inspectProviderRateLimit } from "./rate-limit.ts"
+
+export { parseRetryAfter } from "./rate-limit.ts"
 
 /**
  * A single upstream attempt against one resolved route: build the upstream
@@ -17,11 +23,26 @@ import { mapModel } from "./request.ts"
  */
 
 export type AttemptOutcome =
-	| { kind: "success"; response: Response; target: EndpointKind; stream: boolean }
+	| {
+		kind: "success"
+		response: Response
+		target: EndpointKind
+		stream: boolean
+		framing: StreamFraming
+		rateLimit?: RateLimitSnapshot
+	}
 	/** Penalize the channel (per `failure`) and try another. */
 	| { kind: "switch"; failure: FailureInfo }
+	/** The inbound body cannot be represented by the selected protocol. */
+	| { kind: "request_error"; message: string }
 	/** A non-retryable client error (4xx). Not the channel's fault; hold as fallback. */
 	| { kind: "client_error"; response: Response; status: number }
+
+function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
+	const copy = new Uint8Array(bytes.byteLength)
+	copy.set(bytes)
+	return copy.buffer
+}
 
 /** Which upstream endpoint we actually call for this route. */
 export function upstreamEndpoint(inbound: EndpointKind, route: ResolvedRoute): EndpointKind {
@@ -49,25 +70,56 @@ function endpointPath(target: EndpointKind): string {
 	}
 }
 
-function buildUrl(route: ResolvedRoute, target: EndpointKind, search: string): string {
-	const base = ENDPOINT_PROTOCOL[target] === "openai"
-		? openaiUrl(route.baseUrl, endpointPath(target))
-		: joinUrl(route.baseUrl, `/v1/${endpointPath(target)}`)
-	return `${base}${search}`
-}
-
-function buildHeaders(inbound: InboundRequest, route: ResolvedRoute, target: EndpointKind): Headers {
+function buildHeaders(
+	inbound: InboundRequest,
+	target: EndpointKind,
+): Headers {
 	const h = new Headers()
 	h.set("content-type", "application/json")
 	const accept = inbound.headers.get("accept")
 	if (accept) h.set("accept", accept)
+	else if (inbound.stream) h.set("accept", "text/event-stream")
+	const idempotencyKey = usableIdempotencyKey(inbound)
+	if (idempotencyKey) h.set("idempotency-key", idempotencyKey)
 	if (ENDPOINT_PROTOCOL[target] === "anthropic") {
-		h.set("x-api-key", route.channel.apiKey)
 		h.set("anthropic-version", inbound.headers.get("anthropic-version") ?? "2023-06-01")
-	} else {
-		h.set("Authorization", `Bearer ${route.channel.apiKey}`)
+		const beta = inbound.headers.get("anthropic-beta")
+		if (beta) h.set("anthropic-beta", beta)
 	}
 	return h
+}
+
+function usableIdempotencyKey(inbound: InboundRequest): string | undefined {
+	const value = inbound.headers.get("idempotency-key")?.trim()
+	return value || undefined
+}
+
+/**
+ * A few OpenAI-compatible relays omit the SSE content type (or return
+ * `text/plain`) while still emitting `data:` frames. When the caller asked
+ * for streaming, preserve the stream for these ambiguous media types; an
+ * explicit JSON response remains buffered so a provider that ignored
+ * `stream=true` is not relabeled as SSE.
+ */
+export function shouldRelayAsStream(contentType: string, requestedStream: boolean): boolean {
+	return responseStreamFraming(contentType, requestedStream) !== undefined
+}
+
+/** Pick an explicit/configured framing, then recognize common NDJSON media types. */
+export function responseStreamFraming(
+	contentType: string,
+	requestedStream: boolean,
+	configured?: StreamFraming,
+): StreamFraming | undefined {
+	const mediaType = contentType.split(";", 1)[0].trim().toLowerCase()
+	if (requestedStream && configured) return configured
+	if (mediaType === "text/event-stream") return configured ?? "sse"
+	if (!requestedStream) return undefined
+	if (mediaType === "application/x-ndjson" || mediaType === "application/ndjson") return "ndjson"
+	if (mediaType === "" || mediaType === "text/plain" || mediaType === "application/octet-stream") {
+		return configured ?? "sse"
+	}
+	return undefined
 }
 
 /** Build the upstream body: convert protocol if needed, map model, force usage. */
@@ -105,57 +157,122 @@ function prepareBody(
 	return new TextEncoder().encode(JSON.stringify(body))
 }
 
-export function parseRetryAfter(value: string | null): number | undefined {
-	if (!value) return undefined
-	const secs = Number(value)
-	if (!Number.isNaN(secs) && secs > 0) return secs * 1000
-	const ts = Date.parse(value)
-	if (!Number.isNaN(ts)) return Math.max(0, ts - Date.now())
-	return undefined
+/**
+ * Statuses that usually mean the provider, rather than the request, is
+ * temporarily unable to serve work.  A surprising number of relays use
+ * 408/421/425/499 instead of a 5xx when their worker pool or proxy is
+ * overloaded.  Treating those as ordinary client errors makes the gateway
+ * return a failure without trying a healthy sibling channel.
+ */
+export function isRetryableUpstreamStatus(status: number): boolean {
+	return status === 408 || status === 421 || status === 425 || status === 429 ||
+		status === 499 || status >= 500
 }
 
 export async function runAttempt(
 	inbound: InboundRequest,
 	route: ResolvedRoute,
+	options: { signal?: AbortSignal } = {},
 ): Promise<AttemptOutcome> {
 	const target = upstreamEndpoint(inbound.endpoint, route)
-	const url = buildUrl(route, target, inbound.search)
-	const headers = buildHeaders(inbound, route, target)
-	const body = prepareBody(inbound, route, target)
+	let url: string
+	let headers: Headers
+	try {
+		const built = buildUpstreamTarget(route.channel, ENDPOINT_PROTOCOL[target], {
+			baseUrl: route.baseUrl,
+			endpointPath: endpointPath(target),
+			search: inbound.search,
+			requestedModel: inbound.model,
+			headers: buildHeaders(inbound, target),
+		})
+		url = built.url
+		headers = built.headers
+	} catch (err) {
+		return { kind: "switch", failure: { error: `invalid upstream transport: ${String(err)}` } }
+	}
+	let body: Uint8Array | null
+	try {
+		body = prepareBody(inbound, route, target)
+	} catch (err) {
+		return {
+			kind: "request_error",
+			message: `request body is incompatible with the selected protocol: ${String(err)}`,
+		}
+	}
+	const bodyInit = body ? toArrayBuffer(body) : body
+	const replaySafe = inbound.method === "GET" || inbound.method === "HEAD" ||
+		usableIdempotencyKey(inbound) !== undefined
+	const retries = replaySafe ? SAME_CHANNEL_5XX_RETRIES : 0
 
-	for (let i = 0; i <= SAME_CHANNEL_5XX_RETRIES; i++) {
+	for (let i = 0; i <= retries; i++) {
 		let res: Response
 		try {
 			res = await fetchWithTimeout(
 				url,
-				{ method: inbound.method, headers, body },
+				{ method: inbound.method, headers, body: bodyInit, signal: options.signal },
 				NONSTREAM_RESPONSE_TIMEOUT_MS,
 			)
 		} catch (err) {
+			if (options.signal?.aborted) throw err
 			return { kind: "switch", failure: { error: String(err) } }
 		}
 
-		if (res.status === 429) {
+		if (isRetryableUpstreamStatus(res.status)) {
+			const { rateLimit, retryAfterMs } = inspectProviderRateLimit(
+				res.headers,
+				ENDPOINT_PROTOCOL[target],
+				Date.now(),
+				{ deriveRetryFromReset: res.status === 429 },
+			)
 			await drain(res)
-			return {
-				kind: "switch",
-				failure: { status: 429, retryAfterMs: parseRetryAfter(res.headers.get("retry-after")) },
-			}
-		}
-		if (res.status >= 500) {
-			await drain(res)
-			if (i < SAME_CHANNEL_5XX_RETRIES) continue
-			return { kind: "switch", failure: { status: res.status } }
+			// An explicit Retry-After is a provider instruction. Retrying the same
+			// channel immediately would amplify an outage, so switch and let health
+			// cooldown honor that delay. Without it, replay-safe requests may use the
+			// existing small same-channel retry budget.
+			if (i < retries && retryAfterMs === undefined) continue
+			return { kind: "switch", failure: { status: res.status, retryAfterMs, rateLimit } }
 		}
 		if (res.status === 401 || res.status === 403) {
 			await drain(res)
 			return { kind: "switch", failure: { status: res.status } }
 		}
+		// Fetch rejects ordinary redirects, but still exposes non-redirect 3xx
+		// statuses such as 300/305/306. None is a completed inference response.
+		if (res.status < 200 || (res.status >= 300 && res.status < 400)) {
+			await drain(res)
+			return {
+				kind: "switch",
+				failure: { status: res.status, error: "upstream returned a non-success response" },
+			}
+		}
+		// Inference endpoints must return a body. Treat bodyless success statuses
+		// as an upstream defect so the caller can fail over instead of constructing
+		// an invalid Response (204/205 cannot carry a body).
+		if (res.status === 204 || res.status === 205) {
+			await drain(res)
+			return {
+				kind: "switch",
+				failure: { status: res.status, error: "upstream returned an empty success response" },
+			}
+		}
 		if (res.status >= 400) {
 			return { kind: "client_error", response: res, status: res.status }
 		}
 		const ct = res.headers.get("content-type") ?? ""
-		return { kind: "success", response: res, target, stream: ct.includes("text/event-stream") }
+		const rateLimit = inspectProviderRateLimit(res.headers, ENDPOINT_PROTOCOL[target]).rateLimit
+		const framing = responseStreamFraming(
+			ct,
+			inbound.stream,
+			configuredStreamFraming(route.channel, route.upstreamProtocol),
+		)
+		return {
+			kind: "success",
+			response: res,
+			target,
+			stream: framing !== undefined,
+			framing: framing ?? "sse",
+			rateLimit,
+		}
 	}
 	// Unreachable (loop always returns), but satisfies the type checker.
 	return { kind: "switch", failure: { error: "exhausted same-channel retries" } }

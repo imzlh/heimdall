@@ -1,7 +1,7 @@
 import type { Plugin, PluginContext } from "../base.ts"
 import { getNum, getStr, normalizeBase } from "../base.ts"
-import { fetchWithTimeout } from "../../util/http.ts"
-import { COMPACT_REQUEST_TIMEOUT_MS } from "../../config/constants.ts"
+import { fetchWithTimeout, readResponseBody } from "../../util/http.ts"
+import { COMPACT_REQUEST_TIMEOUT_MS, MAX_COMPACT_RESPONSE_BYTES } from "../../config/constants.ts"
 
 /**
  * Balance query for New API / One API style relays via `/api/user/self`.
@@ -14,9 +14,21 @@ export const newapiBalance: Plugin = {
 	description: "查询 New API / One API 中转的套餐与余额",
 	version: "2.0.0",
 	fields: [
-		{ key: "access_token", label: "Access Token", type: "password", required: true, hint: "用于 /api/user/self" },
+		{
+			key: "access_token",
+			label: "Access Token",
+			type: "password",
+			required: true,
+			hint: "用于 /api/user/self",
+		},
 		{ key: "user_id", label: "User ID", type: "text", required: true, hint: "请求头 New-Api-User" },
-		{ key: "quota_divisor", label: "Quota Divisor", type: "number", placeholder: "500000", hint: "默认 500000" },
+		{
+			key: "quota_divisor",
+			label: "Quota Divisor",
+			type: "number",
+			placeholder: "500000",
+			hint: "默认 500000",
+		},
 	],
 
 	async queryBalance(ctx: PluginContext) {
@@ -33,6 +45,7 @@ export const newapiBalance: Plugin = {
 		const res = await fetchWithTimeout(
 			url,
 			{
+				signal: ctx.signal,
 				headers: {
 					"Content-Type": "application/json",
 					Authorization: `Bearer ${accessToken}`,
@@ -42,7 +55,13 @@ export const newapiBalance: Plugin = {
 			COMPACT_REQUEST_TIMEOUT_MS,
 		)
 		if (!res.ok) throw new Error(`HTTP ${res.status}`)
-		const data = await res.json() as {
+		const bytes = await readResponseBody(
+			res,
+			MAX_COMPACT_RESPONSE_BYTES,
+			COMPACT_REQUEST_TIMEOUT_MS,
+			ctx.signal,
+		)
+		const data = JSON.parse(new TextDecoder().decode(bytes)) as {
 			success?: boolean
 			message?: string
 			data?: { group?: string; quota?: number; used_quota?: number }

@@ -1,0 +1,912 @@
+import { newId } from "../util/id.ts"
+import { CHAT_UNLINKED_ASSET_TTL_MS, MAX_CHAT_ASSET_BYTES } from "../config/constants.ts"
+import { Database } from "./sqlite.ts"
+import type {
+	ChatAsset,
+	ChatAssetKind,
+	ChatContentPart,
+	ChatConversation,
+	ChatConversationDetail,
+	ChatConversationSummary,
+	ChatMessage,
+	ChatRole,
+} from "../types/chat.ts"
+
+let db: Database | null = null
+let filesRoot = ""
+let transactionDepth = 0
+
+export class ChatRunConflictError extends Error {
+	constructor(readonly conversationId: string) {
+		super("conversation already has an active generation")
+		this.name = "ChatRunConflictError"
+	}
+}
+
+interface ConversationRow {
+	id: string
+	title: string
+	model: string
+	system_prompt: string
+	mode?: "text" | "image" | null
+	image_model?: string | null
+	created_at: number
+	updated_at: number
+	message_count?: number
+	last_preview?: string
+}
+
+interface MessageRow {
+	id: string
+	conversation_id: string
+	role: ChatRole
+	content_json: string
+	status: "complete" | "streaming" | "error"
+	model?: string | null
+	metadata_json?: string | null
+	created_at: number
+	updated_at: number
+}
+
+interface AssetRow {
+	id: string
+	kind: ChatAssetKind
+	mime: string
+	name: string
+	size: number
+	sha256: string
+	path: string
+	created_at: number
+}
+
+export interface ChatPagination {
+	limit?: number
+	offset?: number
+}
+
+export interface InitChatStoreOptions {
+	dbPath: string
+	filesDir: string
+}
+
+async function ensureParent(path: string): Promise<void> {
+	const idx = path.lastIndexOf("/")
+	if (idx > 0) await Deno.mkdir(path.slice(0, idx), { recursive: true })
+}
+
+export async function initChatStore(opts: InitChatStoreOptions): Promise<void> {
+	if (db) return
+	await ensureParent(opts.dbPath)
+	await Deno.mkdir(opts.filesDir, { recursive: true })
+	filesRoot = opts.filesDir
+	// node:sqlite returns safe-range integers as numbers, preserving ms epoch timestamps.
+	db = new Database(opts.dbPath)
+	db.exec("pragma journal_mode = WAL")
+	db.exec("pragma synchronous = normal")
+	db.exec("pragma foreign_keys = ON")
+	db.exec(`
+		create table if not exists conversations (
+			id text primary key,
+			title text not null,
+			model text not null,
+			system_prompt text not null default '',
+			mode text not null default 'text',
+			image_model text not null default '',
+			created_at integer not null,
+			updated_at integer not null
+		);
+		create table if not exists messages (
+			id text primary key,
+			conversation_id text not null references conversations(id) on delete cascade,
+			role text not null check(role in ('system','user','assistant')),
+			content_json text not null,
+			status text not null check(status in ('complete','streaming','error')),
+			model text,
+			metadata_json text,
+			created_at integer not null,
+			updated_at integer not null
+		);
+		create index if not exists idx_messages_conversation_created
+			on messages(conversation_id, created_at);
+		create table if not exists assets (
+			id text primary key,
+			kind text not null,
+			mime text not null,
+			name text not null,
+			size integer not null,
+			sha256 text not null,
+			path text not null,
+			created_at integer not null
+		);
+		create table if not exists message_assets (
+			message_id text not null references messages(id) on delete cascade,
+			asset_id text not null references assets(id) on delete cascade,
+			position integer not null,
+			primary key (message_id, asset_id)
+		);
+		create table if not exists runs (
+			id text primary key,
+			conversation_id text references conversations(id) on delete set null,
+			status text not null,
+			model text,
+			started_at integer not null,
+			finished_at integer,
+			error text
+		);
+		create table if not exists events (
+			id text primary key,
+			run_id text not null references runs(id) on delete cascade,
+			type text not null,
+			payload_json text not null,
+			created_at integer not null
+		);
+	`)
+	ensureConversationColumn("mode", "text not null default 'text'")
+	ensureConversationColumn("image_model", "text not null default ''")
+	recoverInterruptedChatState()
+	db.exec(`
+		create unique index if not exists idx_runs_one_active_per_conversation
+		on runs(conversation_id) where status = 'running' and conversation_id is not null
+	`)
+	await pruneUnlinkedChatAssets()
+}
+
+function ensureConversationColumn(name: string, definition: string): void {
+	const columns = database().prepare("pragma table_info(conversations)").all<{ name: string }>()
+	if (!columns.some((column) => column.name === name)) {
+		database().exec(`alter table conversations add column ${name} ${definition}`)
+	}
+}
+
+export function resetChatStoreForTesting(): void {
+	closeChatStore()
+	filesRoot = ""
+}
+
+export function closeChatStore(): void {
+	db?.close()
+	db = null
+	transactionDepth = 0
+}
+
+function database(): Database {
+	if (!db) throw new Error("chat store not initialized")
+	return db
+}
+
+function withTransaction<T>(fn: () => T): T {
+	if (transactionDepth > 0) return fn()
+	const d = database()
+	d.exec("begin immediate")
+	transactionDepth++
+	try {
+		const result = fn()
+		d.exec("commit")
+		return result
+	} catch (err) {
+		d.exec("rollback")
+		throw err
+	} finally {
+		transactionDepth--
+	}
+}
+
+function recoverInterruptedChatState(): void {
+	const now = Date.now()
+	withTransaction(() => {
+		database().prepare(`
+			update runs
+			set status = 'error', finished_at = ?, error = 'generation interrupted by restart'
+			where status = 'running'
+		`).run(now)
+		database().prepare(`
+			update messages set status = 'complete', updated_at = ? where status = 'streaming'
+		`).run(now)
+	})
+}
+
+function parseJson<T>(value: string | null | undefined, fallback: T): T {
+	if (!value) return fallback
+	try {
+		return JSON.parse(value) as T
+	} catch {
+		return fallback
+	}
+}
+
+function contentPreview(content: ChatContentPart[]): string {
+	for (const part of content) {
+		if (part.type === "text" && part.text.trim()) return part.text.trim().slice(0, 80)
+		if (part.type === "asset") {
+			return part.kind === "generated_image" ? "[生成图片]" : `[${part.mime}]`
+		}
+		if (part.type === "error") return part.message.slice(0, 80)
+	}
+	return ""
+}
+
+function conversationFromRow(row: ConversationRow): ChatConversation {
+	return {
+		id: row.id,
+		title: row.title,
+		model: row.model,
+		systemPrompt: row.system_prompt,
+		mode: row.mode === "image" ? "image" : "text",
+		imageModel: row.image_model ?? "",
+		createdAt: row.created_at,
+		updatedAt: row.updated_at,
+	}
+}
+
+function summaryFromRow(row: ConversationRow): ChatConversationSummary {
+	return {
+		...conversationFromRow(row),
+		messageCount: row.message_count ?? 0,
+		lastMessagePreview: row.last_preview ?? "",
+	}
+}
+
+function messageFromRow(row: MessageRow): ChatMessage {
+	return {
+		id: row.id,
+		conversationId: row.conversation_id,
+		role: row.role,
+		content: parseJson<ChatContentPart[]>(row.content_json, []),
+		status: row.status,
+		model: row.model ?? undefined,
+		metadata: parseJson<Record<string, unknown>>(row.metadata_json, {}),
+		createdAt: row.created_at,
+		updatedAt: row.updated_at,
+	}
+}
+
+function assetFromRow(row: AssetRow): ChatAsset {
+	return {
+		id: row.id,
+		kind: row.kind,
+		mime: row.mime,
+		name: row.name,
+		size: row.size,
+		sha256: row.sha256,
+		path: row.path,
+		url: `/api/chat/assets/${row.id}`,
+		createdAt: row.created_at,
+	}
+}
+
+function normalizePagination(options: ChatPagination = {}): { limit?: number; offset: number } {
+	const offset = Math.max(0, Math.floor(options.offset ?? 0))
+	if (options.limit === undefined) return { offset }
+	return {
+		limit: Math.max(1, Math.min(200, Math.floor(options.limit))),
+		offset,
+	}
+}
+
+export function listChatConversations(options: ChatPagination = {}): ChatConversationSummary[] {
+	const page = normalizePagination(options)
+	const sql = `
+		select c.*,
+			(select count(*) from messages m where m.conversation_id = c.id) as message_count,
+			(select m.content_json from messages m where m.conversation_id = c.id order by m.created_at desc, m.rowid desc limit 1) as last_preview
+		from conversations c
+		order by c.updated_at desc, c.rowid desc
+	`
+	const rows = page.limit === undefined
+		? database().prepare(sql).all<ConversationRow>()
+		: database().prepare(`${sql} limit ? offset ?`).all<ConversationRow>(page.limit, page.offset)
+	return rows.map((row) => {
+		const raw = row.last_preview
+		const parts = typeof raw === "string" ? parseJson<ChatContentPart[]>(raw, []) : []
+		return { ...summaryFromRow(row), lastMessagePreview: contentPreview(parts) }
+	})
+}
+
+export function createChatConversation(input: {
+	title?: string
+	model?: string
+	systemPrompt?: string
+	mode?: "text" | "image"
+	imageModel?: string
+} = {}): ChatConversation {
+	const now = Date.now()
+	const conv: ChatConversation = {
+		id: newId("conv"),
+		title: input.title?.trim() || "新对话",
+		model: input.model?.trim() || "",
+		systemPrompt: input.systemPrompt?.trim() || "",
+		mode: input.mode === "image" ? "image" : "text",
+		imageModel: input.imageModel?.trim() || "",
+		createdAt: now,
+		updatedAt: now,
+	}
+	database().prepare(`
+		insert into conversations
+			(id, title, model, system_prompt, mode, image_model, created_at, updated_at)
+		values (?, ?, ?, ?, ?, ?, ?, ?)
+	`).run(
+		conv.id,
+		conv.title,
+		conv.model,
+		conv.systemPrompt,
+		conv.mode,
+		conv.imageModel,
+		conv.createdAt,
+		conv.updatedAt,
+	)
+	return conv
+}
+
+export function updateChatConversation(
+	id: string,
+	patch: Partial<
+		Pick<ChatConversation, "title" | "model" | "systemPrompt" | "mode" | "imageModel">
+	>,
+): ChatConversation | null {
+	const current = getChatConversation(id)
+	if (!current) return null
+	assertNoActiveChatRun(id)
+	const next: ChatConversation = {
+		...current,
+		title: patch.title?.trim() || current.title,
+		model: patch.model?.trim() || current.model,
+		systemPrompt: patch.systemPrompt !== undefined ? patch.systemPrompt : current.systemPrompt,
+		mode: patch.mode === undefined ? current.mode : (patch.mode === "image" ? "image" : "text"),
+		imageModel: patch.imageModel === undefined ? current.imageModel : patch.imageModel.trim(),
+		updatedAt: Date.now(),
+	}
+	database().prepare(`
+		update conversations
+		set title = ?, model = ?, system_prompt = ?, mode = ?, image_model = ?, updated_at = ?
+		where id = ?
+	`).run(
+		next.title,
+		next.model,
+		next.systemPrompt,
+		next.mode,
+		next.imageModel,
+		next.updatedAt,
+		id,
+	)
+	return next
+}
+
+export function getChatConversation(id: string): ChatConversation | null {
+	const row = database().prepare("select * from conversations where id = ?").get<ConversationRow>(
+		id,
+	)
+	return row ? conversationFromRow(row) : null
+}
+
+export function getChatConversationDetail(
+	id: string,
+	options: ChatPagination = {},
+): ChatConversationDetail | null {
+	const conv = getChatConversation(id)
+	if (!conv) return null
+	// Recover interrupted streams (age-gated so in-flight sends stay streaming).
+	if (!hasActiveChatRun(id)) finalizeStaleStreamingMessages(id)
+	return { ...conv, messages: listChatMessages(id, options) }
+}
+
+export async function deleteChatConversation(id: string): Promise<boolean> {
+	const existing = getChatConversation(id)
+	if (!existing) return false
+	assertNoActiveChatRun(id)
+	const unusedAssets = withTransaction(() => {
+		const assets = database().prepare(`
+			select distinct a.* from assets a
+			join message_assets ma on ma.asset_id = a.id
+			join messages m on m.id = ma.message_id
+			where m.conversation_id = ?
+		`).all<AssetRow>(id).map(assetFromRow)
+		database().prepare("delete from conversations where id = ?").run(id)
+		const unused = filterUnusedAssets(assets)
+		deleteAssetRows(unused)
+		return unused
+	})
+	await deleteAssetFiles(unusedAssets)
+	return true
+}
+
+export function listChatMessages(
+	conversationId: string,
+	options: ChatPagination = {},
+): ChatMessage[] {
+	const page = normalizePagination(options)
+	// Unbounded: full history oldest→newest. With limit: newest window
+	// (DESC + limit/offset), then reverse so callers always see ASC pages.
+	if (page.limit === undefined) {
+		const rows = database().prepare(`
+			select * from messages where conversation_id = ?
+			order by created_at asc, rowid asc
+		`).all<MessageRow>(conversationId)
+		return rows.map(messageFromRow)
+	}
+	const rows = database().prepare(`
+		select * from messages where conversation_id = ?
+		order by created_at desc, rowid desc
+		limit ? offset ?
+	`).all<MessageRow>(conversationId, page.limit, page.offset)
+	rows.reverse()
+	return rows.map(messageFromRow)
+}
+
+/** Default grace period before a `streaming` row is treated as abandoned. */
+export const STALE_STREAMING_MS = 60_000
+
+export interface FinalizeStaleStreamingOptions {
+	/** Finalize only rows with updated_at older than this many ms (default STALE_STREAMING_MS). */
+	olderThanMs?: number
+	/** When true, finalize every streaming row regardless of age. */
+	force?: boolean
+}
+
+/**
+ * Turn abandoned `streaming` rows into terminal `complete` status so reloads
+ * and later history builds are not stuck on an open stream forever.
+ * Partial content is preserved. In-flight streams stay streaming until they
+ * age past the grace window (or `force` is set).
+ */
+export function finalizeStaleStreamingMessages(
+	conversationId: string,
+	options: FinalizeStaleStreamingOptions = {},
+): ChatMessage[] {
+	const force = options.force === true
+	if (!force && hasActiveChatRun(conversationId)) return []
+	const olderThanMs = Math.max(0, options.olderThanMs ?? STALE_STREAMING_MS)
+	const cutoff = Date.now() - olderThanMs
+	const rows = database().prepare(`
+		select * from messages
+		where conversation_id = ? and status = 'streaming'
+		order by created_at asc, rowid asc
+	`).all<MessageRow>(conversationId)
+	const finalized: ChatMessage[] = []
+	for (const row of rows) {
+		// Strict `>` so olderThanMs: 0 finalizes rows written in the same ms as now
+		// (Date.now() equality would otherwise leave them streaming forever under `>=`).
+		if (!force && row.updated_at > cutoff) continue
+		const next = updateChatMessage(row.id, { status: "complete" })
+		if (next) finalized.push(next)
+	}
+	return finalized
+}
+
+export function getChatMessage(id: string): ChatMessage | null {
+	const row = database().prepare("select * from messages where id = ?").get<MessageRow>(id)
+	return row ? messageFromRow(row) : null
+}
+
+export function addChatMessage(input: {
+	conversationId: string
+	role: ChatRole
+	content: ChatContentPart[]
+	status?: ChatMessage["status"]
+	model?: string
+	metadata?: Record<string, unknown>
+}): ChatMessage {
+	return withTransaction(() => {
+		const now = Date.now()
+		const msg: ChatMessage = {
+			id: newId("msg"),
+			conversationId: input.conversationId,
+			role: input.role,
+			content: input.content,
+			status: input.status ?? "complete",
+			model: input.model,
+			metadata: input.metadata ?? {},
+			createdAt: now,
+			updatedAt: now,
+		}
+		database().prepare(`
+			insert into messages
+				(id, conversation_id, role, content_json, status, model, metadata_json, created_at, updated_at)
+			values (?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`).run(
+			msg.id,
+			msg.conversationId,
+			msg.role,
+			JSON.stringify(msg.content),
+			msg.status,
+			msg.model,
+			JSON.stringify(msg.metadata ?? {}),
+			msg.createdAt,
+			msg.updatedAt,
+		)
+		linkMessageAssets(msg)
+		touchConversation(msg.conversationId)
+		return msg
+	})
+}
+
+function addChatMessageWithTimestamps(input: {
+	conversationId: string
+	role: ChatRole
+	content: ChatContentPart[]
+	status?: ChatMessage["status"]
+	model?: string
+	metadata?: Record<string, unknown>
+	createdAt?: number
+	updatedAt?: number
+}): ChatMessage {
+	return withTransaction(() => {
+		const now = Date.now()
+		const msg: ChatMessage = {
+			id: newId("msg"),
+			conversationId: input.conversationId,
+			role: input.role,
+			content: input.content,
+			status: input.status ?? "complete",
+			model: input.model,
+			metadata: input.metadata ?? {},
+			createdAt: input.createdAt ?? now,
+			updatedAt: input.updatedAt ?? input.createdAt ?? now,
+		}
+		database().prepare(`
+			insert into messages
+				(id, conversation_id, role, content_json, status, model, metadata_json, created_at, updated_at)
+			values (?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`).run(
+			msg.id,
+			msg.conversationId,
+			msg.role,
+			JSON.stringify(msg.content),
+			msg.status,
+			msg.model,
+			JSON.stringify(msg.metadata ?? {}),
+			msg.createdAt,
+			msg.updatedAt,
+		)
+		linkMessageAssets(msg)
+		touchConversation(msg.conversationId)
+		return msg
+	})
+}
+
+export function updateChatMessage(
+	id: string,
+	patch: Partial<Pick<ChatMessage, "content" | "status" | "model" | "metadata">>,
+): ChatMessage | null {
+	return withTransaction(() => {
+		const row = database().prepare("select * from messages where id = ?").get<MessageRow>(id)
+		if (!row) return null
+		const current = messageFromRow(row)
+		const next: ChatMessage = {
+			...current,
+			content: patch.content ?? current.content,
+			status: patch.status ?? current.status,
+			model: patch.model ?? current.model,
+			metadata: patch.metadata ?? current.metadata,
+			updatedAt: Date.now(),
+		}
+		database().prepare(`
+			update messages set content_json = ?, status = ?, model = ?, metadata_json = ?, updated_at = ? where id = ?
+		`).run(
+			JSON.stringify(next.content),
+			next.status,
+			next.model,
+			JSON.stringify(next.metadata ?? {}),
+			next.updatedAt,
+			id,
+		)
+		database().prepare("delete from message_assets where message_id = ?").run(id)
+		linkMessageAssets(next)
+		touchConversation(next.conversationId)
+		return next
+	})
+}
+
+export async function deleteChatMessage(
+	id: string,
+	conversationId?: string,
+): Promise<ChatConversationDetail | null> {
+	const current = getChatMessage(id)
+	if (!current) return null
+	if (conversationId && current.conversationId !== conversationId) return null
+	assertNoActiveChatRun(current.conversationId)
+	const unusedAssets = withTransaction(() => {
+		const assets = linkedAssetsForMessage(id)
+		database().prepare("delete from messages where id = ?").run(id)
+		touchConversation(current.conversationId)
+		const unused = filterUnusedAssets(assets)
+		deleteAssetRows(unused)
+		return unused
+	})
+	await deleteAssetFiles(unusedAssets)
+	return getChatConversationDetail(current.conversationId)
+}
+
+export interface ForkChatConversationOptions {
+	sourceConversationId: string
+	throughMessageId?: string
+	includeThroughMessage?: boolean
+	title?: string
+	replacementText?: string
+}
+
+export function forkChatConversation(
+	options: ForkChatConversationOptions,
+): ChatConversationDetail | null {
+	const source = getChatConversationDetail(options.sourceConversationId)
+	if (!source) return null
+	assertNoActiveChatRun(options.sourceConversationId)
+	const sourceMessages = source.messages
+	const throughIdx = options.throughMessageId
+		? sourceMessages.findIndex((m) => m.id === options.throughMessageId)
+		: sourceMessages.length - 1
+	if (throughIdx < 0) return null
+	const includeThrough = options.includeThroughMessage !== false
+	const copied = sourceMessages.slice(0, includeThrough ? throughIdx + 1 : throughIdx)
+	const convId = withTransaction(() => {
+		const conv = createChatConversation({
+			title: options.title ?? `${source.title} · fork`,
+			model: source.model,
+			systemPrompt: source.systemPrompt,
+			mode: source.mode,
+			imageModel: source.imageModel,
+		})
+		for (const original of copied) {
+			const isTarget = original.id === options.throughMessageId
+			const content = isTarget && options.replacementText !== undefined
+				? replaceTextContent(original.content, options.replacementText)
+				: original.content
+			addChatMessageWithTimestamps({
+				conversationId: conv.id,
+				role: original.role,
+				content,
+				status: original.status === "streaming" ? "complete" : original.status,
+				model: original.model,
+				metadata: original.metadata,
+				createdAt: original.createdAt,
+				updatedAt: Date.now(),
+			})
+		}
+		return conv.id
+	})
+	return getChatConversationDetail(convId)
+}
+
+function replaceTextContent(content: ChatContentPart[], text: string): ChatContentPart[] {
+	const trimmed = text.trim()
+	const assets = content.filter((p): p is Extract<ChatContentPart, { type: "asset" }> =>
+		p.type === "asset"
+	)
+	return trimmed ? [{ type: "text", text: trimmed }, ...assets] : assets
+}
+
+function linkMessageAssets(message: ChatMessage): void {
+	let pos = 0
+	for (const part of message.content) {
+		if (part.type !== "asset") continue
+		database().prepare(`
+			insert or ignore into message_assets (message_id, asset_id, position) values (?, ?, ?)
+		`).run(message.id, part.assetId, pos++)
+	}
+}
+
+function linkedAssetsForMessage(messageId: string): ChatAsset[] {
+	return database().prepare(`
+		select a.* from assets a
+		join message_assets ma on ma.asset_id = a.id
+		where ma.message_id = ?
+	`).all<AssetRow>(messageId).map(assetFromRow)
+}
+
+function filterUnusedAssets(assets: ChatAsset[]): ChatAsset[] {
+	return assets.filter((asset) =>
+		!database().prepare("select 1 from message_assets where asset_id = ? limit 1").get(asset.id)
+	)
+}
+
+function deleteAssetRows(assets: ChatAsset[]): void {
+	for (const asset of assets) database().prepare("delete from assets where id = ?").run(asset.id)
+}
+
+async function deleteAssetFiles(assets: ChatAsset[]): Promise<void> {
+	for (const asset of assets) await deleteAssetFile(asset).catch(() => {})
+}
+
+function touchConversation(id: string): void {
+	database().prepare("update conversations set updated_at = ? where id = ?").run(Date.now(), id)
+}
+
+function extensionFor(mime: string, name: string): string {
+	const lower = name.toLowerCase()
+	const dot = lower.lastIndexOf(".")
+	if (dot >= 0 && lower.length - dot <= 8) return lower.slice(dot)
+	if (mime === "image/png") return ".png"
+	if (mime === "image/jpeg") return ".jpg"
+	if (mime === "image/webp") return ".webp"
+	if (mime === "image/gif") return ".gif"
+	return ""
+}
+
+function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
+	const copy = new Uint8Array(bytes.byteLength)
+	copy.set(bytes)
+	return copy.buffer
+}
+
+export async function createChatAsset(input: {
+	bytes: Uint8Array
+	mime: string
+	name?: string
+	kind?: ChatAssetKind
+}): Promise<ChatAsset> {
+	if (input.bytes.byteLength > MAX_CHAT_ASSET_BYTES) {
+		throw new Error(`asset exceeds ${MAX_CHAT_ASSET_BYTES} bytes`)
+	}
+	const hash = await crypto.subtle.digest("SHA-256", toArrayBuffer(input.bytes))
+	const sha256 = [...new Uint8Array(hash)].map((b) => b.toString(16).padStart(2, "0")).join("")
+	const id = newId("asset")
+	const name = input.name?.trim() || id
+	const ext = extensionFor(input.mime, name)
+	const rel = `${sha256.slice(0, 2)}/${id}${ext}`
+	const full = `${filesRoot}/${rel}`
+	await ensureParent(full)
+	await Deno.writeFile(full, input.bytes)
+	const now = Date.now()
+	const asset: ChatAsset = {
+		id,
+		kind: input.kind ?? (input.mime.startsWith("image/") ? "image" : "file"),
+		mime: input.mime || "application/octet-stream",
+		name,
+		size: input.bytes.byteLength,
+		sha256,
+		path: rel,
+		url: `/api/chat/assets/${id}`,
+		createdAt: now,
+	}
+	try {
+		database().prepare(`
+			insert into assets (id, kind, mime, name, size, sha256, path, created_at)
+			values (?, ?, ?, ?, ?, ?, ?, ?)
+		`).run(
+			asset.id,
+			asset.kind,
+			asset.mime,
+			asset.name,
+			asset.size,
+			asset.sha256,
+			asset.path,
+			asset.createdAt,
+		)
+	} catch (err) {
+		await deleteAssetFile(asset).catch(() => {})
+		throw err
+	}
+	return asset
+}
+
+export function getChatAsset(id: string): ChatAsset | null {
+	const row = database().prepare("select * from assets where id = ?").get<AssetRow>(id)
+	return row ? assetFromRow(row) : null
+}
+
+export type DeleteChatAssetResult = "deleted" | "not_found" | "in_use"
+
+export async function deleteUnlinkedChatAsset(id: string): Promise<DeleteChatAssetResult> {
+	const asset = getChatAsset(id)
+	if (!asset) return "not_found"
+	const result = withTransaction(() => {
+		if (database().prepare("select 1 from message_assets where asset_id = ? limit 1").get(id)) {
+			return "in_use" as const
+		}
+		database().prepare("delete from assets where id = ?").run(id)
+		return "deleted" as const
+	})
+	if (result === "deleted") await deleteAssetFile(asset).catch(() => {})
+	return result
+}
+
+export async function pruneUnlinkedChatAssets(
+	olderThanMs = CHAT_UNLINKED_ASSET_TTL_MS,
+): Promise<number> {
+	const cutoff = Date.now() - Math.max(0, olderThanMs)
+	const assets = withTransaction(() => {
+		const unused = database().prepare(`
+			select a.* from assets a
+			left join message_assets ma on ma.asset_id = a.id
+			where ma.asset_id is null and a.created_at <= ?
+		`).all<AssetRow>(cutoff).map(assetFromRow)
+		deleteAssetRows(unused)
+		return unused
+	})
+	await deleteAssetFiles(assets)
+	return assets.length
+}
+
+export async function readChatAsset(
+	id: string,
+): Promise<{ asset: ChatAsset; bytes: Uint8Array } | null> {
+	const asset = getChatAsset(id)
+	if (!asset) return null
+	const bytes = await Deno.readFile(`${filesRoot}/${asset.path}`)
+	return { asset, bytes }
+}
+
+async function deleteAssetFile(asset: ChatAsset): Promise<void> {
+	await Deno.remove(`${filesRoot}/${asset.path}`)
+}
+
+export async function assetDataUrl(assetId: string): Promise<string> {
+	const data = await readChatAsset(assetId)
+	if (!data) throw new Error(`asset not found: ${assetId}`)
+	return `data:${data.asset.mime};base64,${bytesToBase64(data.bytes)}`
+}
+
+function bytesToBase64(bytes: Uint8Array): string {
+	let binary = ""
+	const chunkSize = 0x8000
+	for (let i = 0; i < bytes.length; i += chunkSize) {
+		const chunk = bytes.subarray(i, i + chunkSize)
+		binary += String.fromCharCode(...chunk)
+	}
+	return btoa(binary)
+}
+
+export function createChatRun(
+	conversationId: string | undefined,
+	model: string | undefined,
+): string {
+	return withTransaction(() => {
+		if (conversationId && hasActiveChatRun(conversationId)) {
+			throw new ChatRunConflictError(conversationId)
+		}
+		const id = newId("run")
+		database().prepare(`
+			insert into runs (id, conversation_id, status, model, started_at) values (?, ?, 'running', ?, ?)
+		`).run(id, conversationId, model, Date.now())
+		return id
+	})
+}
+
+export function startChatTurn(input: {
+	conversationId: string
+	runModel: string
+	userContent: ChatContentPart[]
+	userModel: string
+	assistantModel: string
+}): { runId: string; user: ChatMessage; assistant: ChatMessage } {
+	return withTransaction(() => {
+		const runId = createChatRun(input.conversationId, input.runModel)
+		const user = addChatMessage({
+			conversationId: input.conversationId,
+			role: "user",
+			content: input.userContent,
+			model: input.userModel,
+		})
+		const assistant = addChatMessage({
+			conversationId: input.conversationId,
+			role: "assistant",
+			content: [],
+			status: "streaming",
+			model: input.assistantModel,
+		})
+		return { runId, user, assistant }
+	})
+}
+
+export function hasActiveChatRun(conversationId: string): boolean {
+	return Boolean(
+		database().prepare(`
+		select 1 from runs where conversation_id = ? and status = 'running' limit 1
+	`).get(conversationId),
+	)
+}
+
+function assertNoActiveChatRun(conversationId: string): void {
+	if (hasActiveChatRun(conversationId)) throw new ChatRunConflictError(conversationId)
+}
+
+export function finishChatRun(id: string, status: "complete" | "error", error?: string): void {
+	database().prepare(`
+		update runs set status = ?, finished_at = ?, error = ? where id = ?
+	`).run(status, Date.now(), error, id)
+}
+
+export function recordChatEvent(runId: string, type: string, payload: unknown): void {
+	database().prepare(`
+		insert into events (id, run_id, type, payload_json, created_at) values (?, ?, ?, ?, ?)
+	`).run(newId("evt"), runId, type, JSON.stringify(payload), Date.now())
+}

@@ -35,7 +35,7 @@ Deno.test("anthropic->openai: image block becomes image_url data URL", () => {
 		}],
 	}
 	const out = anthropicRequestToOpenAI(req)
-	const parts = out.messages[0].content as Array<Record<string, unknown>>
+	const parts = out.messages[0].content as unknown as Array<Record<string, unknown>>
 	assertEquals(parts[1], { type: "image_url", image_url: { url: "data:image/png;base64,AAAA" } })
 })
 
@@ -44,7 +44,10 @@ Deno.test("anthropic->openai: tool_use becomes tool_calls, tool_result becomes t
 		model: "m",
 		max_tokens: 10,
 		messages: [
-			{ role: "assistant", content: [{ type: "tool_use", id: "t1", name: "get", input: { q: 1 } }] },
+			{
+				role: "assistant",
+				content: [{ type: "tool_use", id: "t1", name: "get", input: { q: 1 } }],
+			},
 			{ role: "user", content: [{ type: "tool_result", tool_use_id: "t1", content: "42" }] },
 		],
 	}
@@ -71,7 +74,7 @@ Deno.test("openai->anthropic response: tool_calls -> tool_use + stop_reason", ()
 			message: {
 				role: "assistant",
 				content: null,
-				tool_calls: [{ id: "c1", type: "function", function: { name: "f", arguments: "{\"a\":1}" } }],
+				tool_calls: [{ id: "c1", type: "function", function: { name: "f", arguments: '{"a":1}' } }],
 			},
 			finish_reason: "tool_calls",
 		}],
@@ -105,7 +108,11 @@ Deno.test("openai->anthropic request: consecutive tool + user merge into one use
 		model: "m",
 		max_tokens: 50,
 		messages: [
-			{ role: "assistant", content: null, tool_calls: [{ id: "t1", type: "function", function: { name: "f", arguments: "{}" } }] },
+			{
+				role: "assistant",
+				content: null,
+				tool_calls: [{ id: "t1", type: "function", function: { name: "f", arguments: "{}" } }],
+			},
 			{ role: "tool", tool_call_id: "t1", content: "result" },
 			{ role: "user", content: "thanks" },
 		],
@@ -115,7 +122,7 @@ Deno.test("openai->anthropic request: consecutive tool + user merge into one use
 	assertEquals(out.messages[0].role, "assistant")
 	const user = out.messages[1]
 	assertEquals(user.role, "user")
-	const blocks = user.content as Array<Record<string, unknown>>
+	const blocks = user.content as unknown as Array<Record<string, unknown>>
 	assertEquals(blocks[0].type, "tool_result")
 	assertEquals(blocks[1], { type: "text", text: "thanks" })
 })

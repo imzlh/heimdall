@@ -1,22 +1,11 @@
 import type { EndpointKind } from "../../types/protocol.ts"
-import type {
-	AntRequest,
-	AntResponse,
-	OAIChatRequest,
-	OAIChatResponse,
-} from "./types.ts"
+import type { AntRequest, AntResponse, OAIChatRequest, OAIChatResponse } from "./types.ts"
 import { anthropicRequestToOpenAI, anthropicResponseToOpenAI } from "./to-openai.ts"
 import { openAIRequestToAnthropic, openAIResponseToAnthropic } from "./to-anthropic.ts"
 
 export * from "./types.ts"
-export {
-	anthropicRequestToOpenAI,
-	anthropicResponseToOpenAI,
-} from "./to-openai.ts"
-export {
-	openAIRequestToAnthropic,
-	openAIResponseToAnthropic,
-} from "./to-anthropic.ts"
+export { anthropicRequestToOpenAI, anthropicResponseToOpenAI } from "./to-openai.ts"
+export { openAIRequestToAnthropic, openAIResponseToAnthropic } from "./to-anthropic.ts"
 export { getStreamConverter, type StreamConverter } from "./stream.ts"
 
 /**

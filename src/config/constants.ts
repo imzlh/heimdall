@@ -19,6 +19,12 @@ export const SERVICE_UNAVAILABLE_MS = 2 * 60_000
 export const NETWORK_ERROR_MS = 5 * 60_000
 /** Upper bound for exponential cooldown backoff. */
 export const MAX_BACKOFF_MS = 30 * 60_000
+/**
+ * Fraction of the computed backoff applied as random jitter (± this ratio).
+ * Prevents a "thundering herd" where channels that share an upstream all cool
+ * down, expire, and are re-probed in lockstep.
+ */
+export const COOLDOWN_JITTER_RATIO = 0.2
 
 // ---------------------------------------------------------------------------
 // Probing (active health recovery)
@@ -28,6 +34,8 @@ export const MAX_BACKOFF_MS = 30 * 60_000
 export const PROBE_INTERVAL_MS = 5 * 60_000
 /** Per-probe upstream timeout. */
 export const PROBE_TIMEOUT_MS = 5_000
+/** Hard wall-clock deadline for one complete channel capability probe. */
+export const CHANNEL_PROBE_TIMEOUT_MS = 5_000
 
 // ---------------------------------------------------------------------------
 // Proxy attempts / retries
@@ -58,6 +66,63 @@ export const STREAM_CANCEL_TIMEOUT_MS = 250
 export const USAGE_READ_TIMEOUT_MS = 10_000
 /** Timeout for small internal/compact requests (e.g. token counting). */
 export const COMPACT_REQUEST_TIMEOUT_MS = 60_000
+/** Maximum time a control-plane health write may delay a data-plane terminal. */
+export const HEALTH_UPDATE_TIMEOUT_MS = 1_000
+/** Maximum time an orchestrator readiness probe may wait for the control-plane store. */
+export const READINESS_TIMEOUT_MS = 1_000
+/** Maximum time the data plane may wait for a KV-backed routing snapshot. */
+export const ROUTE_SELECTION_TIMEOUT_MS = 1_000
+/** Maximum time a public proxy request may wait for settings/catalog KV reads. */
+export const PROXY_CONTROL_PLANE_TIMEOUT_MS = 1_000
+/** Total time allowed to receive a buffered public request body. */
+export const PROXY_REQUEST_BODY_TIMEOUT_MS = 120_000
+/** Timeout for downloading generated image URLs before persisting them. */
+export const GENERATED_IMAGE_DOWNLOAD_TIMEOUT_MS = 30_000
+/** Maximum size for a single uploaded or generated chat asset. */
+export const MAX_CHAT_ASSET_BYTES = 25 * 1024 * 1024
+/** Maximum attachments accepted in one chat turn. */
+export const MAX_CHAT_ASSETS_PER_MESSAGE = 8
+/** Maximum combined attachment bytes accepted in one chat turn. */
+export const MAX_CHAT_TOTAL_ASSET_BYTES = 25 * 1024 * 1024
+/** Unsent uploads older than this are reclaimed on startup and later uploads. */
+export const CHAT_UNLINKED_ASSET_TTL_MS = 24 * 60 * 60_000
+/** Maximum buffered body accepted by public inference endpoints. */
+export const MAX_PROXY_REQUEST_BYTES = 32 * 1024 * 1024
+/** Maximum provider/client model identifier length retained by the gateway. */
+export const MAX_MODEL_ID_CHARS = 512
+/** Maximum model identifiers retained from one channel or discovery hook. */
+export const MAX_MODELS_PER_CHANNEL = 2_000
+/** Multipart framing allowance above the actual chat asset size. */
+export const MAX_CHAT_UPLOAD_REQUEST_BYTES = MAX_CHAT_ASSET_BYTES + 1024 * 1024
+/** Maximum buffered non-streaming response accepted from an upstream. */
+export const MAX_NONSTREAM_RESPONSE_BYTES = 40 * 1024 * 1024
+/** Maximum buffered characters for one incomplete SSE frame. */
+export const MAX_SSE_FRAME_CHARS = 1024 * 1024
+/** Maximum JSON payload accepted by chat metadata endpoints. */
+export const MAX_CHAT_JSON_REQUEST_BYTES = 256 * 1024
+/** Maximum text frame accepted by the chat WebSocket. */
+export const MAX_CHAT_WS_MESSAGE_CHARS = 256 * 1024
+/** Maximum body accepted from compact probe/plugin HTTP calls. */
+export const MAX_COMPACT_RESPONSE_BYTES = 2 * 1024 * 1024
+/** Upper bound for a plugin-provided model discovery hook. */
+export const PLUGIN_DISCOVERY_TIMEOUT_MS = 15_000
+/** Hard deadline for one plugin-provided channel health probe. */
+export const PLUGIN_HEALTH_PROBE_TIMEOUT_MS = 5_000
+/** Hard deadline for an admin/scheduled plugin balance or check-in operation. */
+export const PLUGIN_ACCOUNT_OPERATION_TIMEOUT_MS = 60_000
+/** Hard wall-clock budget for one advisory email notification. */
+export const NOTIFICATION_TIMEOUT_MS = 10_000
+/** Maximum body inspected by the built-in HTTP health probe. */
+export const MAX_PLUGIN_HEALTH_RESPONSE_BYTES = 64 * 1024
+
+// ---------------------------------------------------------------------------
+// Scheduled check-ins
+// ---------------------------------------------------------------------------
+
+/** Delay before retrying an incomplete daily check-in batch. */
+export const CHECKIN_RETRY_DELAY_MS = 5 * 60_000
+/** Total caller budget for settings + one scheduled check-in sweep. */
+export const CHECKIN_SWEEP_TIMEOUT_MS = 2 * 60_000
 
 // ---------------------------------------------------------------------------
 // Model discovery cache

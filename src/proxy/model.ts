@@ -13,10 +13,12 @@ export function extractModel(body: Uint8Array | string | null | undefined): stri
 	if (text.trim() === "") return undefined
 	try {
 		const obj = JSON.parse(text) as { model?: unknown }
-		if (typeof obj.model === "string" && obj.model.trim() !== "") return obj.model.trim()
+		const model = normalizeModelId(obj.model)
+		if (model) return model
 	} catch {
 		// not valid JSON — fall back to a tolerant scan below
 	}
 	const m = /"model"\s*:\s*"([^"]+)"/.exec(text)
-	return m?.[1]
+	return normalizeModelId(m?.[1])
 }
+import { normalizeModelId } from "../core/models/normalize.ts"

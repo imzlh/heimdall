@@ -1,5 +1,33 @@
 import type { CompatLevel, WireProtocol } from "./protocol.ts"
 
+export type UpstreamAuthMode = "bearer" | "api-key" | "x-api-key" | "none" | "custom"
+
+/** Credential injection for one upstream protocol. The value always comes from Channel.apiKey. */
+export interface UpstreamAuth {
+	mode: UpstreamAuthMode
+	/** Required for custom mode. Header names are validated by the admin API. */
+	headerName?: string
+	/** Optional HTTP auth scheme for custom mode, e.g. `Token`. */
+	scheme?: string
+}
+
+/**
+ * HTTP layout overrides for OpenAI-compatible providers with a non-standard
+ * data-plane contract. Omitted fields preserve the normal `/v1` behavior.
+ */
+export interface ProtocolTransport {
+	style?: "standard" | "azure"
+	/** Path inserted between baseUrl and the operation path. Must be an absolute path. */
+	basePath?: string
+	/** Fixed `api-version` query value. It overrides a client-supplied value. */
+	apiVersion?: string
+	/** Default Azure deployment. Per-model Channel.modelMap entries take precedence. */
+	deployment?: string
+	/** Explicit upstream stream framing; omitted means ordinary SSE auto-detection. */
+	streamFormat?: "sse" | "sse-single-line" | "ndjson"
+	auth?: UpstreamAuth
+}
+
 /**
  * Per-protocol compatibility declaration for a channel.
  *
@@ -32,6 +60,8 @@ export interface ProtocolCompat {
 	 * probed `EndpointSupport` is used instead.
 	 */
 	onlyEndpoint?: "chat" | "completions" | "messages"
+	/** ADVANCED HTTP path/query/auth adaptation. */
+	transport?: ProtocolTransport
 }
 
 export interface ChannelCompat {
@@ -47,6 +77,8 @@ export interface ChannelCompat {
 export interface Channel {
 	id: string
 	name: string
+	/** Optional operator-facing description shown in the admin UI. */
+	notes?: string
 	enabled: boolean
 	/** Higher value is preferred during selection (ties broken by id). */
 	priority: number

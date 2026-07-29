@@ -1,4 +1,4 @@
-import { assertEquals } from "jsr:@std/assert"
+import { assertEquals } from "@std/assert"
 import type { SseEvent } from "../../streaming/sse.ts"
 import { SseParser } from "../../streaming/sse.ts"
 import { getStreamConverter, type StreamConverter } from "./stream.ts"
@@ -37,6 +37,37 @@ Deno.test("openai.chat -> anthropic.messages: text stream produces well-formed e
 	assertEquals(JSON.parse(delta.data).delta.stop_reason, "end_turn")
 })
 
+Deno.test("openai.chat -> anthropic.messages: late usage chunk preserves prompt_tokens", () => {
+	const conv = getStreamConverter("openai.chat", "anthropic.messages")!
+	// Realistic OpenAI stream: finish_reason frame without usage, then usage-only frame.
+	const events = drive(conv, [
+		'data: {"id":"c1","model":"gpt","choices":[{"index":0,"delta":{"role":"assistant","content":""}}]}\n\n',
+		'data: {"id":"c1","model":"gpt","choices":[{"index":0,"delta":{"content":"Hi"}}]}\n\n',
+		'data: {"id":"c1","model":"gpt","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n',
+		'data: {"id":"c1","model":"gpt","choices":[],"usage":{"prompt_tokens":42,"completion_tokens":9,"total_tokens":51}}\n\n',
+		"data: [DONE]\n\n",
+	])
+	const messageDelta = events.find((e) => e.event === "message_delta")
+	assertEquals(messageDelta !== undefined, true)
+	const payload = JSON.parse(messageDelta!.data)
+	assertEquals(payload.usage.input_tokens, 42)
+	assertEquals(payload.usage.output_tokens, 9)
+	assertEquals(payload.delta.stop_reason, "end_turn")
+})
+
+Deno.test("openai.chat -> anthropic.messages: usage on finish frame includes prompt tokens", () => {
+	const conv = getStreamConverter("openai.chat", "anthropic.messages")!
+	const events = drive(conv, [
+		'data: {"id":"c1","model":"gpt","choices":[{"index":0,"delta":{"content":"x"}}]}\n\n',
+		'data: {"id":"c1","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":15,"completion_tokens":3,"total_tokens":18}}\n\n',
+		"data: [DONE]\n\n",
+	])
+	const messageDelta = events.find((e) => e.event === "message_delta")!
+	const usage = JSON.parse(messageDelta.data).usage
+	assertEquals(usage.input_tokens, 15)
+	assertEquals(usage.output_tokens, 3)
+})
+
 Deno.test("anthropic.messages -> openai.chat: text stream produces chunks + DONE", () => {
 	const conv = getStreamConverter("anthropic.messages", "openai.chat")!
 	const events = drive(conv, [
@@ -60,6 +91,24 @@ Deno.test("anthropic.messages -> openai.chat: text stream produces chunks + DONE
 	assertEquals(usageChunk.usage, { prompt_tokens: 7, completion_tokens: 4, total_tokens: 11 })
 })
 
+Deno.test("anthropic.messages -> openai.chat: cache tokens fold into prompt_tokens", () => {
+	const conv = getStreamConverter("anthropic.messages", "openai.chat")!
+	const events = drive(conv, [
+		'event: message_start\ndata: {"type":"message_start","message":{"id":"m1","model":"claude","usage":{"input_tokens":10,"cache_creation_input_tokens":200,"cache_read_input_tokens":30,"output_tokens":0}}}\n\n',
+		'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hi"}}\n\n',
+		'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":4}}\n\n',
+		'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+	])
+	const dataEvents = events.filter((e) => e.event === undefined)
+	const usageChunk = dataEvents.map((e) => e.data).map((d) => d === "[DONE]" ? null : JSON.parse(d))
+		.find((o) => o && o.usage)
+	// prompt_tokens = 10 + 200 + 30 = 240 (legacy would have reported only 10).
+	assertEquals(usageChunk.usage.prompt_tokens, 240)
+	assertEquals(usageChunk.usage.completion_tokens, 4)
+	assertEquals(usageChunk.usage.total_tokens, 244)
+	assertEquals(usageChunk.usage.prompt_tokens_details, { cached_tokens: 30 })
+})
+
 Deno.test("openai.chat -> anthropic.messages: tool call becomes tool_use block + input_json_delta", () => {
 	const conv = getStreamConverter("openai.chat", "anthropic.messages")!
 	const events = drive(conv, [
@@ -68,11 +117,67 @@ Deno.test("openai.chat -> anthropic.messages: tool call becomes tool_use block +
 		'data: {"id":"c1","model":"gpt","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}\n\n',
 	])
 	const start = events.find((e) => e.event === "content_block_start")!
-	assertEquals(JSON.parse(start.data).content_block, { type: "tool_use", id: "t1", name: "get", input: {} })
+	assertEquals(JSON.parse(start.data).content_block, {
+		type: "tool_use",
+		id: "t1",
+		name: "get",
+		input: {},
+	})
 	const jsonDelta = events.find((e) =>
 		e.event === "content_block_delta" && JSON.parse(e.data).delta.type === "input_json_delta"
 	)!
 	assertEquals(JSON.parse(jsonDelta.data).delta.partial_json, '{"q":1}')
 	const msgDelta = events.find((e) => e.event === "message_delta")!
 	assertEquals(JSON.parse(msgDelta.data).delta.stop_reason, "tool_use")
+})
+
+Deno.test("openai.chat -> anthropic.messages: provider error stays an error event", () => {
+	const conv = getStreamConverter("openai.chat", "anthropic.messages")!
+	const events = drive(conv, [
+		'data: {"error":{"message":"quota exhausted","type":"rate_limit"}}\n\n',
+	])
+	assertEquals(events.length, 1)
+	assertEquals(events[0].event, "error")
+	assertEquals(JSON.parse(events[0].data), {
+		type: "error",
+		error: { type: "rate_limit", message: "quota exhausted" },
+	})
+})
+
+Deno.test("anthropic.messages -> openai.chat: provider error does not emit DONE", () => {
+	const conv = getStreamConverter("anthropic.messages", "openai.chat")!
+	const events = drive(conv, [
+		'event: error\ndata: {"type":"error","error":{"type":"overloaded_error","message":"busy"}}\n\n',
+	])
+	assertEquals(events.length, 1)
+	assertEquals(JSON.parse(events[0].data), {
+		error: { type: "overloaded_error", message: "busy" },
+	})
+})
+
+Deno.test("openai.chat -> anthropic.messages: ignores frames after DONE", () => {
+	const conv = getStreamConverter("openai.chat", "anthropic.messages")!
+	const events = drive(conv, [
+		'data: {"id":"c1","choices":[{"index":0,"delta":{"content":"before"}}]}\n\n',
+		"data: [DONE]\n\n",
+		'data: {"id":"c1","choices":[{"index":0,"delta":{"content":"late"}}]}\n\n',
+	])
+	const payloads = events.map((event) => event.data)
+	assertEquals(payloads.some((data) => data.includes("before")), true)
+	assertEquals(payloads.some((data) => data.includes("late")), false)
+	assertEquals(events.filter((event) => event.event === "message_stop").length, 1)
+})
+
+Deno.test("anthropic.messages -> openai.chat: ignores frames after message_stop", () => {
+	const conv = getStreamConverter("anthropic.messages", "openai.chat")!
+	const events = drive(conv, [
+		'event: message_start\ndata: {"type":"message_start","message":{"id":"m1","model":"claude"}}\n\n',
+		'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"before"}}\n\n',
+		'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+		'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"late"}}\n\n',
+	])
+	const payloads = events.filter((event) => event.data !== "[DONE]").map((event) => event.data)
+	assertEquals(payloads.some((data) => data.includes("before")), true)
+	assertEquals(payloads.some((data) => data.includes("late")), false)
+	assertEquals(events.filter((event) => event.data === "[DONE]").length, 1)
 })

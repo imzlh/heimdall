@@ -188,8 +188,12 @@ function balanceSorted(sorted: Candidate[], cursor: number): Candidate[] {
 /**
  * Ordered list of channels that can serve `model` for an `inbound` request,
  * best first. Dead channels are excluded; cooldown channels whose deadline has
- * passed are treated as `uncertain` fallbacks. Returns `[]` when nothing can
- * serve the request.
+ * passed are treated as `uncertain` fallbacks.
+ *
+ * If nothing is selectable but a channel is only cooling, returns that single
+ * channel (soonest deadline first) as a last resort — a certain 503 is never
+ * better than trying the one upstream available. Returns `[]` only when no
+ * channel can serve the request at all.
  */
 export async function selectCandidates(
 	inbound: EndpointKind,
@@ -201,6 +205,8 @@ export async function selectCandidates(
 	const protocolOrder = [preferredProtocol, otherProtocol(preferredProtocol)] as const
 
 	const candidates: Candidate[] = []
+	// Cooling channels, kept aside in case nothing else can serve the request.
+	const cooling: Candidate[] = []
 	for (const channel of channels) {
 		const seenProtocols = new Set<string>()
 		for (const protocol of protocolOrder) {
@@ -222,8 +228,28 @@ export async function selectCandidates(
 			seenProtocols.add(route.upstreamProtocol)
 			const health = promoteExpired(healthForRoute(channel, route.upstreamProtocol, healthMap), now)
 			if (isSelectable(health, now)) candidates.push({ route, health })
+			// `dead` is a persistent verdict (a bad key), so it stays excluded. A
+			// cooldown is a timing hint, and is worth revisiting below.
+			else if (health.status === "cooldown") cooling.push({ route, health })
 		}
 	}
+
+	// Nothing is selectable, but some channel is merely cooling: try the one
+	// closest to recovery rather than refusing outright.
+	//
+	// A cooldown exists to spread load off a struggling upstream, which assumes
+	// somewhere else to send the request. With a single channel — the common shape
+	// for a personal gateway — that assumption does not hold, and a strict
+	// cooldown converts one transient failure into minutes of total outage: a
+	// single mid-stream disconnect classifies as `network` and cools the channel
+	// for ~5 minutes, escalating to 30 with repeats. Attempting the least-bad
+	// upstream can only do better than a certain 503, since the failure path is
+	// identical if it does not answer.
+	if (candidates.length === 0 && cooling.length > 0) {
+		cooling.sort((a, b) => (a.health.cooldownUntil ?? 0) - (b.health.cooldownUntil ?? 0))
+		return [cooling[0]]
+	}
+
 	candidates.sort(rankCandidates)
 	const balanced = balanceSorted(candidates, rotationCursor)
 	// Advance the cursor once per selection so successive requests start from a

@@ -207,3 +207,150 @@ Deno.test({
 		}
 	},
 })
+
+Deno.test({
+	name: "a lone cooling channel is still attempted rather than returning nothing",
+	permissions: { env: true, read: true, write: true },
+	fn: async () => {
+		const kv = await Deno.openKv(":memory:")
+		setKvForTesting(kv)
+		const channel: Channel = {
+			id: "only-channel",
+			name: "only channel",
+			enabled: true,
+			priority: 1,
+			apiKey: "test-key",
+			compat: { openai: { baseUrl: "https://only.example", models: ["model"] } },
+			createdAt: "2026-01-01T00:00:00.000Z",
+			updatedAt: "2026-01-01T00:00:00.000Z",
+		}
+		try {
+			resetRotationForTesting()
+			await upsertChannel(channel)
+			// One mid-stream disconnect classifies as `network`, which cools the
+			// channel for ~5 minutes. With nowhere else to send the request, refusing
+			// to try turns a transient blip into minutes of total outage.
+			await kv.set(["health", channel.id, "openai"], {
+				channelId: channel.id,
+				status: "cooldown",
+				consecutiveFailures: 1,
+				cooldownUntil: Date.now() + 291_000,
+			})
+			const candidates = await selectCandidates("openai.chat", "model")
+			assertEquals(candidates.length, 1)
+			assertEquals(candidates[0].route.upstreamProtocol, "openai")
+			assertEquals(candidates[0].health.status, "cooldown")
+		} finally {
+			kv.close()
+		}
+	},
+})
+
+Deno.test({
+	name: "a healthy channel is preferred over a cooling one",
+	permissions: { env: true, read: true, write: true },
+	fn: async () => {
+		const kv = await Deno.openKv(":memory:")
+		setKvForTesting(kv)
+		const mk = (id: string): Channel => ({
+			id,
+			name: id,
+			enabled: true,
+			priority: 1,
+			apiKey: "test-key",
+			compat: { openai: { baseUrl: `https://${id}.example`, models: ["model"] } },
+			createdAt: "2026-01-01T00:00:00.000Z",
+			updatedAt: "2026-01-01T00:00:00.000Z",
+		})
+		try {
+			resetRotationForTesting()
+			await upsertChannel(mk("cooling"))
+			await upsertChannel(mk("healthy"))
+			await kv.set(["health", "cooling", "openai"], {
+				channelId: "cooling",
+				status: "cooldown",
+				consecutiveFailures: 3,
+				cooldownUntil: Date.now() + 600_000,
+			})
+			// The last-resort path must not fire while a healthy channel exists, and
+			// must not smuggle the cooling one in alongside it.
+			const candidates = await selectCandidates("openai.chat", "model")
+			assertEquals(candidates.map((c) => c.route.channel.id), ["healthy"])
+		} finally {
+			kv.close()
+		}
+	},
+})
+
+Deno.test({
+	name: "the cooling channel closest to recovery is the one attempted",
+	permissions: { env: true, read: true, write: true },
+	fn: async () => {
+		const kv = await Deno.openKv(":memory:")
+		setKvForTesting(kv)
+		const mk = (id: string): Channel => ({
+			id,
+			name: id,
+			enabled: true,
+			priority: 1,
+			apiKey: "test-key",
+			compat: { openai: { baseUrl: `https://${id}.example`, models: ["model"] } },
+			createdAt: "2026-01-01T00:00:00.000Z",
+			updatedAt: "2026-01-01T00:00:00.000Z",
+		})
+		try {
+			resetRotationForTesting()
+			await upsertChannel(mk("far"))
+			await upsertChannel(mk("near"))
+			await kv.set(["health", "far", "openai"], {
+				channelId: "far",
+				status: "cooldown",
+				consecutiveFailures: 4,
+				cooldownUntil: Date.now() + 1_800_000,
+			})
+			await kv.set(["health", "near", "openai"], {
+				channelId: "near",
+				status: "cooldown",
+				consecutiveFailures: 1,
+				cooldownUntil: Date.now() + 30_000,
+			})
+			const candidates = await selectCandidates("openai.chat", "model")
+			assertEquals(candidates.map((c) => c.route.channel.id), ["near"])
+		} finally {
+			kv.close()
+		}
+	},
+})
+
+Deno.test({
+	name: "a dead channel stays excluded even when it is the only one",
+	permissions: { env: true, read: true, write: true },
+	fn: async () => {
+		const kv = await Deno.openKv(":memory:")
+		setKvForTesting(kv)
+		const channel: Channel = {
+			id: "dead-only",
+			name: "dead only",
+			enabled: true,
+			priority: 1,
+			apiKey: "test-key",
+			compat: { openai: { baseUrl: "https://dead.example", models: ["model"] } },
+			createdAt: "2026-01-01T00:00:00.000Z",
+			updatedAt: "2026-01-01T00:00:00.000Z",
+		}
+		try {
+			resetRotationForTesting()
+			await upsertChannel(channel)
+			// `dead` means a persistent fault such as a rejected key. Retrying it
+			// cannot succeed, so the last-resort path must not resurrect it.
+			await kv.set(["health", channel.id, "openai"], {
+				channelId: channel.id,
+				status: "dead",
+				consecutiveFailures: 8,
+			})
+			assertEquals((await selectCandidates("openai.chat", "model")).length, 0)
+		} finally {
+			kv.close()
+		}
+	},
+})

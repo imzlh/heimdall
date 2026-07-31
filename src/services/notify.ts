@@ -2,12 +2,19 @@ import nodemailer from "nodemailer"
 import { NOTIFICATION_TIMEOUT_MS } from "../config/constants.ts"
 import { getSettings } from "../store/settings.ts"
 import { createBoundedFlight } from "../util/bounded-flight.ts"
-import { log } from "../util/log.ts"
+import { boundText, log } from "../util/log.ts"
 
 /**
  * Email notifications over SMTP (nodemailer). All sends are best-effort: a
  * misconfigured or failing mailer logs and returns rather than throwing, so
  * notifications never take down a check-in or the proxy.
+ *
+ * Subject and body are redacted and length-capped on the way out. Check-in text
+ * is not authored here: `CheckinResult.message` is the leading bytes of an
+ * upstream response body, and a provider that answers a failed check-in with
+ * the request it received (or an error quoting an `Authorization` header) would
+ * otherwise put that credential in an email — the least revocable destination
+ * we have, since it lands in a mailbox we do not control and cannot purge.
  */
 
 type MailTransport = Pick<
@@ -25,6 +32,28 @@ export interface SendEmailOptions {
 }
 
 export const MAX_ACTIVE_NOTIFICATION_SENDS = 8
+
+/**
+ * Outbound text bounds. A subject must survive SMTP header folding, and a body
+ * is a notification, not a log export.
+ */
+export const MAX_NOTIFICATION_SUBJECT_CHARS = 200
+export const MAX_NOTIFICATION_BODY_CHARS = 4_000
+/** Per-fragment cap for provider-supplied text embedded in a body. */
+export const MAX_NOTIFICATION_DETAIL_CHARS = 1_000
+
+/**
+ * Redact and cap text bound for an email. Applied at the `sendEmail` choke
+ * point so every caller — including future ones — is covered.
+ */
+export function sanitizeNotificationText(value: string, maxChars: number): string {
+	// Collapse CR/LF in subjects to keep them a single header line.
+	return boundText(value, maxChars)
+}
+
+function sanitizeSubject(subject: string): string {
+	return sanitizeNotificationText(subject.replace(/[\r\n]+/g, " "), MAX_NOTIFICATION_SUBJECT_CHARS)
+}
 
 export interface NotificationSendLimiter {
 	run<T>(operation: () => Promise<T> | T): Promise<T>
@@ -87,6 +116,9 @@ export async function sendEmail(
 	if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
 		throw new RangeError("notification timeout must be positive")
 	}
+	// Sanitize before anything can send or log it.
+	const safeSubject = sanitizeSubject(subject)
+	const safeText = sanitizeNotificationText(text, MAX_NOTIFICATION_BODY_CHARS)
 
 	let transport: MailTransport | undefined
 	let transportClosed = false
@@ -117,18 +149,21 @@ export async function sendEmail(
 				port: email.port ?? 587,
 				secure: email.secure ?? false,
 				auth: email.user ? { user: email.user, pass: email.pass } : undefined,
+				// Explicitly reject self-signed certs by default. Set
+				// email.allowSelfSigned = true to override (e.g. for internal relays).
+				tls: { rejectUnauthorized: !email.allowSelfSigned },
 			})
 			transport = mailer
 
 			await mailer.sendMail({
 				from: email.from || email.user,
 				to: recipients.join(", "),
-				subject,
-				text,
+				subject: safeSubject,
+				text: safeText,
 			})
 		})
 		if (stopped) return false
-		log.info(`email sent: ${subject}`)
+		log.info(`email sent: ${safeSubject}`)
 		return true
 	})()
 
@@ -151,16 +186,38 @@ export async function sendEmail(
 	}
 }
 
+/**
+ * Build the check-in mail. Separate from `notifyCheckin` so the composed text
+ * is assertable without an SMTP transport; `notifyCheckin`'s own signature is
+ * fixed by scheduler.ts.
+ *
+ * `msg` is provider-supplied (`CheckinResult.message`). It is capped per
+ * fragment so one verbose upstream body cannot crowd out the channel name and
+ * timestamp that make the mail actionable; `sendEmail` then redacts and caps the
+ * assembled subject and body.
+ */
+export function formatCheckinNotification(
+	channelName: string,
+	success: boolean,
+	msg: string,
+	now: Date = new Date(),
+): { subject: string; text: string } {
+	const emoji = success ? "✅" : "❌"
+	const safeName = sanitizeNotificationText(channelName, MAX_NOTIFICATION_DETAIL_CHARS)
+	const safeMsg = sanitizeNotificationText(msg, MAX_NOTIFICATION_DETAIL_CHARS)
+	return {
+		subject: `${emoji} Heimdall 签到 - ${safeName}`,
+		text: `渠道: ${safeName}\n结果: ${safeMsg}\n时间: ${now.toLocaleString()}`,
+	}
+}
+
 export function notifyCheckin(
 	channelName: string,
 	success: boolean,
 	msg: string,
 ): Promise<boolean> {
-	const emoji = success ? "✅" : "❌"
-	return sendEmail(
-		`${emoji} Heimdall 签到 - ${channelName}`,
-		`渠道: ${channelName}\n结果: ${msg}\n时间: ${new Date().toLocaleString()}`,
-	)
+	const { subject, text } = formatCheckinNotification(channelName, success, msg)
+	return sendEmail(subject, text)
 }
 
 export function notifyAllExhausted(): Promise<boolean> {

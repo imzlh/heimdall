@@ -1,10 +1,33 @@
-import { assertEquals, assertLess } from "@std/assert"
-import { createNotificationSendLimiter, sendEmail } from "./notify.ts"
+import { assert, assertEquals, assertLess, assertStringIncludes } from "@std/assert"
+import {
+	createNotificationSendLimiter,
+	formatCheckinNotification,
+	MAX_NOTIFICATION_BODY_CHARS,
+	MAX_NOTIFICATION_DETAIL_CHARS,
+	MAX_NOTIFICATION_SUBJECT_CHARS,
+	sendEmail,
+} from "./notify.ts"
+import { LOG_REDACTED } from "../util/log.ts"
 
 const enabledSettings = () =>
 	Promise.resolve({
 		email: { enabled: true, host: "smtp.invalid", to: ["ops@example.com"] },
 	})
+
+/** Capture what actually reaches SMTP. */
+function recordingTransport() {
+	const sent: Array<{ subject: string; text: string }> = []
+	return {
+		sent,
+		transport: {
+			sendMail: (mail: { subject?: string; text?: string }) => {
+				sent.push({ subject: mail.subject ?? "", text: mail.text ?? "" })
+				return Promise.resolve()
+			},
+			close: () => {},
+		},
+	}
+}
 
 Deno.test("email settings failures are contained as best-effort notification failures", async () => {
 	const result = await sendEmail("subject", "body", {
@@ -92,4 +115,125 @@ Deno.test("email send capacity recovers after a late SMTP settlement", async () 
 	assertEquals(await sendEmail("recovered", "body", options), true)
 	assertEquals(sends, 2)
 	assertEquals(limiter.snapshot(), { active: 0, rejected: 1 })
+})
+
+// ---------------------------------------------------------------------------
+// Outbound redaction. `CheckinResult.message` is the leading bytes of an
+// upstream response body, so it can carry whatever the provider echoed back.
+// ---------------------------------------------------------------------------
+
+Deno.test("email body and subject are redacted before reaching SMTP", async () => {
+	const { sent, transport } = recordingTransport()
+	const result = await sendEmail(
+		"签到失败 Bearer abcdef0123456789",
+		"upstream said: Authorization: Bearer abcdef0123456789\napi_key=abcdef0123456789\n" +
+			"token: abcdef0123456789",
+		{ timeoutMs: 1_000, loadSettings: enabledSettings, transport },
+	)
+	assertEquals(result, true)
+	assertEquals(sent.length, 1)
+	assertEquals(sent[0].subject.includes("abcdef0123456789"), false)
+	assertEquals(sent[0].text.includes("abcdef0123456789"), false)
+	assertStringIncludes(sent[0].subject, LOG_REDACTED)
+	assertStringIncludes(sent[0].text, LOG_REDACTED)
+	// Non-secret context survives so the mail stays actionable.
+	assertStringIncludes(sent[0].subject, "签到失败")
+	assertStringIncludes(sent[0].text, "upstream said")
+})
+
+Deno.test("notifyCheckin redacts a credential echoed in the provider message", async () => {
+	const { sent, transport } = recordingTransport()
+	// A provider that quotes the request it received back at us.
+	const providerMessage =
+		'{"error":"invalid_api_key","request":{"headers":{"authorization":"Bearer sk-live_abcdef0123456789"}}}'
+	const { subject, text } = formatCheckinNotification("渠道 A", false, providerMessage)
+	const result = await sendEmail(subject, text, {
+		timeoutMs: 1_000,
+		loadSettings: enabledSettings,
+		transport,
+	})
+	assertEquals(result, true)
+	assertEquals(sent.length, 1)
+	assertEquals(sent[0].text.includes("sk-live_abcdef0123456789"), false)
+	assertEquals(sent[0].text.includes("abcdef0123456789"), false)
+	assertStringIncludes(sent[0].text, LOG_REDACTED)
+	// The parts an operator needs are still there.
+	assertStringIncludes(sent[0].text, "渠道: 渠道 A")
+	assertStringIncludes(sent[0].subject, "渠道 A")
+	assertStringIncludes(sent[0].subject, "❌")
+})
+
+Deno.test("notification subject and body are length-capped", async () => {
+	const { sent, transport } = recordingTransport()
+	await sendEmail("s".repeat(5_000), "b".repeat(50_000), {
+		timeoutMs: 1_000,
+		loadSettings: enabledSettings,
+		transport,
+	})
+	assertEquals(sent.length, 1)
+	// Bounded, with the truncation marker the log format uses.
+	assert(
+		sent[0].subject.length <= MAX_NOTIFICATION_SUBJECT_CHARS + 32,
+		`subject not bounded: ${sent[0].subject.length}`,
+	)
+	assert(
+		sent[0].text.length <= MAX_NOTIFICATION_BODY_CHARS + 32,
+		`body not bounded: ${sent[0].text.length}`,
+	)
+	assertStringIncludes(sent[0].text, "chars)")
+})
+
+Deno.test("a verbose provider message cannot crowd out the check-in context", async () => {
+	const { sent, transport } = recordingTransport()
+	const { subject, text } = formatCheckinNotification("渠道 B", true, "x".repeat(100_000))
+	await sendEmail(subject, text, {
+		timeoutMs: 1_000,
+		loadSettings: enabledSettings,
+		transport,
+	})
+	assertEquals(sent.length, 1)
+	assert(sent[0].text.length <= MAX_NOTIFICATION_BODY_CHARS + 32)
+	// Per-fragment cap leaves room for the trailing fields.
+	assertEquals(sent[0].text.includes("x".repeat(MAX_NOTIFICATION_DETAIL_CHARS + 1)), false)
+	assertStringIncludes(sent[0].text, "渠道: 渠道 B")
+	assertStringIncludes(sent[0].text, "时间:")
+})
+
+Deno.test("a newline in a subject cannot forge an SMTP header", async () => {
+	const { sent, transport } = recordingTransport()
+	await sendEmail("real subject\r\nBcc: attacker@example.com", "body", {
+		timeoutMs: 1_000,
+		loadSettings: enabledSettings,
+		transport,
+	})
+	assertEquals(sent.length, 1)
+	assertEquals(/[\r\n]/.test(sent[0].subject), false)
+	assertStringIncludes(sent[0].subject, "real subject")
+})
+
+Deno.test("formatCheckinNotification keeps the existing layout and success marker", () => {
+	const at = new Date(0)
+	const ok = formatCheckinNotification("渠道 C", true, "签到成功，获得 10 点", at)
+	assertStringIncludes(ok.subject, "✅ Heimdall 签到 - 渠道 C")
+	assertStringIncludes(ok.text, "渠道: 渠道 C")
+	assertStringIncludes(ok.text, "结果: 签到成功，获得 10 点")
+	assertStringIncludes(ok.text, `时间: ${at.toLocaleString()}`)
+	assertStringIncludes(formatCheckinNotification("x", false, "y").subject, "❌")
+})
+
+Deno.test("redaction does not disturb the existing deadline behaviour", async () => {
+	// A long, secret-bearing body must still be released by the deadline.
+	const started = performance.now()
+	const { subject, text } = formatCheckinNotification(
+		"渠道 D",
+		false,
+		`Bearer ${"a".repeat(20_000)}`,
+	)
+	const result = await sendEmail(subject, text, {
+		timeoutMs: 5,
+		loadSettings: enabledSettings,
+		transport: { sendMail: () => new Promise(() => {}), close: () => {} },
+	})
+	assertEquals(result, false)
+	assertLess(performance.now() - started, 200)
 })

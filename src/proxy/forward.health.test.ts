@@ -11,6 +11,7 @@ import type { Channel } from "../types/channel.ts"
 import {
 	bestEffortHealthUpdate,
 	createBestEffortHealthSink,
+	drainHealthSinkForTesting,
 	forwardInference,
 	type ForwardOutcome,
 	withRouteSelectionDeadline,
@@ -286,6 +287,9 @@ async function withFailingHealth<T>(
 		setKvForTesting(failing)
 		return await fn(kv)
 	} finally {
+		// Success-path health writes are fire-and-forget; let them settle before the
+		// store disappears underneath them.
+		await drainHealthSinkForTesting()
 		kv.close()
 	}
 }
@@ -488,6 +492,10 @@ Deno.test({
 				status: 200,
 				terminal: "success",
 			}])
+			// Success health writes are fire-and-forget so they never sit in the
+			// response's latency tail. Wait for the sink to idle (deadline-based)
+			// rather than weakening what is asserted about the persisted state.
+			await drainHealthSinkForTesting()
 			const health = await getHealth("health-0")
 			assertEquals(health?.status, "available")
 			assertExists(health?.lastSuccessAt)
@@ -499,6 +507,7 @@ Deno.test({
 				// Already cancelled at the logical terminal.
 			}
 			globalThis.fetch = originalFetch
+			await drainHealthSinkForTesting()
 			kv.close()
 		}
 	},

@@ -3,7 +3,7 @@ import { setCapabilities } from "../store/capabilities.ts"
 import { KV_KEYS, setKvForTesting } from "../store/kv.ts"
 import { upsertChannel } from "../store/channels.ts"
 import type { Channel } from "../types/channel.ts"
-import { forwardInference, type ForwardOutcome } from "./forward.ts"
+import { drainHealthSinkForTesting, forwardInference, type ForwardOutcome } from "./forward.ts"
 import { parseInbound } from "./request.ts"
 
 function channel(id: string, model: string, priority: number): Channel {
@@ -145,6 +145,8 @@ Deno.test({
 			})
 		} finally {
 			globalThis.fetch = originalFetch
+			// Success health writes are fire-and-forget: let them land before close.
+			await drainHealthSinkForTesting()
 			kv.close()
 		}
 	},
@@ -389,6 +391,7 @@ Deno.test({
 			])
 		} finally {
 			globalThis.fetch = originalFetch
+			await drainHealthSinkForTesting()
 			kv.close()
 		}
 	},

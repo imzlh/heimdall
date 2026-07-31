@@ -35,8 +35,15 @@ export type AttemptOutcome =
 	| { kind: "switch"; failure: FailureInfo }
 	/** The inbound body cannot be represented by the selected protocol. */
 	| { kind: "request_error"; message: string }
-	/** A non-retryable client error (4xx). Not the channel's fault; hold as fallback. */
-	| { kind: "client_error"; response: Response; status: number }
+	/**
+	 * A non-retryable client error (4xx). Not the channel's fault; hold as fallback.
+	 *
+	 * `failoverSafe` marks the narrow subset where the upstream demonstrably never
+	 * reached its inference logic (see `isMissingEndpointStatus`), so another
+	 * channel may be tried without any risk of a duplicate billable generation.
+	 * The caller still returns this response if no other candidate succeeds.
+	 */
+	| { kind: "client_error"; response: Response; status: number; failoverSafe?: boolean }
 
 function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
 	const copy = new Uint8Array(bytes.byteLength)
@@ -160,13 +167,44 @@ function prepareBody(
 /**
  * Statuses that usually mean the provider, rather than the request, is
  * temporarily unable to serve work.  A surprising number of relays use
- * 408/421/425/499 instead of a 5xx when their worker pool or proxy is
+ * 408/499 instead of a 5xx when their worker pool or proxy is
  * overloaded.  Treating those as ordinary client errors makes the gateway
  * return a failure without trying a healthy sibling channel.
+ *
+ * 421 (Misdirected Request) and 425 (Too Early) are NOT retried: 421 usually
+ * indicates a DNS/routing misconfiguration (persistent), and 425 per RFC 8470
+ * means the server refuses to process a potentially replayed request, so
+ * immediate retry would violate the protocol semantic.
  */
 export function isRetryableUpstreamStatus(status: number): boolean {
-	return status === 408 || status === 421 || status === 425 || status === 429 ||
-		status === 499 || status >= 500
+	return status === 408 || status === 429 || status === 499 || status >= 500
+}
+
+/**
+ * Statuses proving the request never reached the provider's inference logic, so
+ * trying another channel CANNOT produce a second billable generation.
+ *
+ * These are the runtime signatures of a misconfigured or retired upstream: a
+ * wrong `baseUrl`/path prefix, a relay that dropped an endpoint, or a gateway
+ * that only implements part of the API surface. Such a channel answers
+ * *consistently*, so without failover the gateway would keep handing a stable
+ * 404 to clients while healthy siblings sit idle.
+ *
+ * Deliberately excluded:
+ *   - 400/422 — usually a genuine client request error. Failing over would make
+ *     every malformed request fan out across the whole channel pool.
+ *   - 401/403 — credential problems, already handled as a `switch` with the
+ *     channel's `treat401AsCooldown` semantics intact.
+ *   - 402/429 — quota/rate limits, handled by their own paths.
+ *   - 410 — ambiguous: often a removed *resource* rather than a missing
+ *     endpoint, and a sibling would not have it either.
+ *
+ * 501 is not listed because `isRetryableUpstreamStatus` already covers 5xx.
+ */
+export function isMissingEndpointStatus(status: number): boolean {
+	// 404 Not Found: wrong base URL / path, or the endpoint was withdrawn.
+	// 405 Method Not Allowed: the path exists but does not accept this verb.
+	return status === 404 || status === 405
 }
 
 export async function runAttempt(
@@ -256,7 +294,12 @@ export async function runAttempt(
 			}
 		}
 		if (res.status >= 400) {
-			return { kind: "client_error", response: res, status: res.status }
+			return {
+				kind: "client_error",
+				response: res,
+				status: res.status,
+				failoverSafe: isMissingEndpointStatus(res.status),
+			}
 		}
 		const ct = res.headers.get("content-type") ?? ""
 		const rateLimit = inspectProviderRateLimit(res.headers, ENDPOINT_PROTOCOL[target]).rateLimit

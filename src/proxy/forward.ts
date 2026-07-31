@@ -120,6 +120,15 @@ function jsonResponse(status: number, body: unknown): Response {
 
 const MAX_PROVIDER_MESSAGE_CHARS = 2_048
 
+/**
+ * Advisory backoff for a gateway-side 503 (no candidate, or the control plane
+ * did not answer in time). The 429 aggregate path already forwards a provider
+ * `Retry-After`; without an equivalent hint here, well-behaved clients retry
+ * instantly and turn a brief control-plane blip into a self-inflicted stampede.
+ * Kept small: these conditions usually clear in well under a second.
+ */
+const UNAVAILABLE_RETRY_AFTER_MS = 1_000
+
 function safeProviderMessage(message: string, secret: string, fallback: string): string {
 	const redacted = secret.length > 0 ? message.replaceAll(secret, "[REDACTED]") : message
 	return redacted.trim().slice(0, MAX_PROVIDER_MESSAGE_CHARS) || fallback
@@ -341,6 +350,11 @@ const healthActionSink = createBestEffortHealthSink({
  * response into a gateway error or stop us from trying the next channel.
  * Await the bounded sink so healthy writes normally land before returning, but
  * swallow persistence failures and leave the data-plane outcome authoritative.
+ *
+ * Failure transitions use this: the next candidate's selection should see the
+ * penalty, so a bounded wait is worth it. Success transitions instead use
+ * `fireAndForgetHealthUpdate` — nothing in the remainder of the request depends
+ * on them, so they must not sit in a client's latency tail.
  */
 export async function bestEffortHealthUpdate(
 	action: () => Promise<unknown>,
@@ -373,6 +387,43 @@ export async function bestEffortHealthUpdate(
 		}
 	} finally {
 		if (timer) clearTimeout(timer)
+	}
+}
+
+/**
+ * Enqueue a health write without holding the response.
+ *
+ * `bestEffortHealthUpdate` bounds a stalled write at `HEALTH_UPDATE_TIMEOUT_MS`,
+ * but that bound is still paid on the way out: when the control plane slows
+ * down, EVERY successful response grows a tail of up to a second for data the
+ * client never observes. "Best effort" is taken literally here — the write is
+ * handed to the bounded sink and the data plane moves on. The sink keeps
+ * concurrency and total pending work capped, and the rejection handler is
+ * attached immediately so a KV failure cannot surface as an unhandled rejection.
+ */
+function fireAndForgetHealthUpdate(
+	action: () => Promise<unknown>,
+	context: Record<string, unknown>,
+): void {
+	void healthActionSink.enqueue(action).catch((err) => {
+		log.warn("upstream health update failed", { ...context, error: String(err) })
+	})
+}
+
+/**
+ * Test-only: wait until the shared health sink is idle.
+ *
+ * Success-path health writes are fire-and-forget, so a test that asserts the
+ * persisted state (or closes its KV) must first wait for the write to land.
+ * This is a deadline-based wait, not a relaxed assertion: the health protocol
+ * and granularity are still asserted exactly.
+ */
+export async function drainHealthSinkForTesting(timeoutMs = 5_000): Promise<void> {
+	const deadline = Date.now() + timeoutMs
+	while (Date.now() < deadline) {
+		const { active, queued } = healthActionSink.snapshot()
+		if (active === 0 && queued === 0) return
+		await new Promise((resolve) => setTimeout(resolve, 5))
 	}
 }
 
@@ -444,7 +495,8 @@ async function buildSuccess(
 		const callbacks = {
 			onComplete: async (usage: Usage | undefined, reason: RelayEndReason) => {
 				if (reason === "complete") {
-					await bestEffortHealthUpdate(
+					// Nothing after this depends on the write; do not delay the stream tail.
+					fireAndForgetHealthUpdate(
 						() =>
 							recordSuccess(route.channel, {
 								protocol: route.upstreamProtocol,
@@ -654,7 +706,15 @@ async function buildSuccess(
 			return jsonResponse(502, { error: "upstream returned an incompatible response" })
 		}
 	}
-	await bestEffortHealthUpdate(
+	// The response is complete and authoritative. Recording the success is
+	// control-plane bookkeeping, so it must not add a KV round trip (up to
+	// HEALTH_UPDATE_TIMEOUT_MS during a slow control plane) to this client's
+	// latency tail.
+	// The response is complete and authoritative. Recording the success is
+	// control-plane bookkeeping, so it must not add a KV round trip (up to
+	// HEALTH_UPDATE_TIMEOUT_MS during a slow control plane) to this client's
+	// latency tail.
+	fireAndForgetHealthUpdate(
 		() =>
 			recordSuccess(route.channel, {
 				protocol: route.upstreamProtocol,
@@ -691,6 +751,8 @@ export async function forwardInference(
 	const notes: string[] = []
 	const failureStatuses: number[] = []
 	const retryAfterValues: number[] = []
+	/** Set when any candidate failed in a way that a later retry could resolve. */
+	let transientFailure = false
 	let total = 0
 	let candidates: Awaited<ReturnType<typeof selectCandidates>>
 
@@ -731,19 +793,43 @@ export async function forwardInference(
 		return unavailableResponse(503, {
 			error: "upstream selection unavailable",
 			model: inbound.model,
-		}, undefined)
+		}, UNAVAILABLE_RETRY_AFTER_MS)
 	}
 
 	let candidateIndex = 0
 	const attemptedChannels = new Set<string>()
+	/**
+	 * A 4xx that proves the endpoint does not exist on this channel (404/405).
+	 * We try healthier siblings first, but keep the upstream's own envelope: if
+	 * every candidate says the same thing, the model/endpoint really is absent
+	 * and that 4xx is a far better answer to the client than a generic 503.
+	 */
+	let missingEndpoint: { response: Response; route: ResolvedRoute } | undefined
 	while (total < MAX_TOTAL_ATTEMPTS) {
-		const next = candidates[candidateIndex++]
+		const next = candidates[candidateIndex]
 		if (!next) break
 		const channelId = next.route.channel.id
 		if (!attemptedChannels.has(channelId)) {
-			if (attemptedChannels.size >= MAX_UPSTREAM_ATTEMPTS) continue
+			if (attemptedChannels.size >= MAX_UPSTREAM_ATTEMPTS) {
+				// The distinct-channel budget is spent, so this new channel can never
+				// run. Only an additional route on an ALREADY-tried channel (e.g. a
+				// split-origin sibling protocol) stays eligible, so advance straight to
+				// the next such entry instead of walking the whole remaining list —
+				// which grows with the channel pool and yields nothing.
+				let jump = candidateIndex + 1
+				while (
+					jump < candidates.length &&
+					!attemptedChannels.has(candidates[jump].route.channel.id)
+				) {
+					jump++
+				}
+				if (jump >= candidates.length) break
+				candidateIndex = jump
+				continue
+			}
 			attemptedChannels.add(channelId)
 		}
+		candidateIndex++
 		total++
 
 		let outcome: AttemptOutcome
@@ -773,6 +859,7 @@ export async function forwardInference(
 				{ channel: next.route.channel.id, transition: "failure", reason: "attempt_switch" },
 			)
 			notes.push(`${next.route.channel.id}:${outcome.failure.status ?? "net"}`)
+			transientFailure = true
 			if (outcome.failure.status !== undefined) failureStatuses.push(outcome.failure.status)
 			if (outcome.failure.retryAfterMs !== undefined) {
 				retryAfterValues.push(outcome.failure.retryAfterMs)
@@ -808,6 +895,16 @@ export async function forwardInference(
 				: response.status === 502
 				? "upstream_error"
 				: "client_error"
+			// The upstream never reached its inference logic (404/405), so no
+			// generation was billed and another channel is safe to try. The body is
+			// already buffered into `response`, so holding it retains no upstream
+			// connection. Requires an intact 4xx envelope: a 502 from an unreadable
+			// error body is a protocol failure worth surfacing as-is.
+			if (outcome.failoverSafe && terminal === "client_error") {
+				if (!missingEndpoint) missingEndpoint = { response, route: next.route }
+				notes.push(`${next.route.channel.id}:${outcome.status}`)
+				continue
+			}
 			if (terminal === "upstream_error") {
 				await bestEffortHealthUpdate(
 					() =>
@@ -849,11 +946,40 @@ export async function forwardInference(
 		return jsonResponse(499, { error: "client cancelled request" })
 	}
 
+	// Every candidate that answered reported the endpoint as absent, and none
+	// served the request. The upstream's own 4xx is the most accurate answer
+	// available — more useful than masking a genuinely unknown model as a 503.
+	// If any sibling failed transiently instead, the retryable 429/503 aggregate
+	// below wins: telling a client "not found" would wrongly end its retries.
+	if (missingEndpoint && !transientFailure) {
+		log.warn("no upstream exposes this endpoint", {
+			model: inbound.model,
+			tried: notes,
+			status: missingEndpoint.response.status,
+		})
+		await notifyResult(hooks, {
+			channelId: missingEndpoint.route.channel.id,
+			channelName: missingEndpoint.route.channel.name,
+			requestedModel: inbound.model ?? "",
+			upstreamProtocol: missingEndpoint.route.upstreamProtocol,
+			stream: inbound.stream,
+			status: missingEndpoint.response.status,
+			terminal: "client_error",
+		})
+		return missingEndpoint.response
+	}
+
 	const status: 429 | 503 = failureStatuses.length > 0 &&
 			failureStatuses.every((value) => value === 429)
 		? 429
 		: 503
-	const retryAfterMs = retryAfterValues.length > 0 ? Math.min(...retryAfterValues) : undefined
+	// Prefer an upstream-supplied delay; otherwise give a 503 a small advisory
+	// backoff so clients do not immediately re-dial an exhausted pool.
+	const retryAfterMs = retryAfterValues.length > 0
+		? Math.min(...retryAfterValues)
+		: status === 503
+		? UNAVAILABLE_RETRY_AFTER_MS
+		: undefined
 	log.warn("no available upstream", { model: inbound.model, tried: notes, status, retryAfterMs })
 	await notifyResult(hooks, {
 		channelId: "",

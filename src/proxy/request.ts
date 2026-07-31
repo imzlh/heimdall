@@ -24,13 +24,13 @@ export interface InboundRequest {
 
 /** Match a gateway path suffix to a logical endpoint. Order matters. */
 const SUFFIX_ROUTES: ReadonlyArray<[RegExp, EndpointKind]> = [
-	[/\/chat\/completions\/?$/, "openai.chat"],
-	[/\/completions\/?$/, "openai.completions"],
-	[/\/responses\/?$/, "openai.responses"],
-	[/\/embeddings\/?$/, "openai.embeddings"],
-	[/\/images\/generations\/?$/, "openai.images"],
-	[/\/messages\/?$/, "anthropic.messages"],
-	[/\/models(\/.*)?$/, "openai.models"],
+	[/chat\/completions\/?(\?|$)/, "openai.chat"],
+	[/completions\/?(\?|$)/, "openai.completions"],
+	[/responses\/?(\?|$)/, "openai.responses"],
+	[/embeddings\/?(\?|$)/, "openai.embeddings"],
+	[/images\/generations\/?(\?|$)/, "openai.images"],
+	[/messages\/?(\?|$)/, "anthropic.messages"],
+	[/models(\/.*)?(\?|$)/, "openai.models"],
 ]
 
 /** Resolve which endpoint a gateway path targets, or null if unrecognized. */
@@ -59,12 +59,21 @@ export function parseInbound(raw: RawRequest): InboundRequest | null {
 	if (!endpoint) return null
 
 	let parsed: Record<string, unknown> | undefined
+	let parseFailed = false
 	if (raw.bodyBytes && raw.bodyBytes.byteLength > 0) {
 		try {
 			parsed = JSON.parse(new TextDecoder().decode(raw.bodyBytes)) as Record<string, unknown>
 		} catch {
+			parseFailed = true
 			parsed = undefined
 		}
+	}
+
+	// For mutating requests, an unparseable body means we cannot determine the
+	// model or stream flag. Signal this to the caller so it can return a clear
+	// 400 rather than proceeding with undefined behavior.
+	if (parseFailed && raw.method !== "GET" && raw.method !== "HEAD" && raw.method !== "DELETE") {
+		return null
 	}
 
 	return {

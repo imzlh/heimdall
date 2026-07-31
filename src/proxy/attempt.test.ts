@@ -3,6 +3,7 @@ import { MAX_BACKOFF_MS, SAME_CHANNEL_5XX_RETRIES } from "../config/constants.ts
 import type { Channel, ResolvedRoute } from "../types/channel.ts"
 import type { InboundRequest } from "./request.ts"
 import {
+	isMissingEndpointStatus,
 	isRetryableUpstreamStatus,
 	parseRetryAfter,
 	responseStreamFraming,
@@ -51,11 +52,52 @@ Deno.test("parseRetryAfter rejects non-finite values and caps excessive cooldown
 })
 
 Deno.test("isRetryableUpstreamStatus covers proxy overload variants", () => {
-	for (const status of [408, 421, 425, 429, 499, 500, 503, 529]) {
+	for (const status of [408, 429, 499, 500, 503, 529]) {
 		assertEquals(isRetryableUpstreamStatus(status), true, `status ${status}`)
 	}
 	for (const status of [200, 400, 401, 404, 422]) {
 		assertEquals(isRetryableUpstreamStatus(status), false, `status ${status}`)
+	}
+})
+
+Deno.test("isMissingEndpointStatus only covers statuses that precede inference", () => {
+	// The endpoint/verb does not exist: the request never reached a model, so
+	// another channel cannot produce a second billable generation.
+	for (const status of [404, 405]) {
+		assertEquals(isMissingEndpointStatus(status), true, `status ${status}`)
+	}
+	// A real request error (400/422), a credential problem (401/403), quota
+	// (402/429), or an ambiguous 410 must NOT fan out across the channel pool.
+	for (const status of [200, 400, 401, 402, 403, 410, 422, 429, 500]) {
+		assertEquals(isMissingEndpointStatus(status), false, `status ${status}`)
+	}
+})
+
+Deno.test("runAttempt marks only missing-endpoint 4xx as failover-safe", async () => {
+	const { inbound, route } = standardAttempt()
+	const originalFetch = globalThis.fetch
+	try {
+		for (
+			const [status, expected] of [[404, true], [405, true], [400, false], [422, false]] as const
+		) {
+			globalThis.fetch = (() =>
+				Promise.resolve(
+					new Response(JSON.stringify({ error: { message: "nope" } }), {
+						status,
+						headers: { "content-type": "application/json" },
+					}),
+				)) as typeof fetch
+			const result = await runAttempt(inbound, route)
+			assertEquals(result.kind, "client_error", `status ${status}`)
+			if (result.kind === "client_error") {
+				assertEquals(result.status, status)
+				assertEquals(result.failoverSafe ?? false, expected, `status ${status}`)
+				// The caller still owns the body; it is the fallback response.
+				await result.response.body?.cancel()
+			}
+		}
+	} finally {
+		globalThis.fetch = originalFetch
 	}
 })
 

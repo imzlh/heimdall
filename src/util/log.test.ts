@@ -1,13 +1,18 @@
 import { assert, assertEquals, assertStringIncludes } from "@std/assert"
 import {
+	boundText,
 	getLogLevel,
+	getLogSink,
 	log,
 	LOG_REDACTED,
 	type LoggedError,
+	type LogSinkRecord,
 	MAX_LOG_MESSAGE_CHARS,
 	MAX_LOG_STACK_CHARS,
 	MAX_LOG_VALUE_CHARS,
+	redactText,
 	setLogLevel,
+	setLogSink,
 	summarizeError,
 } from "./log.ts"
 
@@ -269,4 +274,159 @@ Deno.test("log emits an ISO-like timestamp and a level tag in a stable layout", 
 		`^\\[\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2}\\.\\d{3}\\] INF {2}${capture.marker} a=1$`,
 	)
 	assert(pattern.test(capture.out[0]), `unexpected layout: ${capture.out[0]}`)
+})
+
+/**
+ * Sink tests restore the previously registered sink rather than clearing it:
+ * the real file logger registers itself from `configureLogger`, and another test
+ * file in the same suite may legitimately own it while these run.
+ */
+function withSink(sink: (record: LogSinkRecord) => void, run: (marker: string) => void): Captured {
+	const previous = getLogSink()
+	setLogSink(sink)
+	try {
+		return captured(run)
+	} finally {
+		setLogSink(previous)
+	}
+}
+
+Deno.test("log forwards warn and error to a registered sink", () => {
+	const records: LogSinkRecord[] = []
+	const capture = withSink((r) => records.push(r), (m) => {
+		log.warn(`${m} probe failed`, { channel: "ch_1" })
+		log.error(`${m} unhandled rejection`, { errorId: "e_42" })
+	})
+
+	assertEquals(records.length, 2)
+	assertEquals(records[0].level, "warn")
+	assertStringIncludes(records[0].msg, "probe failed")
+	assertEquals(records[0].meta?.channel, "ch_1")
+	assertEquals(records[1].level, "error")
+	// The errorId an admin caller is handed must be the one persisted.
+	assertEquals(records[1].meta?.errorId, "e_42")
+	// Console output is unaffected by the sink.
+	assertEquals(capture.err.length, 2)
+})
+
+Deno.test("log forwards info to the sink but not debug", () => {
+	const records: LogSinkRecord[] = []
+	withSink((r) => records.push(r), (m) => {
+		log.info(`${m} listening`)
+		log.debug(`${m} verbose detail`)
+	})
+	assertEquals(records.map((r) => r.level), ["info"])
+})
+
+Deno.test("sink records carry redacted, JSON-serializable meta", () => {
+	const records: LogSinkRecord[] = []
+	withSink(
+		(r) => records.push(r),
+		(m) =>
+			log.error(`${m} upstream rejected Bearer abcdef0123456789`, {
+				apiKey: "sk-abcdef0123456789",
+				totalTokens: 1234,
+				error: new Error("connect refused"),
+			}),
+	)
+
+	assertEquals(records.length, 1)
+	const [record] = records
+	assertEquals(record.msg.includes("abcdef0123456789"), false)
+	assertStringIncludes(record.msg, LOG_REDACTED)
+	assertEquals(record.meta?.apiKey, LOG_REDACTED)
+	// Usage counters are not credentials.
+	assertEquals(record.meta?.totalTokens, 1234)
+	// An Error must survive as structured data, not "{}".
+	const serialized = JSON.stringify(record.meta)
+	assertStringIncludes(serialized, "connect refused")
+	assertStringIncludes(serialized, "stack")
+})
+
+Deno.test("a throwing sink neither recurses nor reaches the caller", () => {
+	let calls = 0
+	const capture = withSink(() => {
+		calls++
+		throw new Error("disk full")
+	}, (m) => {
+		// Must not throw out of log.error.
+		log.error(`${m} first`)
+		log.error(`${m} second`)
+	})
+	// One call per record: the sink's own failure must not re-enter the sink.
+	assertEquals(calls, 2)
+	assertEquals(capture.err.length, 2)
+})
+
+Deno.test("a sink that logs re-entrantly is not called recursively", () => {
+	let depth = 0
+	let maxDepth = 0
+	let calls = 0
+	const capture = withSink((record) => {
+		calls++
+		depth++
+		maxDepth = Math.max(maxDepth, depth)
+		try {
+			// A real sink reporting its own write failure looks exactly like this.
+			log.error(`${record.msg} sink write failed`)
+		} finally {
+			depth--
+		}
+	}, (m) => log.error(`${m} original`))
+
+	assertEquals(maxDepth, 1)
+	assertEquals(calls, 1)
+	// The re-entrant record still reaches the console.
+	assertEquals(capture.err.length, 2)
+})
+
+Deno.test("log stays console-only when no sink is registered", () => {
+	const previous = getLogSink()
+	setLogSink(null)
+	try {
+		assertEquals(getLogSink(), null)
+		const capture = captured((m) => {
+			log.info(`${m} info`)
+			log.warn(`${m} warn`)
+			log.error(`${m} error`)
+		})
+		assertEquals(capture.out.length, 1)
+		assertEquals(capture.err.length, 2)
+	} finally {
+		setLogSink(previous)
+	}
+})
+
+Deno.test("a sink receives nothing for records below the log level", () => {
+	const records: LogSinkRecord[] = []
+	const original = getLogLevel()
+	try {
+		setLogLevel("error")
+		withSink((r) => records.push(r), (m) => {
+			log.info(`${m} dropped`)
+			log.warn(`${m} dropped`)
+			log.error(`${m} kept`)
+		})
+		assertEquals(records.map((r) => r.level), ["error"])
+	} finally {
+		setLogLevel(original)
+	}
+})
+
+Deno.test("redactText and boundText expose the log's masking to other channels", () => {
+	assertEquals(
+		redactText("Authorization: Bearer abcdef0123456789").includes("abcdef0123456789"),
+		false,
+	)
+	assertStringIncludes(redactText("api_key=abcdef0123456789"), LOG_REDACTED)
+	assertEquals(redactText("nothing to hide"), "nothing to hide")
+
+	assertEquals(boundText("short", 100), "short")
+	const bounded = boundText("y".repeat(500), 100)
+	assertStringIncludes(bounded, "(+400 chars)")
+	assertEquals(bounded.startsWith("y".repeat(100)), true)
+	// A secret must be masked before the cut, never half-exposed by it.
+	const masked = boundText(`${"z".repeat(90)} sk-abcdef0123456789`, 200)
+	assertEquals(masked.includes("sk-abcdef0123456789"), false)
+	assertEquals(boundText("anything", 0), "")
 })

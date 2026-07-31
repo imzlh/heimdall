@@ -1,9 +1,14 @@
 /**
  * Minimal application logger — human-readable console output, not JSON blobs.
  *
- * Console only: durable/structured file logging lives in services/logger.ts.
+ * Console always; durable/structured file logging lives in services/logger.ts
+ * and is attached at runtime through `setLogSink`. log.ts deliberately does not
+ * import the file logger: the dependency runs the other way (logger.ts imports
+ * this module), so a direct call would close an import cycle. Registration
+ * inverts it — with no sink attached this module is console-only, which is what
+ * unit tests and scripts want.
  *
- * Three properties matter for operators reading these lines:
+ * Four properties matter for operators reading these lines:
  *   - **Bounded.** Every rendered value is length-capped, so one oversized
  *     upstream body or deep object cannot flood the console (or the terminal
  *     scrollback an operator is trying to read).
@@ -12,6 +17,9 @@
  *   - **Diagnosable.** An `Error` passed in `meta` keeps its name, message,
  *     stack, and `cause` chain. `JSON.stringify(new Error("x"))` is `{}`, so
  *     the previous formatter silently discarded every error it was handed.
+ *   - **Durable.** warn/error (and info) are handed to the registered sink so
+ *     an `errorId` quoted in an API response is still findable after the
+ *     process output is gone. Sinks receive the already-redacted meta.
  */
 
 export type LogLevel = "debug" | "info" | "warn" | "error"
@@ -178,6 +186,23 @@ export function summarizeError(error: unknown): LoggedError | string {
 	return boundedText(safeText(error), MAX_LOG_VALUE_CHARS)
 }
 
+/**
+ * Mask credential shapes in free-form text.
+ *
+ * Exported so other outbound channels (notification subjects and bodies, which
+ * embed upstream response fragments) mask exactly what the log masks instead of
+ * maintaining a second, drifting pattern list.
+ */
+export function redactText(value: string): string {
+	return redactSecrets(value)
+}
+
+/** Redact, then length-cap. Same order the log uses: never cut a partial mask. */
+export function boundText(value: string, maxChars = MAX_LOG_VALUE_CHARS): string {
+	if (!Number.isFinite(maxChars) || maxChars <= 0) return ""
+	return boundedText(value, maxChars)
+}
+
 function normalizeValue(value: unknown, depth: number, seen: Set<unknown>): unknown {
 	if (value === null) return null
 	switch (typeof value) {
@@ -260,8 +285,7 @@ function stringify(value: unknown): string {
 	}
 }
 
-function formatMeta(meta: Meta): string {
-	const normalized = normalizeRecord(meta, 0, new Set())
+function formatNormalizedMeta(normalized: Record<string, unknown>): string {
 	const parts = Object.entries(normalized).map(([key, value]) => `${key}=${stringify(value)}`)
 	return parts.length ? ` ${parts.join(" ")}` : ""
 }
@@ -281,21 +305,79 @@ export function getLogLevel(): LogLevel {
 	return minLevel
 }
 
+/**
+ * A record handed to the sink. `meta` is already normalized: bounded, redacted,
+ * cycle-free, and JSON-serializable, so a sink can persist it as-is.
+ */
+export interface LogSinkRecord {
+	level: LogLevel
+	msg: string
+	meta?: Record<string, unknown>
+}
+
+export type LogSink = (record: LogSinkRecord) => void
+
+/**
+ * Records at or above this level reach the sink. `debug` is high-volume and
+ * only enabled deliberately, so it stays console-only; info carries the
+ * startup/shutdown breadcrumbs an operator needs after the fact.
+ */
+export const MIN_SINK_LOG_LEVEL: LogLevel = "info"
+
+let sink: LogSink | null = null
+/**
+ * Re-entrancy guard. A sink that logs — directly, or because its own write
+ * failed and it reported that failure through `log.error` — would otherwise
+ * re-enter itself without bound. While a sink runs, further records go to the
+ * console only.
+ */
+let sinkActive = false
+
+/** Attach the durable log sink. Passing `null` restores console-only output. */
+export function setLogSink(next: LogSink | null): void {
+	sink = next
+}
+
+export function getLogSink(): LogSink | null {
+	return sink
+}
+
+function forwardToSink(level: LogLevel, msg: string, meta?: Record<string, unknown>): void {
+	if (!sink || sinkActive) return
+	if (LEVEL_ORDER[level] < LEVEL_ORDER[MIN_SINK_LOG_LEVEL]) return
+	sinkActive = true
+	try {
+		sink({ level, msg, meta })
+	} catch {
+		// The sink is advisory. A broken sink must never fail the caller's
+		// request, and reporting it through log.* would re-enter this guard.
+	} finally {
+		sinkActive = false
+	}
+}
+
 function emit(level: LogLevel, msg: string, meta?: Meta): void {
 	if (LEVEL_ORDER[level] < LEVEL_ORDER[minLevel]) return
 	let line: string
+	let boundedMsg = ""
+	// Normalize once: the console line and the sink record must agree, and
+	// redaction must not run twice over the same values.
+	let normalizedMeta: Record<string, unknown> | undefined
 	try {
-		const metaPart = meta ? formatMeta(meta) : ""
-		line = `[${timestamp()}] ${LEVEL_TAG[level]}  ${
-			boundedText(msg, MAX_LOG_MESSAGE_CHARS)
-		}${metaPart}`
+		boundedMsg = boundedText(msg, MAX_LOG_MESSAGE_CHARS)
+		normalizedMeta = meta ? normalizeRecord(meta, 0, new Set()) : undefined
+		const metaPart = normalizedMeta ? formatNormalizedMeta(normalizedMeta) : ""
+		line = `[${timestamp()}] ${LEVEL_TAG[level]}  ${boundedMsg}${metaPart}`
 	} catch {
 		// A hostile getter/proxy in meta must not take down its caller.
-		line = `[${timestamp()}] ${LEVEL_TAG[level]}  log formatting failed`
+		boundedMsg = "log formatting failed"
+		normalizedMeta = undefined
+		line = `[${timestamp()}] ${LEVEL_TAG[level]}  ${boundedMsg}`
 	}
 	// warn/error on stderr so diagnostics survive stdout redirection.
 	if (level === "error" || level === "warn") console.error(line)
 	else console.log(line)
+	forwardToSink(level, boundedMsg, normalizedMeta)
 }
 
 export const log = {

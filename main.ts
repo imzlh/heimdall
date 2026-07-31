@@ -30,6 +30,9 @@ import { log } from "./src/util/log.ts"
 /** Width of the startup banner rules. */
 const BANNER_WIDTH = 68
 
+/** Timeout for the log flush during graceful shutdown, in ms. */
+const SHUTDOWN_FLUSH_TIMEOUT_MS = 5_000
+
 /**
  * Ensure a gateway proxy key exists. Returns true when one was just generated.
  *
@@ -219,19 +222,29 @@ async function main(): Promise<void> {
 			`shutting down; draining in-flight requests (up to ${env.shutdownTimeoutMs}ms)…`,
 		)
 		const force = setTimeout(() => {
-			console.error(
-				`shutdown timed out after ${env.shutdownTimeoutMs}ms; forcing exit. ` +
-					`Raise SHUTDOWN_TIMEOUT_MS if long responses are being cut off.`,
-			)
+			// log.error (not console.error) so the reason reaches the log file: the
+			// record is enqueued synchronously, and installExitFlush's `unload`
+			// handler drains it with flushLogsSync on the way out. A forced exit is
+			// exactly the shutdown an operator needs a durable record of.
+			log.error(`shutdown timed out after ${env.shutdownTimeoutMs}ms; forcing exit`, {
+				hint: "Raise SHUTDOWN_TIMEOUT_MS if long responses are being cut off.",
+			})
 			Deno.exit(1)
 		}, env.shutdownTimeoutMs)
 		stopProbing()
 		stopSweeper()
 		stopScheduler()
+		// flushLogs is bounded internally, but race it against a hard timeout so
+		// a wedged filesystem can never prevent KV/SQLite from closing.
+		const flushWithTimeout = Promise.race([
+			flushLogs(),
+			new Promise((_, reject) =>
+				setTimeout(() => reject(new Error("flush timeout")), SHUTDOWN_FLUSH_TIMEOUT_MS)
+			),
+		])
 		server.shutdown()
 			.catch(() => {})
-			.then(() => flushLogs())
-			.catch(() => {})
+			.then(() => flushWithTimeout.catch(() => {}))
 			.then(() => {
 				closeChatStore()
 				closeKv()

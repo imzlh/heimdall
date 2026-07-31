@@ -153,6 +153,82 @@ export function buildApp(env: Env): Hono {
 	return app
 }
 
+/**
+ * Collaborators the shutdown sequence needs. Injected rather than captured so
+ * the sequence can be driven directly in a test: on Windows a child process
+ * cannot be sent a real console-ctrl event from Deno, so a signal-driven test
+ * would silently verify nothing.
+ */
+export interface ShutdownDeps {
+	/** Grace period for draining in-flight requests. */
+	timeoutMs: number
+	/** Hard cap on the log flush, so a wedged filesystem cannot block closing. */
+	flushTimeoutMs?: number
+	/** Stop background workers (probe loop, sweeper, scheduler). */
+	stopWorkers: () => void
+	/** Stop accepting connections and wait for in-flight requests. */
+	drainServer: () => Promise<void>
+	/** Drain buffered log records. */
+	flush: () => Promise<void>
+	/** Close KV and the chat store. */
+	closeStores: () => void
+	/** Terminate the process. */
+	exit: (code: number) => void
+}
+
+/**
+ * Build the shutdown sequence. Returns an idempotent function: signals can
+ * arrive more than once (an impatient operator pressing Ctrl+C twice), and a
+ * second pass must not close stores a first pass is still using.
+ *
+ * Order matters. Workers stop first so nothing new is queued, then in-flight
+ * requests drain, then logs flush, and only then are the stores closed —
+ * closing them earlier would make the fire-and-forget health/stats writes those
+ * requests emit fail against a closed handle.
+ */
+export function createShutdownSequence(deps: ShutdownDeps): () => Promise<void> {
+	let running: Promise<void> | null = null
+	return () => {
+		if (running) return running
+		// Long-running streams are the norm for this workload (up to 120s), so say
+		// what we are waiting for instead of looking hung.
+		log.info(`shutting down; draining in-flight requests (up to ${deps.timeoutMs}ms)…`)
+		const force = setTimeout(() => {
+			// log.error (not console.error) so the reason reaches the log file: the
+			// record is enqueued synchronously, and installExitFlush's `unload`
+			// handler drains it with flushLogsSync on the way out. A forced exit is
+			// exactly the shutdown an operator needs a durable record of.
+			log.error(`shutdown timed out after ${deps.timeoutMs}ms; forcing exit`, {
+				hint: "Raise SHUTDOWN_TIMEOUT_MS if long responses are being cut off.",
+			})
+			deps.exit(1)
+		}, deps.timeoutMs)
+
+		// flush is bounded internally, but race it against a hard timeout so a
+		// wedged filesystem can never prevent KV/SQLite from closing.
+		const flushWithTimeout = () =>
+			Promise.race([
+				deps.flush(),
+				new Promise<void>((_, reject) =>
+					setTimeout(
+						() => reject(new Error("flush timeout")),
+						deps.flushTimeoutMs ?? SHUTDOWN_FLUSH_TIMEOUT_MS,
+					)
+				),
+			])
+
+		running = (async () => {
+			deps.stopWorkers()
+			await deps.drainServer().catch(() => {})
+			await flushWithTimeout().catch(() => {})
+			deps.closeStores()
+			clearTimeout(force)
+			deps.exit(0)
+		})()
+		return running
+	}
+}
+
 async function main(): Promise<void> {
 	const env = loadEnv({ forServing: true })
 	// Warn before any I/O so a misconfiguration is visible even if a later step
@@ -212,48 +288,21 @@ async function main(): Promise<void> {
 	log.info(`Heimdall listening on http://${env.host}:${env.port}`, { dataDir: env.dataDir })
 	printStartupSummary(env, await countChannels(), proxyKeyCreated)
 
-	let shuttingDown = false
-	const shutdown = () => {
-		if (shuttingDown) return
-		shuttingDown = true
-		// Long-running streams are the norm for this workload (up to 120s), so say
-		// what we are waiting for instead of looking hung.
-		log.info(
-			`shutting down; draining in-flight requests (up to ${env.shutdownTimeoutMs}ms)…`,
-		)
-		const force = setTimeout(() => {
-			// log.error (not console.error) so the reason reaches the log file: the
-			// record is enqueued synchronously, and installExitFlush's `unload`
-			// handler drains it with flushLogsSync on the way out. A forced exit is
-			// exactly the shutdown an operator needs a durable record of.
-			log.error(`shutdown timed out after ${env.shutdownTimeoutMs}ms; forcing exit`, {
-				hint: "Raise SHUTDOWN_TIMEOUT_MS if long responses are being cut off.",
-			})
-			Deno.exit(1)
-		}, env.shutdownTimeoutMs)
-		stopProbing()
-		stopSweeper()
-		stopScheduler()
-		// flushLogs is bounded internally, but race it against a hard timeout so
-		// a wedged filesystem can never prevent KV/SQLite from closing.
-		const flushWithTimeout = Promise.race([
-			flushLogs(),
-			new Promise((_, reject) =>
-				setTimeout(() => reject(new Error("flush timeout")), SHUTDOWN_FLUSH_TIMEOUT_MS)
-			),
-		])
-		server.shutdown()
-			.catch(() => {})
-			.then(() => flushWithTimeout.catch(() => {}))
-			.then(() => {
-				closeChatStore()
-				closeKv()
-			})
-			.finally(() => {
-				clearTimeout(force)
-				Deno.exit(0)
-			})
-	}
+	const shutdown = createShutdownSequence({
+		timeoutMs: env.shutdownTimeoutMs,
+		stopWorkers: () => {
+			stopProbing()
+			stopSweeper()
+			stopScheduler()
+		},
+		drainServer: () => server.shutdown(),
+		flush: flushLogs,
+		closeStores: () => {
+			closeChatStore()
+			closeKv()
+		},
+		exit: (code) => Deno.exit(code),
+	})
 	// Deno on Windows only supports SIGINT/SIGBREAK; registering SIGTERM there
 	// throws and would crash startup right after the port is bound.
 	const signals: Deno.Signal[] = Deno.build.os === "windows"

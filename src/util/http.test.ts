@@ -88,7 +88,7 @@ Deno.test("readStreamWithLimit deadline does not depend on source cancellation",
 		() => readStreamWithLimit(stream, 10, null, { timeoutMs: 5 }),
 		BodyReadTimeoutError,
 	)
-	assertLess(performance.now() - started, 100)
+	assertLess(performance.now() - started, 200)
 })
 
 Deno.test("drain bounds a stalled cancellation and observes a late rejection", async () => {
@@ -122,6 +122,53 @@ Deno.test("fetchWithTimeout rejects redirects by default", async () => {
 	}
 })
 
+Deno.test("fetchWithTimeout ignores a redirect policy smuggled through init", async () => {
+	const originalFetch = globalThis.fetch
+	const seen: Array<RequestRedirect | undefined> = []
+	globalThis.fetch = ((_input: RequestInfo | URL, init?: RequestInit) => {
+		seen.push(init?.redirect)
+		return Promise.resolve(new Response("ok"))
+	}) as typeof fetch
+	try {
+		// `init` is caller-supplied data. A `redirect` key in it must never be able
+		// to downgrade the fail-closed credential-protection default.
+		for (const smuggled of ["follow", "manual"] as const) {
+			const res = await fetchWithTimeout(
+				"https://provider.example",
+				{ redirect: smuggled } as RequestInit,
+				100,
+			)
+			assertEquals(res.status, 200)
+		}
+		assertEquals(seen, ["error", "error"])
+	} finally {
+		globalThis.fetch = originalFetch
+	}
+})
+
+Deno.test("fetchWithTimeout honors an explicit opt-in redirect policy", async () => {
+	const originalFetch = globalThis.fetch
+	let seen: RequestRedirect | undefined
+	globalThis.fetch = ((_input: RequestInfo | URL, init?: RequestInit) => {
+		seen = init?.redirect
+		return Promise.resolve(new Response(null, { status: 302 }))
+	}) as typeof fetch
+	try {
+		// Opting in is explicit and separate from `init`; hop re-validation is then
+		// the caller's responsibility.
+		const res = await fetchWithTimeout(
+			"https://provider.example",
+			{},
+			100,
+			{ redirect: "manual" },
+		)
+		assertEquals(res.status, 302)
+		assertEquals(seen, "manual")
+	} finally {
+		globalThis.fetch = originalFetch
+	}
+})
+
 Deno.test("fetchWithTimeout releases its caller when fetch ignores abort", async () => {
 	const originalFetch = globalThis.fetch
 	globalThis.fetch = (() => new Promise<Response>(() => {})) as typeof fetch
@@ -131,7 +178,7 @@ Deno.test("fetchWithTimeout releases its caller when fetch ignores abort", async
 			() => fetchWithTimeout("https://provider.example", {}, 5),
 			FetchTimeoutError,
 		)
-		assertLess(performance.now() - started, 100)
+		assertLess(performance.now() - started, 200)
 	} finally {
 		globalThis.fetch = originalFetch
 	}

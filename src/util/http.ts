@@ -180,11 +180,33 @@ export function readResponseBody(
 	})
 }
 
+/**
+ * Redirect policies a caller may explicitly opt into.
+ *
+ * `"follow"` is deliberately absent. Every `fetchWithTimeout` caller sends
+ * channel credentials, and following an upstream-controlled `Location` would
+ * replay those credentials against an arbitrary host. A caller that genuinely
+ * needs to inspect hops takes `"manual"` and re-validates each one itself.
+ */
+export type RedirectPolicy = "error" | "manual"
+
+export interface FetchWithTimeoutOptions {
+	/**
+	 * Redirect handling for this request. Defaults to `"error"`.
+	 *
+	 * This is a separate argument rather than a `RequestInit` field on purpose:
+	 * `init` is spread from caller-supplied data, so a stray `redirect` key must
+	 * not be able to silently downgrade the fail-closed default.
+	 */
+	redirect?: RedirectPolicy
+}
+
 /** fetch() with an abort-based timeout. Always clears its timer. */
 export async function fetchWithTimeout(
 	url: string,
 	init: RequestInit,
 	timeoutMs: number,
+	options: FetchWithTimeoutOptions = {},
 ): Promise<Response> {
 	if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
 		throw new RangeError("fetch timeout must be positive")
@@ -209,11 +231,17 @@ export async function fetchWithTimeout(
 	let completed = false
 	let request: Promise<Response> | undefined
 	try {
-		// Credential-bearing callers must never follow an untrusted redirect. A
-		// caller can explicitly opt into another policy (for example `manual` for
-		// image URL inspection), but the safe default is to fail closed.
+		// Credential-bearing callers must never follow an untrusted redirect, so
+		// `redirect` is applied AFTER `...init`: a caller that happens to carry a
+		// `redirect` key in its init cannot downgrade this invariant. Opting into
+		// `manual` is explicit, via the dedicated `options` argument, and even then
+		// `follow` remains unreachable. Not declaring anything fails closed.
 		request = Promise.resolve(
-			fetch(url, { redirect: "error", ...init, signal: controller.signal }),
+			fetch(url, {
+				...init,
+				redirect: options.redirect ?? "error",
+				signal: controller.signal,
+			}),
 		)
 		const response = await Promise.race([request, aborted])
 		completed = true

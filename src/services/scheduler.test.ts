@@ -8,6 +8,7 @@ import {
 	MAX_ACTIVE_CHECKIN_GENERATIONS,
 	runCheckinForChannel,
 	runDueCheckins,
+	runMaintenance,
 	scheduledCheckinsDue,
 } from "./scheduler.ts"
 
@@ -473,6 +474,95 @@ Deno.test({
 			assertEquals(calls.length, 0)
 		} finally {
 			globalThis.fetch = originalFetch
+			closeKv()
+		}
+	},
+})
+
+Deno.test({
+	name: "runMaintenance reclaims expired stats, finalizes stale streams, and removes orphan files",
+	permissions: { env: true, ffi: true, read: true, write: true },
+	fn: async () => {
+		const {
+			initChatStore,
+			resetChatStoreForTesting,
+			createChatConversation,
+			addChatMessage,
+			STALE_STREAMING_MS,
+		} = await import("../store/chat.ts")
+		const { recordStat, getDailyStats } = await import("../store/stats.ts")
+		const kv = await Deno.openKv(":memory:")
+		setKvForTesting(kv)
+		resetChatStoreForTesting()
+		const dir = await Deno.makeTempDir()
+		await initChatStore({ dbPath: `${dir}/chat.sqlite3`, filesDir: `${dir}/files` })
+		try {
+			// An old stats bucket (beyond retention) and a fresh one.
+			await recordStat("m", { requests: 1 }, "2020-01-01")
+			await recordStat("m", { requests: 1 })
+			const freshBefore = await getDailyStats()
+			assertEquals(freshBefore.counters.requests, 1)
+
+			// A streaming row old enough to be swept.
+			const conv = createChatConversation({ title: "t", model: "m" })
+			const msg = addChatMessage({
+				conversationId: conv.id,
+				role: "assistant",
+				status: "streaming",
+				content: [{ type: "text", text: "partial" }],
+			})
+			const { Database } = await import("../store/sqlite.ts")
+			const side = new Database(`${dir}/chat.sqlite3`)
+			try {
+				side.prepare("update messages set updated_at = ? where id = ?").run(
+					Date.now() - STALE_STREAMING_MS - 5_000,
+					msg.id,
+				)
+			} finally {
+				side.close()
+			}
+
+			// An orphan asset file with no DB row.
+			await Deno.mkdir(`${dir}/files/ab`, { recursive: true })
+			const orphan = `${dir}/files/ab/orphan.png`
+			await Deno.writeFile(orphan, new Uint8Array([1, 2, 3]))
+
+			const result = await runMaintenance({ retentionDays: 30, orphanMinAgeMs: 0 })
+
+			// Expired bucket gone, current one untouched.
+			assertEquals(result.pruneDone, true)
+			assertLess(0, result.prunedDaily)
+			const freshAfter = await getDailyStats()
+			assertEquals(freshAfter.counters.requests, 1)
+			// Stale stream durably finalized and orphan file reclaimed.
+			assertEquals(result.finalizedStreams, 1)
+			assertEquals(result.removedOrphanFiles, 1)
+			assertEquals(await Deno.stat(orphan).then(() => true).catch(() => false), false)
+		} finally {
+			resetChatStoreForTesting()
+			closeKv()
+			await Deno.remove(dir, { recursive: true })
+		}
+	},
+})
+
+Deno.test({
+	name: "runMaintenance keeps going when one reclamation step fails",
+	permissions: { env: true, ffi: true, read: true, write: true },
+	fn: async () => {
+		// No chat store initialized: the stream sweep and orphan reconcile paths
+		// must not prevent stats retention from running.
+		const { resetChatStoreForTesting } = await import("../store/chat.ts")
+		const { recordStat } = await import("../store/stats.ts")
+		const kv = await Deno.openKv(":memory:")
+		setKvForTesting(kv)
+		resetChatStoreForTesting()
+		try {
+			await recordStat("m", { requests: 1 }, "2020-01-01")
+			const result = await runMaintenance({ retentionDays: 30, orphanMinAgeMs: 0 })
+			assertLess(0, result.prunedDaily)
+			assertEquals(result.pruneDone, true)
+		} finally {
 			closeKv()
 		}
 	},

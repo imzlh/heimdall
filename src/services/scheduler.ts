@@ -6,7 +6,16 @@ import { getSettings, type Settings } from "../store/settings.ts"
 import { runChannelCheckin } from "../plugins/registry.ts"
 import { notifyCheckin } from "./notify.ts"
 import { log } from "../util/log.ts"
-import { CHECKIN_RETRY_DELAY_MS, CHECKIN_SWEEP_TIMEOUT_MS } from "../config/constants.ts"
+import { pruneOldStats } from "../store/stats.ts"
+import { reconcileOrphanAssetFiles, sweepStaleStreamingMessages } from "../store/chat.ts"
+import {
+	CHECKIN_RETRY_DELAY_MS,
+	CHECKIN_SWEEP_TIMEOUT_MS,
+	MAINTENANCE_INTERVAL_MS,
+	STATS_PRUNE_MAX_DELETES,
+	STATS_PRUNE_MAX_ROUNDS,
+	STATS_RETENTION_DAYS,
+} from "../config/constants.ts"
 
 /**
  * Daily check-in scheduler. Rather than a full cron parser (the legacy code
@@ -18,6 +27,77 @@ import { CHECKIN_RETRY_DELAY_MS, CHECKIN_SWEEP_TIMEOUT_MS } from "../config/cons
 const TICK_MS = 15_000
 export const CHECKIN_CONCURRENCY = 4
 let timer: ReturnType<typeof setInterval> | null = null
+let maintenanceTimer: ReturnType<typeof setInterval> | null = null
+
+export interface MaintenanceOptions {
+	retentionDays?: number
+	maxDeletes?: number
+	maxRounds?: number
+	/** Age gate for orphan asset files; defaults to the store's own gate. */
+	orphanMinAgeMs?: number
+}
+
+export interface MaintenanceResult {
+	prunedDaily: number
+	prunedModelDaily: number
+	pruneDone: boolean
+	finalizedStreams: number
+	removedOrphanFiles: number
+}
+
+/**
+ * One background maintenance pass: reclaim expired stats buckets, durably
+ * finalize abandoned `streaming` rows (the read path no longer writes), and
+ * delete asset files that have no DB row.
+ *
+ * Every step is independently best-effort: a failure is logged and the remaining
+ * steps still run, because these are pure reclamation and must never be able to
+ * wedge each other.
+ */
+export async function runMaintenance(
+	options: MaintenanceOptions = {},
+): Promise<MaintenanceResult> {
+	const retentionDays = options.retentionDays ?? STATS_RETENTION_DAYS
+	const maxDeletes = options.maxDeletes ?? STATS_PRUNE_MAX_DELETES
+	const maxRounds = options.maxRounds ?? STATS_PRUNE_MAX_ROUNDS
+	const result: MaintenanceResult = {
+		prunedDaily: 0,
+		prunedModelDaily: 0,
+		pruneDone: false,
+		finalizedStreams: 0,
+		removedOrphanFiles: 0,
+	}
+
+	// Stats retention. One pass is budget-capped, so loop until drained with a
+	// hard round cap to bound a large backlog.
+	try {
+		for (let round = 0; round < maxRounds; round++) {
+			const pass = await pruneOldStats(retentionDays, { maxDeletes })
+			result.prunedDaily += pass.deletedDaily
+			result.prunedModelDaily += pass.deletedModelDaily
+			result.pruneDone = pass.done
+			if (pass.done) break
+		}
+	} catch (err) {
+		log.warn("maintenance: stats prune failed", { error: String(err) })
+	}
+
+	try {
+		result.finalizedStreams = sweepStaleStreamingMessages().length
+	} catch (err) {
+		log.warn("maintenance: stale stream sweep failed", { error: String(err) })
+	}
+
+	try {
+		result.removedOrphanFiles = options.orphanMinAgeMs === undefined
+			? await reconcileOrphanAssetFiles()
+			: await reconcileOrphanAssetFiles(options.orphanMinAgeMs)
+	} catch (err) {
+		log.warn("maintenance: orphan asset reconcile failed", { error: String(err) })
+	}
+
+	return result
+}
 
 export interface RunCheckinOptions {
 	runCheckin?: typeof runChannelCheckin
@@ -27,7 +107,10 @@ export interface RunCheckinOptions {
 const checkinFlights = new Map<string, Promise<CheckinResult>>()
 
 function localDayKey(d: Date): string {
-	return `${d.getFullYear()}-${d.getMonth() + 1}-${d.getDate()}`
+	// Use UTC so channels are deduped by a consistent day boundary regardless of
+	// the server's local timezone. A machine moved between time zones or a
+	// deployment across regions will not double-fire or skip check-ins.
+	return `${d.getUTCFullYear()}-${d.getUTCMonth() + 1}-${d.getUTCDate()}`
 }
 
 function dispatchNotification(
@@ -344,6 +427,25 @@ export function startScheduler(): () => void {
 		void runner.tick().catch((err) => log.error(`scheduler tick failed: ${String(err)}`))
 	tick()
 	timer = setInterval(tick, TICK_MS)
+
+	// Maintenance runs on its own slower cadence and never blocks check-ins.
+	let maintenanceInflight = false
+	const maintenanceTick = () => {
+		if (maintenanceInflight) return
+		maintenanceInflight = true
+		void runMaintenance()
+			.then((r) => {
+				if (r.prunedDaily || r.prunedModelDaily || r.finalizedStreams || r.removedOrphanFiles) {
+					log.info("maintenance sweep complete", { ...r })
+				}
+			})
+			.catch((err) => log.warn("maintenance sweep failed", { error: String(err) }))
+			.finally(() => {
+				maintenanceInflight = false
+			})
+	}
+	maintenanceTimer = setInterval(maintenanceTick, MAINTENANCE_INTERVAL_MS)
+
 	log.info("scheduler started")
 	return stopScheduler
 }
@@ -352,5 +454,9 @@ export function stopScheduler(): void {
 	if (timer) {
 		clearInterval(timer)
 		timer = null
+	}
+	if (maintenanceTimer) {
+		clearInterval(maintenanceTimer)
+		maintenanceTimer = null
 	}
 }

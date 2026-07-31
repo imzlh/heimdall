@@ -86,6 +86,19 @@ export const MAX_CHAT_ASSETS_PER_MESSAGE = 8
 export const MAX_CHAT_TOTAL_ASSET_BYTES = 25 * 1024 * 1024
 /** Unsent uploads older than this are reclaimed on startup and later uploads. */
 export const CHAT_UNLINKED_ASSET_TTL_MS = 24 * 60 * 60_000
+
+// ---------------------------------------------------------------------------
+// Background maintenance (retention / reconciliation)
+// ---------------------------------------------------------------------------
+
+/** How often the maintenance sweep runs (stats retention, stale streams, orphan files). */
+export const MAINTENANCE_INTERVAL_MS = 6 * 60 * 60_000
+/** Daily stats/per-model buckets older than this many days are reclaimed. */
+export const STATS_RETENTION_DAYS = 90
+/** Upper bound on records removed by one maintenance pass, to keep it bounded. */
+export const STATS_PRUNE_MAX_DELETES = 1_000
+/** Maximum prune iterations per sweep, so a large backlog cannot spin forever. */
+export const STATS_PRUNE_MAX_ROUNDS = 20
 /** Maximum buffered body accepted by public inference endpoints. */
 export const MAX_PROXY_REQUEST_BYTES = 32 * 1024 * 1024
 /** Maximum provider/client model identifier length retained by the gateway. */

@@ -1,0 +1,20 @@
+# Git for Windows ships with core.autocrlf=true at the system level, so a fresh
+# clone there checks every file out with CRLF. `deno fmt` normalizes to LF, so
+# without this file `deno task verify` fails on a clean clone with every source
+# file reported as unformatted — a first-run failure that has nothing to do with
+# the code.
+#
+# Pin the working tree to LF regardless of the cloner's autocrlf setting.
+* text=auto eol=lf
+
+# Binary: never translate, never diff as text.
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.webp binary
+*.woff binary
+*.woff2 binary
+*.db binary
+*.sqlite3 binary

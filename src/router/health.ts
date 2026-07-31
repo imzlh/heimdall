@@ -45,6 +45,17 @@ export interface FailureInfo {
 /** Consecutive failures after which a channel is escalated to `dead`. */
 export const DEAD_ESCALATION_THRESHOLD = 8
 
+/**
+ * Floor for any cooldown produced by a failure transition.
+ *
+ * A cooldown that expires at (or before) the instant it is written is not a
+ * cooldown: `promoteExpired` immediately turns it into `uncertain`, so the
+ * channel that just failed is back in rotation on the very next selection. That
+ * turns a hard-failing upstream into a hot retry loop. Every failure therefore
+ * benches the channel for at least this long.
+ */
+export const MIN_COOLDOWN_MS = 1_000
+
 /** Classify an upstream failure into a cooldown kind + whether it is fatal. */
 export function classifyFailure(
 	info: FailureInfo,
@@ -198,16 +209,27 @@ export function healthAfterFailure(
 		cooldownUntil = undefined
 	} else {
 		status = "cooldown"
-		const fixed = channel.cooldownMs !== undefined && channel.cooldownMs >= 0
+		// A fixed cooldown of 0 (or a negative/garbage value) is NOT an operator
+		// asking for "no cooldown" — honoring it produced an already-expired
+		// cooldown and effectively removed backoff for that channel. Treat it as
+		// "unset" and fall back to the computed backoff, which is also what a
+		// channel without the override gets. Any positive fixed value is used
+		// verbatim: it is authoritative, so it is neither jittered nor capped.
+		const fixed = channel.cooldownMs !== undefined && Number.isFinite(channel.cooldownMs) &&
+				channel.cooldownMs > 0
 			? channel.cooldownMs
 			: undefined
-		const retryAfterMs = info.retryAfterMs !== undefined && Number.isFinite(info.retryAfterMs)
-			? Math.max(0, Math.min(info.retryAfterMs, MAX_BACKOFF_MS))
+		// Same reasoning for `Retry-After: 0`, which some upstreams send while
+		// still refusing traffic.
+		const retryAfterMs = info.retryAfterMs !== undefined &&
+				Number.isFinite(info.retryAfterMs) && info.retryAfterMs > 0
+			? Math.min(info.retryAfterMs, MAX_BACKOFF_MS)
 			: undefined
 		// Retry-After and operator-configured fixed cooldowns are authoritative;
 		// only the computed backoff gets jitter to avoid synchronized recovery.
 		const ms = retryAfterMs ??
-			(fixed !== undefined ? fixed : jitteredMs(backoffMs(baseCooldownMs(kind), failures), rng))
+			fixed ??
+			Math.max(MIN_COOLDOWN_MS, jitteredMs(backoffMs(baseCooldownMs(kind), failures), rng))
 		cooldownUntil = now + ms
 	}
 	return {
@@ -223,6 +245,31 @@ export function healthAfterFailure(
 	}
 }
 
+function deepEqual(a: unknown, b: unknown): boolean {
+	if (a === b) return true
+	if (a === null || b === null || a === undefined || b === undefined) return false
+	if (typeof a !== typeof b) return false
+	if (typeof a !== "object") return false
+	if (Array.isArray(a) !== Array.isArray(b)) return false
+	if (Array.isArray(a) && Array.isArray(b)) {
+		if (a.length !== b.length) return false
+		for (let i = 0; i < a.length; i++) {
+			if (!deepEqual(a[i], b[i])) return false
+		}
+		return true
+	}
+	const aObj = a as Record<string, unknown>
+	const bObj = b as Record<string, unknown>
+	const aKeys = Object.keys(aObj).sort()
+	const bKeys = Object.keys(bObj).sort()
+	if (aKeys.length !== bKeys.length) return false
+	for (let i = 0; i < aKeys.length; i++) {
+		if (aKeys[i] !== bKeys[i]) return false
+		if (!deepEqual(aObj[aKeys[i]], bObj[bKeys[i]])) return false
+	}
+	return true
+}
+
 async function updateHealth(
 	id: string,
 	transition: (prior: ChannelHealth) => ChannelHealth,
@@ -233,7 +280,7 @@ async function updateHealth(
 		const channelEntry = channel ? await kv.get<Channel>(KV_KEYS.channel(id)) : null
 		if (channel && channelEntry) {
 			if (!channelEntry.value) return initialHealth(id)
-			if (JSON.stringify(channelEntry.value) !== JSON.stringify(channel)) {
+			if (!deepEqual(channelEntry.value, channel)) {
 				return (await kv.get<ChannelHealth>(KV_KEYS.health(id))).value ?? initialHealth(id)
 			}
 		}
@@ -283,7 +330,7 @@ async function updateProtocolHealth(
 	for (let attempt = 0; attempt < 8; attempt++) {
 		const channelEntry = await kv.get<Channel>(KV_KEYS.channel(channel.id))
 		if (!channelEntry.value) return initialHealth(channel.id)
-		if (JSON.stringify(channelEntry.value) !== JSON.stringify(channel)) {
+		if (!deepEqual(channelEntry.value, channel)) {
 			return (await kv.get<ChannelHealth>(KV_KEYS.health(channel.id))).value ??
 				initialHealth(channel.id)
 		}
@@ -293,7 +340,12 @@ async function updateProtocolHealth(
 		])
 		const states = protocolEntries.map((entry, index) => {
 			const item = protocols[index]
-			const prior = entry.value ?? aggregateEntry.value ?? initialHealth(channel.id)
+			// Fall back to a FRESH record, never to the aggregate row. The
+			// aggregate is a projection of the *other* protocol until this row
+			// exists, so seeding from it imported a sibling's consecutiveFailures
+			// (and cooldown) into a protocol that had never failed — a healthy
+			// origin could start life pre-escalated toward `dead`.
+			const prior = entry.value ?? initialHealth(channel.id)
 			return item === protocol ? transition(prior) : prior
 		})
 		const next = states[protocols.indexOf(protocol)]

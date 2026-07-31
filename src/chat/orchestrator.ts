@@ -21,7 +21,7 @@ import {
 	recordInferenceGatewayFailure,
 	recordInferenceStart,
 } from "../proxy/stats-hooks.ts"
-import { fetchWithTimeout, readResponseBody } from "../util/http.ts"
+import { readResponseBody } from "../util/http.ts"
 import {
 	GENERATED_IMAGE_DOWNLOAD_TIMEOUT_MS,
 	MAX_CHAT_ASSET_BYTES,
@@ -108,7 +108,31 @@ async function partsFromInput(text: string, assetIds: string[] = []): Promise<Ch
 	return parts
 }
 
-async function toOpenAIContent(parts: ChatContentPart[]): Promise<OAIMessage["content"]> {
+/**
+ * Context-window trimming bounds. History is read as a bounded newest-first page
+ * and only the most recent turns keep inlined image bytes, so per-turn disk I/O
+ * and request size stay flat as a conversation grows instead of scaling with it.
+ */
+const MAX_HISTORY_MESSAGES = 40
+const MAX_HISTORY_TEXT_CHARS = 24_000
+/** Only the newest N usable turns may inline image bytes as data URLs. */
+const IMAGE_INLINE_RECENT_MESSAGES = 2
+/** Hard cap on inlined images per request, independent of how they are spread. */
+const MAX_INLINE_IMAGES = 4
+/** Stand-in for an image dropped from the inlining window. */
+const HISTORY_IMAGE_PLACEHOLDER = "[image]"
+
+interface ImageInlineBudget {
+	remaining: number
+	/** Bounded per-build memo so one asset referenced twice is read once. */
+	cache: Map<string, string>
+}
+
+async function toOpenAIContent(
+	parts: ChatContentPart[],
+	inline: boolean,
+	budget?: ImageInlineBudget,
+): Promise<OAIMessage["content"]> {
 	const out: Array<
 		{ type: "text"; text: string } | { type: "image_url"; image_url: { url: string } }
 	> = []
@@ -116,7 +140,16 @@ async function toOpenAIContent(parts: ChatContentPart[]): Promise<OAIMessage["co
 		if (part.type === "text") {
 			if (part.text) out.push({ type: "text", text: part.text })
 		} else if (part.type === "asset" && part.mime.startsWith("image/")) {
-			out.push({ type: "image_url", image_url: { url: await assetDataUrl(part.assetId) } })
+			if (!inline || !budget || budget.remaining <= 0) {
+				// Degrade instead of dropping so the turn keeps its shape for the model.
+				out.push({ type: "text", text: HISTORY_IMAGE_PLACEHOLDER })
+				continue
+			}
+			const cached = budget.cache.get(part.assetId)
+			if (cached === undefined) budget.remaining--
+			const url = cached ?? await assetDataUrl(part.assetId)
+			if (cached === undefined) budget.cache.set(part.assetId, url)
+			out.push({ type: "image_url", image_url: { url } })
 		}
 	}
 	if (out.length === 1 && out[0].type === "text") return out[0].text
@@ -134,18 +167,36 @@ function assistantAssetPlaceholder(parts: ChatContentPart[]): string {
 }
 
 async function buildOpenAIMessages(conversationId: string): Promise<OAIMessage[]> {
+	// Bounded read: the store returns the newest `limit` rows in ascending order,
+	// so an old conversation never pulls its whole history into memory.
 	// getChatConversationDetail finalizes stale streaming rows first.
-	const detail = getChatConversationDetail(conversationId)
+	const detail = getChatConversationDetail(conversationId, { limit: MAX_HISTORY_MESSAGES })
 	if (!detail) throw new Error("conversation not found")
 	const messages: OAIMessage[] = []
+	// The system prompt is trimming-exempt: it carries the run's instructions.
 	if (detail.systemPrompt.trim()) {
 		messages.push({ role: "system", content: detail.systemPrompt.trim() })
 	}
-	for (const msg of detail.messages) {
-		// After finalize-on-read, streaming should be rare; still skip true open streams
-		// (e.g. the in-flight assistant created after this snapshot) and hard errors.
-		if (msg.status === "streaming" || msg.status === "error") continue
-		if (msg.role === "system") continue
+	// After finalize-on-read, streaming should be rare; still skip true open streams
+	// (e.g. the in-flight assistant created after this snapshot) and hard errors.
+	const usable = detail.messages.filter((msg) =>
+		msg.status !== "streaming" && msg.status !== "error" && msg.role !== "system"
+	)
+	// Character budget, newest-first. The newest turn is always kept even if it
+	// alone exceeds the budget, otherwise the run would have no prompt at all.
+	let start = usable.length > 0 ? usable.length - 1 : 0
+	let chars = 0
+	for (let i = usable.length - 1; i >= 0; i--) {
+		const size = textOf(usable[i].content).length
+		if (i < usable.length - 1 && chars + size > MAX_HISTORY_TEXT_CHARS) break
+		chars += size
+		start = i
+	}
+	const window = usable.slice(start)
+	const budget: ImageInlineBudget = { remaining: MAX_INLINE_IMAGES, cache: new Map() }
+	// Newest turns keep real image bytes; earlier ones degrade to a text placeholder.
+	const inlineFrom = Math.max(0, window.length - IMAGE_INLINE_RECENT_MESSAGES)
+	for (const [index, msg] of window.entries()) {
 		if (msg.role === "assistant" && msg.content.some((p) => p.type === "asset")) {
 			const text = textOf(msg.content)
 			messages.push({
@@ -154,7 +205,7 @@ async function buildOpenAIMessages(conversationId: string): Promise<OAIMessage[]
 			})
 			continue
 		}
-		const content = await toOpenAIContent(msg.content)
+		const content = await toOpenAIContent(msg.content, index >= inlineFrom, budget)
 		if (content === "") continue
 		messages.push({ role: msg.role === "user" ? "user" : "assistant", content })
 	}
@@ -239,10 +290,16 @@ async function parseOpenAIStream(
 			}
 		}
 		if (signal?.aborted) throw new DOMException("Aborted", "AbortError")
-		const tail = decoder.decode()
-		if (tail) { for (const event of parser.push(tail)) await consume(event) }
-		const residual = parser.flush()
-		if (residual) await consume(residual)
+		// After `[DONE]` the stream is terminal: draining the decoder/parser tail
+		// here would append content the provider already declared finished.
+		if (!terminal) {
+			const tail = decoder.decode()
+			if (tail) { for (const event of parser.push(tail)) await consume(event) }
+			if (!terminal) {
+				const residual = parser.flush()
+				if (residual) await consume(residual)
+			}
+		}
 		if (signal?.aborted) throw new DOMException("Aborted", "AbortError")
 		return full
 	} finally {
@@ -456,14 +513,26 @@ export type GeneratedImageDnsResolver = (
 	type: "A" | "AAAA",
 ) => Promise<string[]>
 
-export async function validateGeneratedImageUrl(
+/** A URL whose host was validated together with the exact addresses we may connect to. */
+interface ValidatedImageTarget {
+	url: URL
+	/** Literal-IP hosts pin to themselves; hostnames pin to their validated A/AAAA records. */
+	addresses: string[]
+}
+
+/** Bound on how many resolved addresses we will attempt, to keep failures cheap. */
+const MAX_PINNED_ADDRESSES = 4
+
+async function resolveValidatedImageTarget(
 	raw: string,
-	resolveDns: GeneratedImageDnsResolver = (hostname, type) => Deno.resolveDns(hostname, type),
-): Promise<URL> {
+	resolveDns: GeneratedImageDnsResolver,
+): Promise<ValidatedImageTarget> {
 	if (!isSafeGeneratedImageUrl(raw)) throw new Error("generated image URL is not allowed")
 	const url = new URL(raw)
 	const host = url.hostname.replace(/^\[|\]$/g, "")
-	if (ipv4Bytes(host) || host.includes(":")) return url
+	// A literal IP is already its own pin: isSafeGeneratedImageUrl vetted it and
+	// there is no name resolution left that an attacker could flip.
+	if (ipv4Bytes(host) || host.includes(":")) return { url, addresses: [host] }
 	const lookups = await Promise.allSettled([
 		resolveDns(host, "A"),
 		resolveDns(host, "AAAA"),
@@ -473,19 +542,333 @@ export async function validateGeneratedImageUrl(
 	if (addresses.some(isForbiddenGeneratedImageAddress)) {
 		throw new Error("generated image host resolved to a disallowed address")
 	}
-	return url
+	return { url, addresses: addresses.slice(0, MAX_PINNED_ADDRESSES) }
+}
+
+export async function validateGeneratedImageUrl(
+	raw: string,
+	resolveDns: GeneratedImageDnsResolver = (hostname, type) => Deno.resolveDns(hostname, type),
+): Promise<URL> {
+	return (await resolveValidatedImageTarget(raw, resolveDns)).url
+}
+
+/**
+ * Minimal duplex surface we need from a TLS connection. Narrower than
+ * `Deno.TlsConn` so tests can inject a fake without a real socket.
+ */
+export interface PinnedConnection {
+	readable: ReadableStream<Uint8Array>
+	writable: WritableStream<Uint8Array>
+	remoteAddr: Deno.Addr
+	close(): void
+}
+
+/**
+ * Connects to `ip` while presenting `hostname` for SNI/certificate validation.
+ * This is the seam that makes IP pinning testable.
+ */
+export type PinnedTlsConnector = (
+	ip: string,
+	port: number,
+	hostname: string,
+) => Promise<PinnedConnection>
+
+/**
+ * Pin the connection to an already-validated IP.
+ *
+ * `fetch()` would perform its own DNS lookup, so the address we validated and the
+ * address we connect to could differ (DNS rebinding). Connecting the TCP socket
+ * directly to the validated IP and only then starting TLS with the original
+ * hostname keeps SNI and certificate verification fully intact — unlike rewriting
+ * the URL to the IP and overriding `Host`, which breaks certificate validation.
+ */
+const defaultPinnedTlsConnector: PinnedTlsConnector = async (ip, port, hostname) => {
+	const tcp = await Deno.connect({ hostname: ip, port, transport: "tcp" })
+	try {
+		return await Deno.startTls(tcp, { hostname, alpnProtocols: ["http/1.1"] })
+	} catch (err) {
+		try {
+			tcp.close()
+		} catch {
+			// startTls may already own and have closed the socket.
+		}
+		throw err
+	}
+}
+
+const MAX_PINNED_HEADER_BYTES = 64 * 1024
+
+function concatBytes(a: Uint8Array, b: Uint8Array): Uint8Array {
+	const out = new Uint8Array(a.length + b.length)
+	out.set(a, 0)
+	out.set(b, a.length)
+	return out
+}
+
+function indexOfDoubleCrlf(bytes: Uint8Array): number {
+	for (let i = 3; i < bytes.length; i++) {
+		if (bytes[i] === 10 && bytes[i - 1] === 13 && bytes[i - 2] === 10 && bytes[i - 3] === 13) {
+			return i + 1
+		}
+	}
+	return -1
+}
+
+/** Read one chunk, failing closed on the shared download deadline or caller abort. */
+async function readWithDeadline(
+	reader: ReadableStreamDefaultReader<Uint8Array>,
+	deadline: number,
+	signal?: AbortSignal,
+): Promise<Uint8Array | null> {
+	const remaining = deadline - Date.now()
+	if (remaining <= 0) throw new Error("generated image download timed out")
+	if (signal?.aborted) throw new DOMException("Aborted", "AbortError")
+	let timer: ReturnType<typeof setTimeout> | undefined
+	let onAbort: (() => void) | undefined
+	try {
+		const { done, value } = await Promise.race([
+			reader.read(),
+			new Promise<never>((_, reject) => {
+				timer = setTimeout(
+					() => reject(new Error("generated image download timed out")),
+					remaining,
+				)
+				if (!signal) return
+				onAbort = () => reject(new DOMException("Aborted", "AbortError"))
+				signal.addEventListener("abort", onAbort, { once: true })
+			}),
+		])
+		return done ? null : (value ?? new Uint8Array())
+	} finally {
+		if (timer) clearTimeout(timer)
+		if (onAbort) signal?.removeEventListener("abort", onAbort)
+	}
+}
+
+interface PinnedHead {
+	status: number
+	headers: Headers
+	rest: Uint8Array
+}
+
+async function readPinnedHead(
+	reader: ReadableStreamDefaultReader<Uint8Array>,
+	initial: Uint8Array,
+	deadline: number,
+	signal?: AbortSignal,
+): Promise<PinnedHead> {
+	let buffer = initial
+	let split = indexOfDoubleCrlf(buffer)
+	while (split < 0) {
+		if (buffer.length > MAX_PINNED_HEADER_BYTES) {
+			throw new Error("generated image response headers are too large")
+		}
+		const chunk = await readWithDeadline(reader, deadline, signal)
+		if (chunk === null) throw new Error("generated image response ended before headers")
+		buffer = concatBytes(buffer, chunk)
+		split = indexOfDoubleCrlf(buffer)
+	}
+	const head = new TextDecoder("latin1").decode(buffer.subarray(0, split))
+	const rest = buffer.subarray(split)
+	const lines = head.split("\r\n").filter((line) => line.length > 0)
+	const statusMatch = /^HTTP\/1\.[01] (\d{3})/.exec(lines[0] ?? "")
+	if (!statusMatch) throw new Error("generated image response has an invalid status line")
+	const headers = new Headers()
+	for (const line of lines.slice(1)) {
+		const idx = line.indexOf(":")
+		if (idx <= 0) continue
+		try {
+			headers.append(line.slice(0, idx).trim(), line.slice(idx + 1).trim())
+		} catch {
+			// Ignore individual header names/values the platform rejects.
+		}
+	}
+	return { status: Number(statusMatch[1]), headers, rest }
+}
+
+/** Body framing for `content-length` / read-until-EOF responses. */
+async function* identityBody(
+	reader: ReadableStreamDefaultReader<Uint8Array>,
+	initial: Uint8Array,
+	length: number | undefined,
+	deadline: number,
+	close: () => void,
+	signal?: AbortSignal,
+): AsyncGenerator<Uint8Array> {
+	try {
+		let sent = 0
+		if (initial.length > 0) {
+			const first = length === undefined ? initial : initial.subarray(0, length)
+			sent += first.length
+			if (first.length > 0) yield first
+		}
+		while (length === undefined || sent < length) {
+			const chunk = await readWithDeadline(reader, deadline, signal)
+			if (chunk === null) break
+			const slice = length === undefined ? chunk : chunk.subarray(0, length - sent)
+			sent += slice.length
+			if (slice.length > 0) yield slice
+		}
+	} finally {
+		close()
+	}
+}
+
+async function* chunkedBody(
+	reader: ReadableStreamDefaultReader<Uint8Array>,
+	initial: Uint8Array,
+	deadline: number,
+	close: () => void,
+	signal?: AbortSignal,
+): AsyncGenerator<Uint8Array> {
+	try {
+		let buffer = initial
+		const pull = async (): Promise<boolean> => {
+			const chunk = await readWithDeadline(reader, deadline, signal)
+			if (chunk === null) return false
+			buffer = concatBytes(buffer, chunk)
+			return true
+		}
+		while (true) {
+			let nl = buffer.indexOf(10)
+			while (nl < 0) {
+				if (buffer.length > MAX_PINNED_HEADER_BYTES) {
+					throw new Error("generated image chunk header is too large")
+				}
+				if (!(await pull())) throw new Error("generated image chunked body ended early")
+				nl = buffer.indexOf(10)
+			}
+			const sizeLine = new TextDecoder("latin1").decode(buffer.subarray(0, nl)).trim()
+			const hex = sizeLine.split(";", 1)[0].trim()
+			if (!/^[0-9a-fA-F]+$/.test(hex)) {
+				throw new Error("generated image chunked body has an invalid chunk size")
+			}
+			const size = Number.parseInt(hex, 16)
+			if (size > MAX_CHAT_ASSET_BYTES) {
+				throw new Error(`generated image exceeds ${MAX_CHAT_ASSET_BYTES} bytes`)
+			}
+			buffer = buffer.subarray(nl + 1)
+			if (size === 0) return
+			while (buffer.length < size + 2) {
+				if (!(await pull())) throw new Error("generated image chunked body ended early")
+			}
+			yield buffer.subarray(0, size)
+			buffer = buffer.subarray(size + 2)
+		}
+	} finally {
+		close()
+	}
+}
+
+/**
+ * Perform a single GET against a pinned IP and return it as a `Response`.
+ * Redirects are never followed here; the caller re-validates each hop.
+ */
+async function pinnedHttpsGet(
+	target: ValidatedImageTarget,
+	deadline: number,
+	connect: PinnedTlsConnector,
+	signal?: AbortSignal,
+): Promise<Response> {
+	const port = target.url.port ? Number(target.url.port) : 443
+	let lastError: unknown
+	for (const address of target.addresses) {
+		// Re-check immediately before connecting: the address set may have been
+		// carried across a redirect hop, and this is the value we actually dial.
+		if (isForbiddenGeneratedImageAddress(address)) {
+			lastError = new Error("generated image host resolved to a disallowed address")
+			continue
+		}
+		if (Date.now() >= deadline) throw new Error("generated image download timed out")
+		let conn: PinnedConnection
+		try {
+			conn = await connect(address, port, target.url.hostname)
+		} catch (err) {
+			if (isAbortError(err)) throw err
+			lastError = err
+			continue
+		}
+		let closed = false
+		const close = () => {
+			if (closed) return
+			closed = true
+			try {
+				conn.close()
+			} catch {
+				// Already closed by the peer or a failed handshake.
+			}
+		}
+		try {
+			// Defence in depth: if the platform reports the peer address, confirm the
+			// socket really landed on an allowed address before sending the request.
+			const remote = conn.remoteAddr
+			if (remote.transport === "tcp" || remote.transport === "udp") {
+				if (isForbiddenGeneratedImageAddress(remote.hostname)) {
+					throw new Error("generated image connection landed on a disallowed address")
+				}
+			}
+			const host = target.url.host
+			const path = `${target.url.pathname}${target.url.search}` || "/"
+			const request = `GET ${path} HTTP/1.1\r\nhost: ${host}\r\n` +
+				"accept: image/*\r\naccept-encoding: identity\r\nconnection: close\r\n\r\n"
+			const writer = conn.writable.getWriter()
+			try {
+				await writer.write(new TextEncoder().encode(request))
+			} finally {
+				writer.releaseLock()
+			}
+			const reader = conn.readable.getReader()
+			let head = await readPinnedHead(reader, new Uint8Array(), deadline, signal)
+			// Skip interim 1xx responses (e.g. 103 Early Hints).
+			while (head.status >= 100 && head.status < 200) {
+				head = await readPinnedHead(reader, head.rest, deadline, signal)
+			}
+			if (head.status < 200 || head.status > 599) {
+				throw new Error(`generated image response has an unsupported status ${head.status}`)
+			}
+			const encoding = (head.headers.get("content-encoding") ?? "identity").toLowerCase()
+			if (encoding !== "identity") {
+				throw new Error(`generated image response used unsupported encoding: ${encoding}`)
+			}
+			const chunked = (head.headers.get("transfer-encoding") ?? "").toLowerCase()
+				.split(",").map((token) => token.trim()).includes("chunked")
+			const declared = head.headers.get("content-length")
+			const length = declared !== null && /^\d+$/.test(declared) ? Number(declared) : undefined
+			const bodyless = head.status === 204 || head.status === 304
+			const body = bodyless ? null : ReadableStream.from(
+				chunked
+					? chunkedBody(reader, head.rest, deadline, close, signal)
+					: identityBody(reader, head.rest, length, deadline, close, signal),
+			)
+			if (bodyless) close()
+			return new Response(body, { status: head.status, headers: head.headers })
+		} catch (err) {
+			close()
+			throw err
+		}
+	}
+	throw lastError instanceof Error
+		? lastError
+		: new Error("generated image host could not be reached")
+}
+
+export interface GeneratedImageDownloadDeps {
+	resolveDns?: GeneratedImageDnsResolver
+	connect?: PinnedTlsConnector
 }
 
 async function downloadGeneratedImageUrl(
 	raw: string,
 	signal?: AbortSignal,
+	deps: GeneratedImageDownloadDeps = {},
 ): Promise<{ bytes: Uint8Array; mime: string; name: string }> {
-	const started = Date.now()
-	let url = await validateGeneratedImageUrl(raw)
+	const resolveDns = deps.resolveDns ??
+		((hostname, type) => Deno.resolveDns(hostname, type))
+	const connect = deps.connect ?? defaultPinnedTlsConnector
+	const deadline = Date.now() + GENERATED_IMAGE_DOWNLOAD_TIMEOUT_MS
+	let target = await resolveValidatedImageTarget(raw, resolveDns)
 	for (let redirects = 0;; redirects++) {
-		const remaining = GENERATED_IMAGE_DOWNLOAD_TIMEOUT_MS - (Date.now() - started)
-		if (remaining <= 0) throw new Error("generated image download timed out")
-		const res = await fetchWithTimeout(url.href, { signal, redirect: "manual" }, remaining)
+		const res = await pinnedHttpsGet(target, deadline, connect, signal)
 		if (REDIRECT_STATUSES.has(res.status)) {
 			await res.body?.cancel().catch(() => {})
 			const location = res.headers.get("location")
@@ -493,7 +876,7 @@ async function downloadGeneratedImageUrl(
 			if (redirects >= MAX_GENERATED_IMAGE_REDIRECTS) {
 				throw new Error("generated image URL redirected too many times")
 			}
-			url = await validateGeneratedImageUrl(new URL(location, url).href)
+			target = await resolveValidatedImageTarget(new URL(location, target.url).href, resolveDns)
 			continue
 		}
 		if (!res.ok) throw new Error(`failed to download generated image: HTTP ${res.status}`)
@@ -503,7 +886,7 @@ async function downloadGeneratedImageUrl(
 			await res.body?.cancel().catch(() => {})
 			throw new Error(`generated image has unsupported content type: ${mime}`)
 		}
-		const bodyRemaining = GENERATED_IMAGE_DOWNLOAD_TIMEOUT_MS - (Date.now() - started)
+		const bodyRemaining = deadline - Date.now()
 		if (bodyRemaining <= 0) throw new Error("generated image download timed out")
 		return {
 			bytes: await readResponseBody(res, MAX_CHAT_ASSET_BYTES, bodyRemaining, signal),
@@ -511,6 +894,15 @@ async function downloadGeneratedImageUrl(
 			name: mime === "image/jpeg" ? "generated.jpg" : `generated.${mime.slice(6)}`,
 		}
 	}
+}
+
+/** Test seam: exercises the full validate → pin → download path with fakes. */
+export function downloadGeneratedImageUrlForTesting(
+	raw: string,
+	deps: GeneratedImageDownloadDeps,
+	signal?: AbortSignal,
+): Promise<{ bytes: Uint8Array; mime: string; name: string }> {
+	return downloadGeneratedImageUrl(raw, signal, deps)
 }
 
 async function runImageGeneration(
@@ -594,8 +986,12 @@ export class ChatOrchestrator {
 		const mode = input.mode ?? "text"
 		const model = normalizeModelId(input.model)
 		if (!model) throw new Error("model is required and must be at most 512 characters")
-		const imageModel = input.imageModel === undefined ? model : normalizeModelId(input.imageModel)
-		if (!imageModel) throw new Error("imageModel must be at most 512 characters")
+		const requestedImageModel = input.imageModel === undefined
+			? undefined
+			: normalizeModelId(input.imageModel)
+		if (input.imageModel !== undefined && !requestedImageModel) {
+			throw new Error("imageModel must be at most 512 characters")
+		}
 		const text = input.text?.trim() ?? ""
 		if (!text && (!input.assetIds || input.assetIds.length === 0)) {
 			throw new Error("message is empty")
@@ -606,13 +1002,19 @@ export class ChatOrchestrator {
 		const userParts = await partsFromInput(text, input.assetIds)
 
 		let conversation = input.conversationId ? getChatConversationDetail(input.conversationId) : null
+		// One effective value drives both the run and what we persist, so the stored
+		// `imageModel` always reflects the model actually used. Falling back to the
+		// conversation's saved value keeps an explicit earlier choice from being lost
+		// when a client omits the field.
+		const imageModel = requestedImageModel ??
+			normalizeModelId(conversation?.imageModel) ?? model
 		if (!conversation) {
 			const conv = createChatConversation({
 				title: titleFrom(text),
 				model,
 				systemPrompt: input.systemPrompt,
 				mode,
-				imageModel: input.imageModel,
+				imageModel,
 			})
 			conversation = { ...conv, messages: [] }
 		} else {
@@ -620,7 +1022,7 @@ export class ChatOrchestrator {
 				model,
 				systemPrompt: input.systemPrompt ?? conversation.systemPrompt,
 				mode,
-				imageModel: input.imageModel ?? conversation.imageModel,
+				imageModel,
 				title: conversation.title === "新对话" ? titleFrom(text) : conversation.title,
 			})
 			conversation = getChatConversationDetail(conversation.id)!
@@ -635,6 +1037,9 @@ export class ChatOrchestrator {
 			assistantModel: mode === "image" ? imageModel : model,
 		})
 
+		// Terminal events are single-writer: once one is emitted, the catch below
+		// must not emit a second one (for example when `emit` itself throws).
+		let terminalEmitted = false
 		try {
 			await emit({ type: "message", message: user })
 			recordChatEvent(runId, "user_message", user)
@@ -651,8 +1056,10 @@ export class ChatOrchestrator {
 				: await runTextCompletion(conversation.id, assistant, model, emit, options, this.#forwarder)
 			finishChatRun(runId, "complete")
 			recordChatEvent(runId, "assistant_message", done)
+			terminalEmitted = true
 			await emit({ type: "done", runId, message: done })
 		} catch (err) {
+			if (terminalEmitted) throw err
 			if (isAbortError(err) || options.signal?.aborted) {
 				const current = getChatMessage(assistant.id)
 				const stopped = updateChatMessage(assistant.id, {
@@ -660,6 +1067,7 @@ export class ChatOrchestrator {
 					content: current?.content ?? [{ type: "text", text: "" }],
 				})
 				finishChatRun(runId, "complete")
+				terminalEmitted = true
 				await emit({ type: "stopped", runId, message: stopped ?? undefined })
 				return
 			}
@@ -669,6 +1077,7 @@ export class ChatOrchestrator {
 				content: [{ type: "error", message }],
 			})
 			finishChatRun(runId, "error", message)
+			terminalEmitted = true
 			await emit({ type: "error", runId, messageId: assistant.id, message })
 			if (failed) await emit({ type: "done", runId, message: failed })
 		}

@@ -10,8 +10,10 @@ import type { ForwardHooks } from "../proxy/forward.ts"
 import type { Usage } from "../types/stats.ts"
 import {
 	type ChatForwarder,
+	downloadGeneratedImageUrlForTesting,
 	isForbiddenGeneratedImageAddress,
 	isSafeGeneratedImageUrl,
+	type PinnedConnection,
 	validateGeneratedImageUrl,
 } from "./orchestrator.ts"
 import { setKvForTesting } from "../store/kv.ts"
@@ -160,6 +162,58 @@ function bodyJson(inbound: Parameters<ChatForwarder>[0]): Record<string, unknown
 	>
 }
 
+interface DialRecord {
+	ip: string
+	port: number
+	hostname: string
+}
+
+/** Byte-per-char encoding, so canned responses stay raw bytes (not UTF-8). */
+function latin1Bytes(text: string): Uint8Array {
+	return Uint8Array.from(text, (char) => char.charCodeAt(0) & 0xff)
+}
+
+/**
+ * Fake TLS connection that replays a canned HTTP/1.1 response and records the
+ * address it was dialed on, so tests can assert the *connected* IP.
+ */
+function fakePinnedConnection(
+	raw: string,
+	remoteHostname: string,
+): PinnedConnection & { written: string[]; closed: () => boolean } {
+	const written: string[] = []
+	let isClosed = false
+	return {
+		readable: new ReadableStream<Uint8Array>({
+			start(controller) {
+				controller.enqueue(latin1Bytes(raw))
+				controller.close()
+			},
+		}),
+		writable: new WritableStream<Uint8Array>({
+			write(chunk) {
+				written.push(new TextDecoder().decode(chunk))
+			},
+		}),
+		remoteAddr: { transport: "tcp", hostname: remoteHostname, port: 443 },
+		close() {
+			isClosed = true
+		},
+		written,
+		closed: () => isClosed,
+	}
+}
+
+function httpResponse(body: Uint8Array, headers: string[] = []): string {
+	const head = [
+		"HTTP/1.1 200 OK",
+		"content-type: image/png",
+		`content-length: ${body.length}`,
+		...headers,
+	].join("\r\n")
+	return `${head}\r\n\r\n${String.fromCharCode(...body)}`
+}
+
 Deno.test("generated image URLs reject obvious local-network targets", () => {
 	assertEquals(isSafeGeneratedImageUrl("https://cdn.example.com/image.png"), true)
 	assertEquals(isSafeGeneratedImageUrl("http://cdn.example.com/image.png"), false)
@@ -169,6 +223,40 @@ Deno.test("generated image URLs reject obvious local-network targets", () => {
 	assertEquals(isSafeGeneratedImageUrl("https://[::ffff:127.0.0.1]/image.png"), false)
 	assertEquals(isForbiddenGeneratedImageAddress("fc00::1"), true)
 	assertEquals(isForbiddenGeneratedImageAddress("2606:4700:4700::1111"), false)
+})
+
+Deno.test("generated image address filter rejects private, loopback and metadata ranges", () => {
+	for (
+		const address of [
+			"127.0.0.1",
+			"10.1.2.3",
+			"172.16.0.1",
+			"192.168.1.1",
+			"169.254.169.254", // cloud metadata
+			"100.64.0.1", // CGNAT
+			"0.0.0.0",
+			"224.0.0.1",
+			"::1",
+			"fc00::1",
+			"fe80::1",
+			"::ffff:169.254.169.254",
+			"2002::1", // 6to4
+			"not-an-ip",
+		]
+	) {
+		assertEquals(
+			isForbiddenGeneratedImageAddress(address),
+			true,
+			`${address} must be rejected`,
+		)
+	}
+	for (const address of ["203.0.114.5", "8.8.8.8", "2606:4700:4700::1111"]) {
+		assertEquals(
+			isForbiddenGeneratedImageAddress(address),
+			false,
+			`${address} must be allowed`,
+		)
+	}
 })
 
 Deno.test("generated image URL DNS validation rejects hostnames resolving to private IPs", async () => {
@@ -186,6 +274,474 @@ Deno.test("generated image URL DNS validation rejects hostnames resolving to pri
 		async (_hostname, type) => type === "A" ? ["203.1.2.3"] : [],
 	)
 	assertEquals(url.hostname, "cdn.example")
+})
+
+Deno.test("generated image download connects to the validated IP with hostname SNI", async () => {
+	const dials: DialRecord[] = []
+	const png = new Uint8Array([137, 80, 78, 71])
+	const result = await downloadGeneratedImageUrlForTesting("https://cdn.example/img.png", {
+		resolveDns: async (_hostname, type) => type === "A" ? ["203.1.2.3"] : [],
+		connect: async (ip, port, hostname) => {
+			dials.push({ ip, port, hostname })
+			return fakePinnedConnection(httpResponse(png), ip)
+		},
+	})
+	assertEquals(result.mime, "image/png")
+	assertEquals(Array.from(result.bytes), Array.from(png))
+	// Pinned to the validated address, but TLS/SNI still uses the real hostname
+	// so certificate verification is unaffected.
+	assertEquals(dials, [{ ip: "203.1.2.3", port: 443, hostname: "cdn.example" }])
+})
+
+Deno.test("generated image download never re-resolves DNS after validation (rebinding closed)", async () => {
+	// Attacker flips the record to cloud metadata right after validation. Because
+	// the connection is pinned to the validated IP, the second answer is never used.
+	let lookups = 0
+	const dials: string[] = []
+	const png = new Uint8Array([137, 80, 78, 71])
+	const result = await downloadGeneratedImageUrlForTesting("https://rebind.example/img.png", {
+		resolveDns: async (_hostname, type) => {
+			if (type !== "A") return []
+			lookups++
+			return lookups === 1 ? ["203.1.2.3"] : ["169.254.169.254"]
+		},
+		connect: async (ip) => {
+			dials.push(ip)
+			return fakePinnedConnection(httpResponse(png), ip)
+		},
+	})
+	assertEquals(result.mime, "image/png")
+	assertEquals(lookups, 1, "exactly one resolution; no second lookup to rebind")
+	assertEquals(dials, ["203.1.2.3"], "connected only to the validated address")
+})
+
+Deno.test("generated image download rejects a connection that lands on a private address", async () => {
+	// Defence in depth: even if the resolver is honest, a socket whose peer address
+	// is internal must not be read from.
+	await assertRejects(
+		() =>
+			downloadGeneratedImageUrlForTesting("https://cdn.example/img.png", {
+				resolveDns: async (_hostname, type) => type === "A" ? ["203.1.2.3"] : [],
+				connect: async () =>
+					fakePinnedConnection(httpResponse(new Uint8Array([1])), "169.254.169.254"),
+			}),
+		Error,
+		"disallowed address",
+	)
+})
+
+Deno.test("generated image download re-validates every redirect hop against pinned IPs", async () => {
+	const dials: string[] = []
+	await assertRejects(
+		() =>
+			downloadGeneratedImageUrlForTesting("https://cdn.example/img.png", {
+				resolveDns: async (hostname, type) => {
+					if (type !== "A") return []
+					return hostname === "cdn.example" ? ["203.1.2.3"] : ["10.0.0.5"]
+				},
+				connect: async (ip) => {
+					dials.push(ip)
+					return fakePinnedConnection(
+						"HTTP/1.1 302 Found\r\nlocation: https://internal.example/img.png\r\n" +
+							"content-length: 0\r\n\r\n",
+						ip,
+					)
+				},
+			}),
+		Error,
+		"disallowed address",
+	)
+	assertEquals(dials, ["203.1.2.3"], "redirect target was rejected before dialing")
+})
+
+Deno.test("generated image download rejects unsupported content types and encodings", async () => {
+	await assertRejects(
+		() =>
+			downloadGeneratedImageUrlForTesting("https://cdn.example/img.png", {
+				resolveDns: async (_h, type) => type === "A" ? ["203.1.2.3"] : [],
+				connect: async (ip) =>
+					fakePinnedConnection(
+						"HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: 2\r\n\r\nhi",
+						ip,
+					),
+			}),
+		Error,
+		"unsupported content type",
+	)
+	await assertRejects(
+		() =>
+			downloadGeneratedImageUrlForTesting("https://cdn.example/img.png", {
+				resolveDns: async (_h, type) => type === "A" ? ["203.1.2.3"] : [],
+				connect: async (ip) =>
+					fakePinnedConnection(
+						"HTTP/1.1 200 OK\r\ncontent-type: image/png\r\ncontent-encoding: gzip\r\n" +
+							"content-length: 2\r\n\r\nhi",
+						ip,
+					),
+			}),
+		Error,
+		"unsupported encoding",
+	)
+})
+
+Deno.test("generated image download decodes chunked bodies", async () => {
+	const result = await downloadGeneratedImageUrlForTesting("https://cdn.example/img.png", {
+		resolveDns: async (_h, type) => type === "A" ? ["203.1.2.3"] : [],
+		connect: async (ip) =>
+			fakePinnedConnection(
+				"HTTP/1.1 200 OK\r\ncontent-type: image/png\r\ntransfer-encoding: chunked\r\n\r\n" +
+					"2\r\n\x89P\r\n2\r\nNG\r\n0\r\n\r\n",
+				ip,
+			),
+	})
+	assertEquals(Array.from(result.bytes), [137, 80, 78, 71])
+})
+
+Deno.test("generated image download falls back to the next validated address", async () => {
+	const dials: string[] = []
+	const png = new Uint8Array([137, 80, 78, 71])
+	const result = await downloadGeneratedImageUrlForTesting("https://cdn.example/img.png", {
+		resolveDns: async (_h, type) => type === "A" ? ["203.1.2.3", "203.1.2.4"] : [],
+		connect: async (ip) => {
+			dials.push(ip)
+			if (ip === "203.1.2.3") throw new Error("connection refused")
+			return fakePinnedConnection(httpResponse(png), ip)
+		},
+	})
+	assertEquals(Array.from(result.bytes), Array.from(png))
+	assertEquals(dials, ["203.1.2.3", "203.1.2.4"])
+})
+
+Deno.test({
+	name: "buildOpenAIMessages: trims long history, keeps system prompt and newest turns",
+	permissions: { env: true, ffi: true, read: true, write: true },
+	fn: async () => {
+		const { ChatOrchestrator } = await import("./orchestrator.ts")
+		const { addChatMessage, createChatConversation } = await import("../store/chat.ts")
+		const { dir, kv } = await freshStore()
+		try {
+			const conv = createChatConversation({
+				model: "m",
+				systemPrompt: "stay terse",
+			})
+			// 120 prior turns: well past both the message-count window and the
+			// unbounded read this replaced.
+			for (let i = 0; i < 60; i++) {
+				addChatMessage({
+					conversationId: conv.id,
+					role: "user",
+					content: [{ type: "text", text: `q${i}` }],
+				})
+				addChatMessage({
+					conversationId: conv.id,
+					role: "assistant",
+					status: "complete",
+					content: [{ type: "text", text: `a${i}` }],
+				})
+			}
+
+			let captured: unknown
+			const orchestrator = new ChatOrchestrator(async (inbound) => {
+				captured = bodyJson(inbound)
+				return jsonResponse({ choices: [{ message: { content: "ok" } }] })
+			})
+			await orchestrator.send({ conversationId: conv.id, model: "m", text: "newest" }, () => {})
+
+			const messages = (captured as { messages: Array<{ role: string; content: unknown }> })
+				.messages
+			// Trimmed: nowhere near the full 121-message history.
+			assert(
+				messages.length < 60,
+				`history must be trimmed, got ${messages.length} messages`,
+			)
+			// System prompt survives trimming and stays first.
+			assertEquals(messages[0].role, "system")
+			assertEquals(messages[0].content, "stay terse")
+			assertEquals(messages.filter((m) => m.role === "system").length, 1)
+			// Newest user turn is always present.
+			assertEquals(messages.at(-1)?.content, "newest")
+			// Oldest turns were dropped, newest prior turns retained.
+			const texts = messages.map((m) => String(m.content))
+			assertEquals(texts.includes("q0"), false, "oldest turn must be dropped")
+			assertEquals(texts.includes("a59"), true, "newest prior turn must be kept")
+		} finally {
+			await cleanupStore(dir, kv)
+		}
+	},
+})
+
+Deno.test({
+	name: "buildOpenAIMessages: only recent images inline as data URLs, older degrade to text",
+	permissions: { env: true, ffi: true, read: true, write: true },
+	fn: async () => {
+		const { ChatOrchestrator } = await import("./orchestrator.ts")
+		const { addChatMessage, createChatAsset, createChatConversation } = await import(
+			"../store/chat.ts"
+		)
+		const { dir, kv } = await freshStore()
+		try {
+			const conv = createChatConversation({ model: "m" })
+			// Six historical user turns, each carrying an image.
+			for (let i = 0; i < 6; i++) {
+				const asset = await createChatAsset({
+					bytes: new Uint8Array([1, 2, 3, i]),
+					mime: "image/png",
+					name: `old${i}.png`,
+				})
+				addChatMessage({
+					conversationId: conv.id,
+					role: "user",
+					content: [
+						{ type: "text", text: `turn${i}` },
+						{
+							type: "asset",
+							assetId: asset.id,
+							kind: asset.kind,
+							mime: asset.mime,
+							name: asset.name,
+							url: asset.url,
+						},
+					],
+				})
+				addChatMessage({
+					conversationId: conv.id,
+					role: "assistant",
+					status: "complete",
+					content: [{ type: "text", text: `saw${i}` }],
+				})
+			}
+
+			let captured: unknown
+			const orchestrator = new ChatOrchestrator(async (inbound) => {
+				captured = bodyJson(inbound)
+				return jsonResponse({ choices: [{ message: { content: "ok" } }] })
+			})
+			await orchestrator.send({ conversationId: conv.id, model: "m", text: "latest" }, () => {})
+
+			const messages = (captured as {
+				messages: Array<{ role: string; content: unknown }>
+			}).messages
+			const serialized = JSON.stringify(messages)
+			const inlined = (serialized.match(/data:image\/png;base64,/g) ?? []).length
+			// Old images must not all be re-read and re-encoded every turn.
+			assert(
+				inlined <= 2,
+				`at most the recent window may inline images, got ${inlined}`,
+			)
+			// Degraded images keep a textual placeholder rather than vanishing.
+			assertStringIncludes(serialized, "[image]")
+			const placeholders = (serialized.match(/\[image\]/g) ?? []).length
+			assert(placeholders >= 4, `older images must degrade, got ${placeholders}`)
+			// Text of the degraded turns is preserved.
+			assertStringIncludes(serialized, "turn0")
+			assertEquals(messages.at(-1)?.content, "latest")
+		} finally {
+			await cleanupStore(dir, kv)
+		}
+	},
+})
+
+Deno.test({
+	name: "buildOpenAIMessages: the newest turn's image still inlines for vision requests",
+	permissions: { env: true, ffi: true, read: true, write: true },
+	fn: async () => {
+		const { ChatOrchestrator } = await import("./orchestrator.ts")
+		const { addChatMessage, createChatConversation } = await import("../store/chat.ts")
+		const { createChatAsset } = await import("../store/chat.ts")
+		const { dir, kv } = await freshStore()
+		try {
+			const conv = createChatConversation({ model: "m" })
+			for (let i = 0; i < 30; i++) {
+				addChatMessage({
+					conversationId: conv.id,
+					role: "user",
+					content: [{ type: "text", text: `filler${i}` }],
+				})
+			}
+			const asset = await createChatAsset({
+				bytes: new Uint8Array([9, 9, 9]),
+				mime: "image/png",
+				name: "new.png",
+			})
+			let captured: unknown
+			const orchestrator = new ChatOrchestrator(async (inbound) => {
+				captured = bodyJson(inbound)
+				return jsonResponse({ choices: [{ message: { content: "ok" } }] })
+			})
+			await orchestrator.send(
+				{ conversationId: conv.id, model: "m", text: "what is this", assetIds: [asset.id] },
+				() => {},
+			)
+			const messages = (captured as {
+				messages: Array<{ role: string; content: unknown }>
+			}).messages
+			const last = messages.at(-1)
+			assertExists(last)
+			const content = last.content as Array<{ type: string; image_url?: { url: string } }>
+			assert(
+				Array.isArray(content) &&
+					content.some((part) =>
+						part.type === "image_url" &&
+						part.image_url?.url.startsWith("data:image/png;base64,")
+					),
+				"the current turn's attachment must still be sent as a data URL",
+			)
+		} finally {
+			await cleanupStore(dir, kv)
+		}
+	},
+})
+
+Deno.test({
+	name: "sendChatMessage: persists the effective imageModel, not the raw input",
+	permissions: { env: true, ffi: true, read: true, write: true },
+	fn: async () => {
+		const { ChatOrchestrator } = await import("./orchestrator.ts")
+		const { getChatConversation } = await import("../store/chat.ts")
+		const { dir, kv } = await freshStore()
+		try {
+			const png = btoa(String.fromCharCode(...new Uint8Array([137, 80, 78, 71])))
+			let forwardedModel = ""
+			const orchestrator = new ChatOrchestrator(async (inbound) => {
+				forwardedModel = String(bodyJson(inbound).model ?? "")
+				return jsonResponse({ data: [{ b64_json: png }] })
+			})
+			const events: ChatServerEvent[] = []
+			// No imageModel override: the run falls back to `model`, and that same
+			// effective value must be what lands in the store.
+			await orchestrator.send(
+				{ model: "grok-4.5", mode: "image", text: "draw" },
+				(event) => {
+					events.push(event)
+				},
+			)
+			const conv = eventsOfType(events, "conversation")[0]?.conversation
+			assertExists(conv)
+			assertEquals(forwardedModel, "grok-4.5")
+			assertEquals(
+				getChatConversation(conv.id)?.imageModel,
+				"grok-4.5",
+				"stored imageModel must equal the model actually used",
+			)
+		} finally {
+			await cleanupStore(dir, kv)
+		}
+	},
+})
+
+Deno.test({
+	name: "sendChatMessage: an explicit imageModel is stored and reused on later turns",
+	permissions: { env: true, ffi: true, read: true, write: true },
+	fn: async () => {
+		const { ChatOrchestrator } = await import("./orchestrator.ts")
+		const { getChatConversation } = await import("../store/chat.ts")
+		const { dir, kv } = await freshStore()
+		try {
+			const png = btoa(String.fromCharCode(...new Uint8Array([137, 80, 78, 71])))
+			const forwarded: string[] = []
+			const orchestrator = new ChatOrchestrator(async (inbound) => {
+				forwarded.push(String(bodyJson(inbound).model ?? ""))
+				return jsonResponse({ data: [{ b64_json: png }] })
+			})
+			const events: ChatServerEvent[] = []
+			await orchestrator.send(
+				{ model: "text-m", mode: "image", imageModel: "dall-e-3", text: "draw" },
+				(event) => {
+					events.push(event)
+				},
+			)
+			const conv = eventsOfType(events, "conversation")[0]?.conversation
+			assertExists(conv)
+			assertEquals(forwarded[0], "dall-e-3")
+			assertEquals(getChatConversation(conv.id)?.imageModel, "dall-e-3")
+
+			// A later turn that omits imageModel must not silently lose the choice.
+			await orchestrator.send(
+				{ conversationId: conv.id, model: "text-m", mode: "image", text: "again" },
+				() => {},
+			)
+			assertEquals(forwarded[1], "dall-e-3")
+			assertEquals(getChatConversation(conv.id)?.imageModel, "dall-e-3")
+		} finally {
+			await cleanupStore(dir, kv)
+		}
+	},
+})
+
+Deno.test({
+	name: "sendChatMessage: content after [DONE] is ignored and the reader is released once",
+	permissions: { env: true, ffi: true, read: true, write: true },
+	fn: async () => {
+		const { ChatOrchestrator } = await import("./orchestrator.ts")
+		const { getChatConversationDetail } = await import("../store/chat.ts")
+		const { dir, kv } = await freshStore()
+		try {
+			let cancelCount = 0
+			// A trailing frame after [DONE], plus an unterminated residual frame.
+			const body = 'data: {"choices":[{"delta":{"content":"good"}}]}\n\n' +
+				"data: [DONE]\n\n" +
+				'data: {"choices":[{"delta":{"content":"AFTER"}}]}\n\n' +
+				'data: {"choices":[{"delta":{"content":"RESIDUAL"}}]}'
+			const stream = new ReadableStream<Uint8Array>({
+				start(controller) {
+					controller.enqueue(new TextEncoder().encode(body))
+					controller.close()
+				},
+				cancel() {
+					cancelCount++
+				},
+			})
+			const orchestrator = new ChatOrchestrator(async () =>
+				new Response(stream, { headers: { "content-type": "text/event-stream" } })
+			)
+			const events: ChatServerEvent[] = []
+			await orchestrator.send({ model: "m", text: "hi" }, (event) => {
+				events.push(event)
+			})
+
+			assertEquals(eventsOfType(events, "delta").map((e) => e.text), ["good"])
+			const conv = eventsOfType(events, "conversation")[0]?.conversation
+			assertExists(conv)
+			const stored = getChatConversationDetail(conv.id)?.messages[1]
+			assertEquals(stored?.content, [{ type: "text", text: "good" }])
+			// Exactly one terminal event, and no post-[DONE] leakage.
+			assertEquals(eventsOfType(events, "done").length, 1)
+			assertEquals(eventsOfType(events, "error").length, 0)
+			assertEquals(eventsOfType(events, "stopped").length, 0)
+			assert(cancelCount <= 1, `reader cancelled at most once, got ${cancelCount}`)
+		} finally {
+			await cleanupStore(dir, kv)
+		}
+	},
+})
+
+Deno.test({
+	name: "sendChatMessage: a throwing emit on done does not produce a second terminal event",
+	permissions: { env: true, ffi: true, read: true, write: true },
+	fn: async () => {
+		const { ChatOrchestrator } = await import("./orchestrator.ts")
+		const { dir, kv } = await freshStore()
+		try {
+			const orchestrator = new ChatOrchestrator(async () => sseResponse(["ok"]))
+			const seen: string[] = []
+			// A transport failure while delivering `done` must not be converted into
+			// a second terminal (`error`) event for the same run.
+			await assertRejects(
+				() =>
+					orchestrator.send({ model: "m", text: "hi" }, (event) => {
+						seen.push(event.type)
+						if (event.type === "done") throw new Error("socket closed")
+					}),
+				Error,
+				"socket closed",
+			)
+			assertEquals(seen.filter((type) => type === "done").length, 1)
+			assertEquals(seen.filter((type) => type === "error").length, 0)
+			assertEquals(seen.filter((type) => type === "stopped").length, 0)
+		} finally {
+			await cleanupStore(dir, kv)
+		}
+	},
 })
 
 Deno.test({

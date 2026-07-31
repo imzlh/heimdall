@@ -151,6 +151,135 @@ Deno.test({
 })
 
 Deno.test({
+	name: "plugin failures return a bounded, non-leaking 502 envelope",
+	permissions: { env: true, read: true, write: true },
+	fn: async () => {
+		const originalFetch = globalThis.fetch
+		const kv = await Deno.openKv(":memory:")
+		setKvForTesting(kv)
+		// An upstream error message that carries everything a 502 must not echo:
+		// the internal URL (with a token in the query), the channel's own secrets,
+		// and a huge body fragment.
+		const upstreamUrl = "https://internal-billing.corp.example:8443/v1/dashboard/billing"
+		const leakyMessage = [
+			`request to ${upstreamUrl}?access_token=leaked-query-token failed`,
+			"apiKey=channel-secret",
+			"cookie=session=stored-cookie-secret",
+			"body: " + "A".repeat(50_000),
+		].join(" ")
+		globalThis.fetch = (() => Promise.reject(new Error(leakyMessage))) as typeof fetch
+		await upsertChannel(
+			accountChannel("leaky-balance", "generic-checkin", {
+				checkin_url: "https://provider.example/checkin",
+				cookie: "session=stored-cookie-secret",
+				success_keyword: "success",
+				balance_url: "https://provider.example/account",
+				balance_path: "data.balance",
+			}),
+		)
+		try {
+			const response = await createPluginsApp().request("/channels/leaky-balance/balance", {
+				method: "POST",
+			})
+			assertEquals(response.status, 502)
+			const raw = await response.text()
+
+			// Bounded: the envelope is a fixed sentence plus a short ref, so a 50 KB
+			// upstream message cannot amplify the response.
+			assertLess(raw.length, 512)
+
+			const body = JSON.parse(raw)
+			assertEquals(body.error.type, "plugin_error")
+			assertEquals(body.error.message, "balance query failed; see the server log for details")
+			// A correlation id ties the response to the sanitized server log line.
+			assert(typeof body.error.ref === "string" && body.error.ref.length > 0)
+
+			// No upstream identity, no credentials, no body fragment.
+			for (
+				const leak of [
+					"internal-billing.corp.example",
+					"8443",
+					"/v1/dashboard/billing",
+					"leaked-query-token",
+					"channel-secret",
+					"stored-cookie-secret",
+					"AAAA",
+				]
+			) {
+				assertEquals(raw.includes(leak), false, leak)
+			}
+
+			// The admin-visible persisted error is sanitized and bounded too. It may
+			// still carry a bounded, credential-free body fragment: `lastError` is a
+			// debugging aid shown only to admins, unlike the 502 envelope.
+			const snapshot = await getBalanceSnapshot("leaky-balance")
+			const lastError = snapshot?.lastError ?? ""
+			assertLess(lastError.length, 300)
+			assertEquals(lastError.includes("leaked-query-token"), false)
+			assertEquals(lastError.includes("stored-cookie-secret"), false)
+			assertEquals(lastError.includes("channel-secret"), false)
+		} finally {
+			globalThis.fetch = originalFetch
+			kv.close()
+		}
+	},
+})
+
+Deno.test({
+	name: "manual check-in failures do not echo an unbounded plugin error",
+	permissions: { env: true, read: true, write: true },
+	fn: async () => {
+		const originalFetch = globalThis.fetch
+		const kv = await Deno.openKv(":memory:")
+		setKvForTesting(kv)
+		// The scheduler turns a thrown plugin error into an unsuccessful *result*
+		// carried by a 200 response, so that message is the real leak path.
+		const leakyMessage =
+			"POST https://provider.example/checkin?token=leaked-checkin-token failed " +
+			"cookie=session=checkin-cookie-secret body: " + "B".repeat(20_000)
+		globalThis.fetch = (() => Promise.reject(new Error(leakyMessage))) as typeof fetch
+		await upsertChannel({
+			...accountChannel("leaky-checkin", "generic-checkin", {
+				checkin_url: "https://provider.example/checkin",
+				checkin_method: "POST",
+				cookie: "session=checkin-cookie-secret",
+				success_keyword: "success",
+			}),
+			checkinEnabled: true,
+		})
+		try {
+			const response = await createPluginsApp().request("/channels/leaky-checkin/checkin", {
+				method: "POST",
+			})
+			const raw = await response.text()
+			// Bounded regardless of which shape the failure takes: the 20 KB upstream
+			// message cannot amplify the response.
+			assertLess(raw.length, 512)
+			// Credentials never survive, and the body fragment is truncated rather
+			// than echoed whole.
+			for (const leak of ["leaked-checkin-token", "checkin-cookie-secret"]) {
+				assertEquals(raw.includes(leak), false, leak)
+			}
+			assertEquals(raw.includes("B".repeat(300)), false)
+			if (response.status === 502) {
+				const body = JSON.parse(raw)
+				assertEquals(body.error.type, "plugin_error")
+				assertEquals(body.error.message, "check-in failed; see the server log for details")
+				assert(typeof body.error.ref === "string" && body.error.ref.length > 0)
+			} else {
+				assertEquals(response.status, 200)
+				const result = JSON.parse(raw).result
+				assertEquals(result.success, false)
+				assertLess(String(result.message).length, 300)
+			}
+		} finally {
+			globalThis.fetch = originalFetch
+			kv.close()
+		}
+	},
+})
+
+Deno.test({
 	name: "caller cancellation does not abort a shared manual check-in",
 	permissions: { env: true, read: true, write: true },
 	fn: async () => {

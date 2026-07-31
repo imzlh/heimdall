@@ -32,9 +32,15 @@ function settingsInputError(value: unknown): string | null {
 			(!Number.isInteger(value.email.port) || Number(value.email.port) < 1 ||
 				Number(value.email.port) > 65_535)
 		) return "email.port must be an integer between 1 and 65535"
-		if (value.email.secure !== undefined && typeof value.email.secure !== "boolean") {
+		if (
+			value.email.secure !== undefined && typeof value.email.secure !== "boolean"
+		) {
 			return "email.secure must be a boolean"
 		}
+		if (
+			value.email.allowSelfSigned !== undefined &&
+			typeof value.email.allowSelfSigned !== "boolean"
+		) return "email.allowSelfSigned must be a boolean"
 		if (
 			value.email.to !== undefined &&
 			(!Array.isArray(value.email.to) || value.email.to.some((entry) => typeof entry !== "string"))
@@ -45,6 +51,57 @@ function settingsInputError(value: unknown): string | null {
 		(!Number.isInteger(value.defaultCooldownMs) || Number(value.defaultCooldownMs) < 0)
 	) return "defaultCooldownMs must be a non-negative integer"
 	return null
+}
+
+/**
+ * Explicit write whitelist. `updateSettings` merges its patch straight into the
+ * stored KV record (`{...current, ...patch}`), so casting the request body to
+ * `Partial<Settings>` let any unknown key be persisted forever — unbounded
+ * attacker-chosen keys growing a single KV value, and future real setting names
+ * silently pre-seeded with junk. Unknown keys are dropped rather than rejected so
+ * an older/newer UI build can keep saving the fields it does know about.
+ */
+const SETTINGS_KEYS = [
+	"proxyApiKey",
+	"defaultCooldownMs",
+	"email",
+	"checkinSchedulerEnabled",
+	"checkinHour",
+	"rateLimitPerMin",
+	"logMaxMb",
+] as const satisfies ReadonlyArray<keyof Settings>
+
+type EmailSettings = NonNullable<Settings["email"]>
+
+const EMAIL_KEYS = [
+	"enabled",
+	"host",
+	"port",
+	"secure",
+	"user",
+	"pass",
+	"from",
+	"to",
+	"allowSelfSigned",
+] as const satisfies ReadonlyArray<keyof EmailSettings>
+
+function pickEmail(value: Record<string, unknown>): EmailSettings {
+	const out: Record<string, unknown> = {}
+	for (const key of EMAIL_KEYS) {
+		if (Object.hasOwn(value, key)) out[key] = value[key]
+	}
+	return out as EmailSettings
+}
+
+/** Copy only known settings keys out of an already-validated request body. */
+function pickSettings(raw: Record<string, unknown>): Partial<Settings> {
+	const patch: Record<string, unknown> = {}
+	for (const key of SETTINGS_KEYS) {
+		if (!Object.hasOwn(raw, key)) continue
+		const value = raw[key]
+		patch[key] = key === "email" && isRecord(value) ? pickEmail(value) : value
+	}
+	return patch as Partial<Settings>
 }
 
 function invalidInteger(
@@ -90,7 +147,8 @@ export function createSettingsApp(): Hono {
 		if (inputError) {
 			return c.json({ error: { message: inputError, type: "invalid_request_error" } }, 400)
 		}
-		const patch = raw as Partial<Settings>
+		// Unknown keys are dropped here, before anything reaches the store.
+		const patch = pickSettings(raw as Record<string, unknown>)
 		for (
 			const error of [
 				invalidInteger(patch, "checkinHour", 0, 23),

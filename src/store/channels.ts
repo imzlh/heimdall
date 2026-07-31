@@ -91,11 +91,24 @@ export async function getHealth(id: string): Promise<ChannelHealth | null> {
 	return res.value
 }
 
+/**
+ * Aggregate (channel-level) health rows, keyed by channel id.
+ *
+ * The KV key is the authoritative channel id — NOT `value.channelId`. Keying
+ * the map by the stored field let a record whose payload disagreed with its own
+ * key (a bad write, or a migration that shifted rows) silently masquerade as a
+ * different channel, so one channel's status could be attributed to another.
+ * `listCheckinStates` / `listBalanceSnapshots` already trust the key; this
+ * matches them, and repairs `channelId` on the way out so downstream consumers
+ * never see a self-inconsistent record.
+ */
 export async function listHealth(): Promise<Map<string, ChannelHealth>> {
 	const map = new Map<string, ChannelHealth>()
 	for await (const entry of getKv().list<ChannelHealth>({ prefix: KV_KEYS.healthPrefix() })) {
 		if (entry.key.length !== 2) continue
-		map.set(entry.value.channelId, entry.value)
+		const channelId = String(entry.key[1] ?? "")
+		if (!channelId) continue
+		map.set(channelId, { ...entry.value, channelId })
 	}
 	return map
 }

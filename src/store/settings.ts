@@ -19,6 +19,8 @@ export interface Settings {
 		pass?: string
 		from?: string
 		to?: string[]
+		/** Allow self-signed SMTP certificates (default: false). */
+		allowSelfSigned?: boolean
 	}
 	/** Whether the background check-in scheduler runs. */
 	checkinSchedulerEnabled?: boolean

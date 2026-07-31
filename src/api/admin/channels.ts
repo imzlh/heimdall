@@ -22,7 +22,13 @@ import {
 } from "../../core/probe/save.ts"
 import { probeChannel } from "../../core/probe/capability.ts"
 import { probeOne } from "../../router/probe.ts"
-import { SECRET_MASK, serializeChannel } from "./serialize.ts"
+import {
+	isPluginSecretKey,
+	isPluginUrlKey,
+	redactPluginExtra,
+	SECRET_MASK,
+	serializeChannel,
+} from "./serialize.ts"
 import { log } from "../../util/log.ts"
 import { invalidateModelCatalog } from "../../core/models/discovery.ts"
 import { getPlugin } from "../../plugins/registry.ts"
@@ -174,11 +180,80 @@ function changedUpstreamOrigin(existing: Channel, input: ChannelInput): boolean 
 	return false
 }
 
-const PLUGIN_SECRET_KEY_RE = /(?:password|passwd|pass|secret|token|cookie|api[_-]?key)/i
-const PLUGIN_URL_KEY_RE = /(?:^|[_-])(?:url|uri|endpoint)(?:$|[_-])/i
+/**
+ * Private/loopback/link-local target detection for probe responses.
+ *
+ * DESIGN NOTE (SSRF): `/probe` fetches an admin-supplied `baseUrl`, which is a
+ * genuine SSRF primitive — but it is also the product's primary use case. Many
+ * deployments point the gateway at a LAN vLLM/Ollama/LM Studio box, so hard
+ * blocking private ranges would break normal operation. `baseUrlError` already
+ * constrains the surface to http(s) with no embedded credentials and no query
+ * string, and the route sits behind admin auth, so the residual risk is an
+ * authenticated admin scanning their own network.
+ *
+ * Chosen trade-off: allow the request, but label it. The probe response carries
+ * a `warnings` entry and the attempt is logged, so an internal target is visible
+ * in the UI and auditable afterwards instead of happening silently. This is
+ * detection-by-address only; a public hostname that resolves to a private IP is
+ * not caught (resolving here would add a DNS side channel and a TOCTOU gap
+ * against the actual fetch).
+ */
+const PRIVATE_HOST_SUFFIXES = [".local", ".internal", ".localdomain", ".home.arpa"]
 
-function normalizedPluginKey(key: string): string {
-	return key.replace(/([a-z])([A-Z])/g, "$1_$2")
+function isPrivateIpv4(host: string): boolean {
+	const parts = host.split(".")
+	if (parts.length !== 4) return false
+	const octets = parts.map((part) => (/^\d{1,3}$/.test(part) ? Number(part) : -1))
+	if (octets.some((octet) => octet < 0 || octet > 255)) return false
+	const [a, b] = octets
+	return a === 10 || a === 127 || a === 0 ||
+		(a === 172 && b >= 16 && b <= 31) ||
+		(a === 192 && b === 168) ||
+		(a === 169 && b === 254) ||
+		(a === 100 && b >= 64 && b <= 127) ||
+		(a === 192 && b === 0) ||
+		a >= 224
+}
+
+function isPrivateIpv6(host: string): boolean {
+	const raw = host.replace(/^\[|\]$/g, "").toLowerCase()
+	if (raw === "::1" || raw === "::") return true
+	// IPv4-mapped/compatible forms such as ::ffff:10.0.0.1 delegate to the v4 rules.
+	const mapped = /^::(?:ffff:)?(\d{1,3}(?:\.\d{1,3}){3})$/.exec(raw)
+	if (mapped) return isPrivateIpv4(mapped[1])
+	// fc00::/7 unique-local, fe80::/10 link-local.
+	return /^f[cd][0-9a-f]{0,2}:/.test(raw) || /^fe[89ab][0-9a-f]?:/.test(raw)
+}
+
+function isPrivateHost(hostname: string): boolean {
+	const host = hostname.toLowerCase()
+	if (host === "localhost" || host === "localhost.") return true
+	if (PRIVATE_HOST_SUFFIXES.some((suffix) => host.endsWith(suffix))) return true
+	if (host.includes(":") || host.startsWith("[")) return isPrivateIpv6(host)
+	// A bare single-label name is resolved by internal DNS/hosts by definition.
+	if (!host.includes(".")) return true
+	return isPrivateIpv4(host)
+}
+
+/** Human-readable notes about internal probe targets, empty when all public. */
+function privateTargetWarnings(compat: ChannelCompat | undefined): string[] {
+	const warnings: string[] = []
+	for (const protocol of ["openai", "anthropic"] as const) {
+		const raw = compat?.[protocol]?.baseUrl?.trim()
+		if (!raw) continue
+		let host: string
+		try {
+			host = new URL(raw).hostname
+		} catch {
+			continue
+		}
+		if (!isPrivateHost(host)) continue
+		warnings.push(
+			`${protocol} baseUrl targets a private or loopback address (${host}); ` +
+				"this is allowed for LAN upstreams but the gateway is reaching inside your network",
+		)
+	}
+	return warnings
 }
 
 function pluginBaseUrl(channel: Channel): string | undefined {
@@ -204,11 +279,11 @@ function pluginCredentialTargetsChanged(existing: Channel, next: Channel): boole
 	const nextExtra = next.pluginExtra ?? {}
 	const urlKeys = new Set(
 		(plugin?.fields ?? [])
-			.filter((field) => PLUGIN_URL_KEY_RE.test(normalizedPluginKey(field.key)))
+			.filter((field) => isPluginUrlKey(field.key))
 			.map((field) => field.key),
 	)
 	for (const key of [...Object.keys(priorExtra), ...Object.keys(nextExtra)]) {
-		if (PLUGIN_URL_KEY_RE.test(normalizedPluginKey(key))) urlKeys.add(key)
+		if (isPluginUrlKey(key)) urlKeys.add(key)
 	}
 
 	const priorBase = pluginBaseUrl(existing)
@@ -238,7 +313,7 @@ function pluginCredentialError(
 		(plugin?.fields ?? []).filter((field) => field.type === "password").map((field) => field.key),
 	)
 	for (const key of Object.keys(existing.pluginExtra ?? {})) {
-		if (PLUGIN_SECRET_KEY_RE.test(normalizedPluginKey(key))) secretKeys.add(key)
+		if (isPluginSecretKey(key)) secretKeys.add(key)
 	}
 	const staleSecrets = [...secretKeys].filter((key) => {
 		const stored = existing.pluginExtra?.[key]
@@ -278,22 +353,86 @@ function pluginInputChanged(input: ChannelInput): boolean {
 		input.checkinEnabled !== undefined
 }
 
-/** Merge user input over an existing channel (or defaults for a new one). */
-function buildChannel(input: ChannelInput, existing: Channel | null): Channel {
-	const now = new Date().toISOString()
+/**
+ * Resolve which plugin the merged channel will use, and whether that is still
+ * the plugin whose stored `pluginExtra` may be reused.
+ */
+function resolvePluginTarget(
+	input: ChannelInput,
+	existing: Channel | null,
+): { pluginId: string | undefined; samePlugin: boolean } {
 	const pluginId = input.pluginId === undefined
 		? existing?.pluginId
 		: input.pluginId.trim() || undefined
-	const samePlugin = pluginId !== undefined && pluginId === existing?.pluginId
+	return { pluginId, samePlugin: pluginId !== undefined && pluginId === existing?.pluginId }
+}
+
+/**
+ * Reverse display redaction on write. `serializeChannel` now masks more than a
+ * bare `SECRET_MASK` (secret-shaped keys, every value of an unknown plugin, and
+ * credential parts inside URLs), and the admin UI submits the form it was given
+ * back verbatim. A submitted value that is identical to what the admin was shown
+ * therefore means "unchanged" and must resolve to the stored value; otherwise
+ * saving a channel would overwrite real credentials with bullets.
+ *
+ * Resolution is deliberately all-or-nothing per field. A value that still carries
+ * a mask but does *not* match what was displayed (e.g. the admin edited the path
+ * of `https://host/daily?token=••••••••`) is reported unresolved so the request
+ * can be rejected: splicing a stored token onto an admin-edited URL would let a
+ * masked secret follow a changed target, and persisting the bullets verbatim
+ * would silently destroy the credential.
+ */
+type ResolvedExtraValue = { resolved: true; value: unknown } | { resolved: false }
+
+function resolvePluginExtraValue(
+	key: string,
+	value: unknown,
+	shown: Record<string, unknown>,
+	stored: Record<string, unknown> | undefined,
+): ResolvedExtraValue {
+	// The bare mask keeps its long-standing meaning: preserve the stored value.
+	if (value === SECRET_MASK) return { resolved: true, value: stored?.[key] }
+	if (typeof value !== "string" || !value.includes(SECRET_MASK)) {
+		return { resolved: true, value }
+	}
+	return shown[key] === value ? { resolved: true, value: stored?.[key] } : { resolved: false }
+}
+
+/**
+ * Masked values that could not be mapped back to a stored credential. Returning
+ * 400 keeps this fail-closed: the alternatives are persisting bullets as if they
+ * were the real secret, or letting a stored secret follow an edited URL.
+ */
+function maskedPluginValueError(input: ChannelInput, existing: Channel | null): string | null {
+	if (input.pluginExtra === undefined) return null
+	const { pluginId, samePlugin } = resolvePluginTarget(input, existing)
+	if (!pluginId) return null
+	const stored = samePlugin ? existing?.pluginExtra : undefined
+	const shown = stored ? redactPluginExtra(stored, getPlugin(pluginId)?.fields) : {}
+	const unresolved = Object.entries(input.pluginExtra)
+		.filter(([key, value]) => !resolvePluginExtraValue(key, value, shown, stored).resolved)
+		.map(([key]) => `pluginExtra.${key}`)
+	if (unresolved.length === 0) return null
+	return `${unresolved.join(", ")} still contains the redaction mask; submit the real value again`
+}
+
+/** Merge user input over an existing channel (or defaults for a new one). */
+function buildChannel(input: ChannelInput, existing: Channel | null): Channel {
+	const now = new Date().toISOString()
+	const { pluginId, samePlugin } = resolvePluginTarget(input, existing)
+	const storedExtra = samePlugin ? existing?.pluginExtra : undefined
+	const shownExtra = storedExtra ? redactPluginExtra(storedExtra, getPlugin(pluginId)?.fields) : {}
 	const pluginExtra = !pluginId
 		? undefined
 		: input.pluginExtra === undefined
-		? samePlugin ? existing?.pluginExtra : undefined
+		? storedExtra
 		: Object.fromEntries(
-			Object.entries(input.pluginExtra).map(([key, value]) => [
-				key,
-				value === SECRET_MASK ? (samePlugin ? existing?.pluginExtra?.[key] : undefined) : value,
-			]),
+			Object.entries(input.pluginExtra).map(([key, value]) => {
+				const resolved = resolvePluginExtraValue(key, value, shownExtra, storedExtra)
+				// Handlers reject unresolved masks before saving; keeping the stored
+				// value here guarantees bullets can never be persisted even so.
+				return [key, resolved.resolved ? resolved.value : storedExtra?.[key]]
+			}),
 		)
 	return {
 		id: existing?.id ?? newId(),
@@ -376,6 +515,10 @@ export function createChannelsApp(): Hono {
 		if (input.id && !existing) {
 			return c.json({ error: { message: "channel not found", type: "not_found" } }, 404)
 		}
+		const maskedError = maskedPluginValueError(input, existing)
+		if (maskedError) {
+			return c.json({ error: { message: maskedError, type: "invalid_request_error" } }, 400)
+		}
 		if (
 			existing?.apiKey && changedUpstreamOrigin(existing, input) &&
 			(!input.apiKey || input.apiKey === SECRET_MASK)
@@ -412,8 +555,15 @@ export function createChannelsApp(): Hono {
 				400,
 			)
 		}
+		const warnings = privateTargetWarnings(channel.compat)
+		if (warnings.length > 0) {
+			log.info("probing a private upstream target", {
+				channelId: channel.id,
+				warnings: warnings.length,
+			})
+		}
 		const capabilities = await probeChannel(channel, { signal: c.req.raw.signal })
-		return c.json({ capabilities })
+		return c.json(warnings.length > 0 ? { capabilities, warnings } : { capabilities })
 	})
 
 	app.get("/:id", async (c) => {
@@ -452,6 +602,10 @@ export function createChannelsApp(): Hono {
 		const urlError = baseUrlError(input.compat)
 		if (urlError) {
 			return c.json({ error: { message: urlError, type: "invalid_request_error" } }, 400)
+		}
+		const maskedError = maskedPluginValueError(input, null)
+		if (maskedError) {
+			return c.json({ error: { message: maskedError, type: "invalid_request_error" } }, 400)
 		}
 		const channel = buildChannel(input, null)
 		const transportError = channelTransportConfigError(channel)
@@ -513,6 +667,10 @@ export function createChannelsApp(): Hono {
 			}, 400)
 		}
 		const channel = buildChannel(input, existing)
+		const maskedError = maskedPluginValueError(input, existing)
+		if (maskedError) {
+			return c.json({ error: { message: maskedError, type: "invalid_request_error" } }, 400)
+		}
 		const credentialError = pluginCredentialError(existing, input, channel)
 		if (credentialError) {
 			return c.json({

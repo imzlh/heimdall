@@ -1,6 +1,6 @@
 import { assert, assertEquals, assertNotEquals } from "@std/assert"
 import { createSettingsApp } from "./settings.ts"
-import { closeKv, setKvForTesting } from "../../store/kv.ts"
+import { closeKv, KV_KEYS, setKvForTesting } from "../../store/kv.ts"
 import { getSettings, updateSettings } from "../../store/settings.ts"
 
 Deno.test({
@@ -47,6 +47,98 @@ Deno.test({
 			assertNotEquals(regenerated.proxyApiKey, "sk-old")
 			assertEquals(regenerated.settings.proxyApiKey, "••••••••")
 			assertEquals((await getSettings()).proxyApiKey, regenerated.proxyApiKey)
+		} finally {
+			closeKv()
+		}
+	},
+})
+
+Deno.test({
+	name: "settings PUT ignores unknown keys instead of persisting them",
+	permissions: { env: true, read: true, write: true },
+	fn: async () => {
+		const kv = await Deno.openKv(":memory:")
+		setKvForTesting(kv)
+		try {
+			const app = createSettingsApp()
+			const response = await app.request("/", {
+				method: "PUT",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({
+					// Known keys are applied…
+					checkinHour: 5,
+					rateLimitPerMin: 42,
+					// …while unknown keys must never reach the store. `updateSettings`
+					// merges its patch into one KV record, so anything accepted here
+					// would be persisted forever.
+					attackerKey: "junk",
+					__proto__: { polluted: true },
+					constructor: "nope",
+					isAdmin: true,
+					nested: { a: [1, 2, 3] },
+					proxyApiKeyLookalike: "sk-should-not-persist",
+				}),
+			})
+			assertEquals(response.status, 200)
+
+			const stored = await getSettings()
+			assertEquals(stored.checkinHour, 5)
+			assertEquals(stored.rateLimitPerMin, 42)
+			for (
+				const key of [
+					"attackerKey",
+					"polluted",
+					"isAdmin",
+					"nested",
+					"proxyApiKeyLookalike",
+				]
+			) {
+				assertEquals(Object.hasOwn(stored, key), false, key)
+			}
+			// The raw KV record itself is clean, not just the typed view.
+			const rawRecord = await kv.get<Record<string, unknown>>(KV_KEYS.settings())
+			assertEquals(Object.hasOwn(rawRecord.value ?? {}, "attackerKey"), false)
+			assertEquals(JSON.stringify(rawRecord.value).includes("sk-should-not-persist"), false)
+			// Nothing was polluted on the prototype chain either.
+			assertEquals(({} as Record<string, unknown>).polluted, undefined)
+
+			// The response echoes only known settings.
+			const body = await response.json()
+			assertEquals(Object.hasOwn(body.settings, "attackerKey"), false)
+		} finally {
+			closeKv()
+		}
+	},
+})
+
+Deno.test({
+	name: "settings PUT keeps unknown keys out of the nested email object",
+	permissions: { env: true, read: true, write: true },
+	fn: async () => {
+		const kv = await Deno.openKv(":memory:")
+		setKvForTesting(kv)
+		try {
+			const response = await createSettingsApp().request("/", {
+				method: "PUT",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({
+					email: {
+						enabled: true,
+						host: "smtp.example.com",
+						port: 587,
+						user: "u@example.com",
+						pass: "smtp-secret",
+						allowSelfSigned: true,
+						smuggled: "junk-value",
+					},
+				}),
+			})
+			assertEquals(response.status, 200)
+			const stored = await getSettings()
+			assertEquals(stored.email?.host, "smtp.example.com")
+			assertEquals(stored.email?.allowSelfSigned, true)
+			assertEquals(stored.email?.pass, "smtp-secret")
+			assertEquals(Object.hasOwn(stored.email ?? {}, "smuggled"), false)
 		} finally {
 			closeKv()
 		}

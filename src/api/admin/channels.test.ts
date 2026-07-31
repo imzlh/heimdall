@@ -642,3 +642,156 @@ Deno.test({
 		}
 	},
 })
+
+Deno.test({
+	name: "resubmitting a redacted channel form preserves stored plugin credentials",
+	permissions: { env: true, read: true, write: true },
+	fn: async () => {
+		const originalFetch = globalThis.fetch
+		const kv = await Deno.openKv(":memory:")
+		setKvForTesting(kv)
+		globalThis.fetch = mockProbeFetch as typeof fetch
+		try {
+			// The admin UI submits back exactly the object it was given by GET, so
+			// every value serialization masks must round-trip to the stored value
+			// instead of overwriting it with bullets.
+			await upsertChannel({
+				id: "mask-roundtrip",
+				name: "mask roundtrip",
+				enabled: true,
+				priority: 1,
+				apiKey: "sk-stored",
+				compat: {
+					openai: {
+						baseUrl: "https://provider.example",
+						models: ["m"],
+						transport: { auth: { mode: "none" } },
+					},
+				},
+				pluginId: "generic-checkin",
+				pluginExtra: {
+					checkin_url: "https://provider.example/daily?token=stored-url-token",
+					checkin_method: "POST",
+					cookie: "session=stored-secret",
+					success_keyword: "success",
+				},
+				createdAt: "2026-01-01T00:00:00.000Z",
+				updatedAt: "2026-01-01T00:00:00.000Z",
+			})
+			const app = createChannelsApp()
+
+			const shown = await (await app.request("/mask-roundtrip")).json()
+			const shownExtra = shown.channel.pluginExtra
+			// Precondition: both the password field and the in-URL token are masked.
+			assertEquals(shownExtra.cookie, SECRET_MASK)
+			assertEquals(String(shownExtra.checkin_url).includes("stored-url-token"), false)
+			assertEquals(String(shownExtra.checkin_url).includes(SECRET_MASK), true)
+
+			// Saving the form unchanged must not destroy either credential.
+			const saved = await app.request("/mask-roundtrip", {
+				method: "PUT",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ name: "renamed", pluginExtra: shownExtra }),
+			})
+			assertEquals(saved.status, 200)
+			const stored = await getChannel("mask-roundtrip")
+			assertEquals(stored?.name, "renamed")
+			assertEquals(stored?.pluginExtra?.cookie, "session=stored-secret")
+			assertEquals(
+				stored?.pluginExtra?.checkin_url,
+				"https://provider.example/daily?token=stored-url-token",
+			)
+			assertEquals(stored?.apiKey, "sk-stored")
+
+			// But a masked value the admin edited cannot be silently persisted as
+			// bullets, nor may the stored token follow the edit to a new target.
+			const edited = await app.request("/mask-roundtrip", {
+				method: "PUT",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({
+					pluginExtra: {
+						...shownExtra,
+						checkin_url: `https://provider.example/other?token=${SECRET_MASK}`,
+					},
+				}),
+			})
+			assertEquals(edited.status, 400)
+			const payload = await edited.json()
+			assertEquals(payload.error.type, "invalid_request_error")
+			assertEquals(payload.error.message.includes("pluginExtra.checkin_url"), true)
+			// Rejected write left the stored credential intact.
+			assertEquals(
+				(await getChannel("mask-roundtrip"))?.pluginExtra?.checkin_url,
+				"https://provider.example/daily?token=stored-url-token",
+			)
+		} finally {
+			globalThis.fetch = originalFetch
+			closeKv()
+		}
+	},
+})
+
+Deno.test({
+	name: "probe flags private upstream targets without blocking them",
+	permissions: { env: true, read: true, write: true },
+	fn: async () => {
+		const originalFetch = globalThis.fetch
+		const kv = await Deno.openKv(":memory:")
+		setKvForTesting(kv)
+		globalThis.fetch = mockProbeFetch as typeof fetch
+		try {
+			const app = createChannelsApp()
+
+			// A LAN upstream (vLLM/Ollama) is a first-class use case: it must still
+			// probe successfully, only annotated.
+			for (
+				const baseUrl of [
+					"http://192.168.1.50:8000",
+					"http://10.0.0.5:11434",
+					"http://127.0.0.1:8080",
+					"http://localhost:1234",
+					"http://[::1]:8000",
+					"http://172.16.4.4:9000",
+					"http://169.254.169.254",
+					"http://ollama.local:11434",
+				]
+			) {
+				const response = await app.request("/probe", {
+					method: "POST",
+					headers: { "content-type": "application/json" },
+					body: JSON.stringify({
+						name: "lan upstream",
+						apiKey: "test-key",
+						compat: { openai: { baseUrl } },
+					}),
+				})
+				assertEquals(response.status, 200, baseUrl)
+				const body = await response.json()
+				// Not blocked: capabilities were still discovered.
+				assertEquals(body.capabilities.openai.models, ["grok-4.5"], baseUrl)
+				// And annotated so the UI can surface where the gateway reached.
+				assertEquals(Array.isArray(body.warnings), true, baseUrl)
+				assertEquals(body.warnings.length, 1, baseUrl)
+				assertEquals(body.warnings[0].includes("private or loopback"), true, baseUrl)
+			}
+
+			// A public target carries no warning at all.
+			const publicProbe = await app.request("/probe", {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({
+					name: "public upstream",
+					apiKey: "test-key",
+					compat: { openai: { baseUrl: "https://api.example.com" } },
+				}),
+			})
+			assertEquals(publicProbe.status, 200)
+			const publicBody = await publicProbe.json()
+			assertEquals(publicBody.capabilities.openai.models, ["grok-4.5"])
+			assertEquals("warnings" in publicBody, false)
+		} finally {
+			globalThis.fetch = originalFetch
+			closeKv()
+		}
+	},
+})

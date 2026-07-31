@@ -19,6 +19,10 @@
 *.log
 /files/
 
+# Reproducible from deno.json + deno.lock; `vendor` is not enabled in deno.json,
+# so this directory is a leftover and is not consulted by any task.
+/vendor/
+
 # Local tooling
 /.agents/
 /.codex/

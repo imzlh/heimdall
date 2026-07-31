@@ -149,9 +149,15 @@ export async function initChatStore(opts: InitChatStoreOptions): Promise<void> {
 		on runs(conversation_id) where status = 'running' and conversation_id is not null
 	`)
 	await pruneUnlinkedChatAssets()
+	// Reclaim files whose metadata row never landed (or was deleted while the
+	// unlink failed); pruneUnlinkedChatAssets only sees files that still have a row.
+	await reconcileOrphanAssetFiles()
 }
 
+const ALLOWED_COLUMNS = new Set(["mode", "image_model"])
+
 function ensureConversationColumn(name: string, definition: string): void {
+	if (!ALLOWED_COLUMNS.has(name)) throw new Error(`unexpected column: ${name}`)
 	const columns = database().prepare("pragma table_info(conversations)").all<{ name: string }>()
 	if (!columns.some((column) => column.name === name)) {
 		database().exec(`alter table conversations add column ${name} ${definition}`)
@@ -174,21 +180,46 @@ function database(): Database {
 	return db
 }
 
+/**
+ * Re-entrant transaction helper. The outermost call owns `begin immediate` /
+ * `commit`; nested calls use savepoints. `fn` is deliberately synchronous so no
+ * file IO can ever be awaited while the write lock is held (long transactions
+ * would block every other writer). All asset file IO is done by callers before
+ * entering or after leaving the transaction.
+ */
 function withTransaction<T>(fn: () => T): T {
-	if (transactionDepth > 0) return fn()
-	const d = database()
-	d.exec("begin immediate")
-	transactionDepth++
+	const isOuter = transactionDepth === 0
+	const depth = transactionDepth
+	if (isOuter) database().exec("begin immediate")
+	else database().exec(`savepoint sp_${depth}`)
+	transactionDepth = depth + 1
+	let result: T
 	try {
-		const result = fn()
-		d.exec("commit")
-		return result
+		result = fn()
 	} catch (err) {
-		d.exec("rollback")
+		// Restore depth first so the unwind below cannot leave it skewed, then
+		// release the savepoint after rolling back (rollback keeps it on the
+		// stack, so re-entering the same depth would otherwise stack duplicates).
+		transactionDepth = depth
+		try {
+			if (isOuter) database().exec("rollback")
+			else {
+				database().exec(`rollback to savepoint sp_${depth}`)
+				database().exec(`release savepoint sp_${depth}`)
+			}
+		} catch {
+			// A failed unwind means the connection state is already broken; keep
+			// the original error, which describes the actual fault.
+		}
 		throw err
-	} finally {
-		transactionDepth--
 	}
+	// Commit outside the try: a commit failure must not trigger the rollback
+	// path above with a half-torn-down transaction, and must not be reported as
+	// if `fn` had thrown.
+	transactionDepth = depth
+	if (isOuter) database().exec("commit")
+	else database().exec(`release savepoint sp_${depth}`)
+	return result
 }
 
 function recoverInterruptedChatState(): void {
@@ -384,9 +415,51 @@ export function getChatConversationDetail(
 ): ChatConversationDetail | null {
 	const conv = getChatConversation(id)
 	if (!conv) return null
-	// Recover interrupted streams (age-gated so in-flight sends stay streaming).
-	if (!hasActiveChatRun(id)) finalizeStaleStreamingMessages(id)
-	return { ...conv, messages: listChatMessages(id, options) }
+	// Pure read: abandoned streams are presented as terminal in memory only.
+	// Durable finalization happens at startup (recoverInterruptedChatState) or
+	// via sweepStaleStreamingMessages(); reads never take a write lock.
+	const messages = presentStaleStreamingMessages(id, listChatMessages(id, options))
+	return { ...conv, messages }
+}
+
+/**
+ * Age-gated, read-only projection of abandoned `streaming` rows to `complete`.
+ * Keeps `getChatConversationDetail` free of write transactions (a read taking
+ * `begin immediate` made concurrent readers of one conversation fight over the
+ * write lock and risk SQLITE_BUSY) while preserving the response contract:
+ * stale streams are never surfaced as "still generating".
+ */
+function presentStaleStreamingMessages(
+	conversationId: string,
+	messages: ChatMessage[],
+): ChatMessage[] {
+	if (!messages.some((message) => message.status === "streaming")) return messages
+	if (hasActiveChatRun(conversationId)) return messages
+	const cutoff = Date.now() - STALE_STREAMING_MS
+	return messages.map((message) =>
+		// Strict `>` mirrors finalizeStaleStreamingMessages so both paths agree.
+		message.status === "streaming" && message.updatedAt <= cutoff
+			? { ...message, status: "complete" }
+			: message
+	)
+}
+
+/**
+ * Durably finalize abandoned `streaming` rows across every conversation.
+ * Intended for a background sweep (or an explicit maintenance call) now that
+ * the read path no longer writes. Conversations with an active run are skipped.
+ */
+export function sweepStaleStreamingMessages(
+	options: FinalizeStaleStreamingOptions = {},
+): ChatMessage[] {
+	const ids = database().prepare(`
+		select distinct conversation_id from messages where status = 'streaming'
+	`).all<{ conversation_id: string }>()
+	const finalized: ChatMessage[] = []
+	for (const { conversation_id } of ids) {
+		finalized.push(...finalizeStaleStreamingMessages(conversation_id, options))
+	}
+	return finalized
 }
 
 export async function deleteChatConversation(id: string): Promise<boolean> {
@@ -710,10 +783,19 @@ function touchConversation(id: string): void {
 	database().prepare("update conversations set updated_at = ? where id = ?").run(Date.now(), id)
 }
 
+/**
+ * Derive a safe on-disk extension. The candidate taken from the upload name is
+ * whitelisted to `[a-z0-9]` so separators (`/`, `\`) and traversal segments can
+ * never leak into the stored path: `a.b/c` used to yield `.b/c` and silently
+ * created a nested directory under filesRoot.
+ */
 function extensionFor(mime: string, name: string): string {
 	const lower = name.toLowerCase()
 	const dot = lower.lastIndexOf(".")
-	if (dot >= 0 && lower.length - dot <= 8) return lower.slice(dot)
+	if (dot >= 0 && lower.length - dot <= 8) {
+		const candidate = lower.slice(dot + 1)
+		if (candidate.length > 0 && /^[a-z0-9]+$/.test(candidate)) return `.${candidate}`
+	}
 	if (mime === "image/png") return ".png"
 	if (mime === "image/jpeg") return ".jpg"
 	if (mime === "image/webp") return ".webp"
@@ -814,6 +896,94 @@ export async function pruneUnlinkedChatAssets(
 	})
 	await deleteAssetFiles(assets)
 	return assets.length
+}
+
+/**
+ * Default grace period before a DB-less file under filesRoot is treated as an
+ * orphan. Must comfortably exceed the write→insert window in createChatAsset so
+ * a concurrent upload in flight is never reclaimed.
+ */
+export const ORPHAN_ASSET_FILE_MIN_AGE_MS = 60 * 60_000
+
+/**
+ * Reconcile the asset directory against the `assets` table and delete files that
+ * have no DB row and are older than `minAgeMs`.
+ *
+ * Covers the leaks pruneUnlinkedChatAssets cannot see, because it only inspects
+ * rows that exist:
+ *  - createChatAsset crashing between `Deno.writeFile` and the metadata insert;
+ *  - delete paths where the row is already committed away and the subsequent
+ *    `Deno.remove` fails (the error is intentionally swallowed there).
+ *
+ * The age gate is what makes this safe to run concurrently with uploads.
+ */
+export async function reconcileOrphanAssetFiles(
+	minAgeMs = ORPHAN_ASSET_FILE_MIN_AGE_MS,
+): Promise<number> {
+	if (!filesRoot) return 0
+	const known = new Set(
+		database().prepare("select path from assets").all<{ path: string }>().map((row) => row.path),
+	)
+	const cutoff = Date.now() - Math.max(0, minAgeMs)
+	let removed = 0
+	for (const rel of await listAssetFiles(filesRoot)) {
+		if (known.has(rel)) continue
+		const full = `${filesRoot}/${rel}`
+		try {
+			const info = await Deno.stat(full)
+			// mtime is the signal that matters: it advances while bytes are still
+			// being written, which is exactly the in-flight upload we must not
+			// reclaim. Fall back to birthtime only when mtime is unavailable.
+			const stamp = info.mtime?.getTime() ?? info.birthtime?.getTime()
+			// Unknown timestamps are treated as too recent, never as ancient.
+			if (stamp === undefined || stamp > cutoff) continue
+			await Deno.remove(full)
+			removed++
+		} catch {
+			// Vanished or unreadable: nothing to reclaim.
+		}
+	}
+	await removeEmptyAssetDirs(filesRoot)
+	return removed
+}
+
+/** Relative paths of every regular file under `root`, using `/` separators. */
+async function listAssetFiles(root: string, prefix = ""): Promise<string[]> {
+	const found: string[] = []
+	let entries: AsyncIterable<Deno.DirEntry>
+	try {
+		entries = Deno.readDir(root)
+	} catch {
+		return found
+	}
+	for await (const entry of entries) {
+		const rel = prefix ? `${prefix}/${entry.name}` : entry.name
+		if (entry.isDirectory) found.push(...await listAssetFiles(`${root}/${entry.name}`, rel))
+		else if (entry.isFile) found.push(rel)
+	}
+	return found
+}
+
+/** Best-effort removal of directories left empty by reclaimed orphans. */
+async function removeEmptyAssetDirs(root: string, depth = 0): Promise<boolean> {
+	let empty = true
+	try {
+		for await (const entry of Deno.readDir(root)) {
+			if (entry.isDirectory) {
+				const gone = await removeEmptyAssetDirs(`${root}/${entry.name}`, depth + 1)
+				if (!gone) empty = false
+			} else empty = false
+		}
+	} catch {
+		return false
+	}
+	if (!empty || depth === 0) return false
+	try {
+		await Deno.remove(root)
+		return true
+	} catch {
+		return false
+	}
 }
 
 export async function readChatAsset(

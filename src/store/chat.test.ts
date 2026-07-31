@@ -13,6 +13,38 @@ async function freshStore(): Promise<string> {
 	return dir
 }
 
+/** Backdate a row through a separate connection so the store's own writes are not involved. */
+function backdateMessage(dbPath: string, messageId: string, updatedAt: number): void {
+	const side = new Database(dbPath)
+	try {
+		side.prepare("update messages set updated_at = ? where id = ?").run(updatedAt, messageId)
+	} finally {
+		side.close()
+	}
+}
+
+function readMessageUpdatedAt(dbPath: string, messageId: string): number | undefined {
+	const side = new Database(dbPath)
+	try {
+		return side.prepare("select updated_at from messages where id = ?").get<
+			{ updated_at: number }
+		>(messageId)?.updated_at
+	} finally {
+		side.close()
+	}
+}
+
+function readConversationUpdatedAt(dbPath: string, conversationId: string): number | undefined {
+	const side = new Database(dbPath)
+	try {
+		return side.prepare("select updated_at from conversations where id = ?").get<
+			{ updated_at: number }
+		>(conversationId)?.updated_at
+	} finally {
+		side.close()
+	}
+}
+
 Deno.test({
 	name: "chat store: conversation and messages round-trip",
 	permissions: { env: true, ffi: true, read: true, write: true },
@@ -497,3 +529,398 @@ Deno.test({
 		}
 	},
 })
+
+Deno.test({
+	name: "chat store: reading a conversation never writes (stale streams projected in memory)",
+	permissions: { env: true, ffi: true, read: true, write: true },
+	fn: async () => {
+		const {
+			STALE_STREAMING_MS,
+			addChatMessage,
+			createChatConversation,
+			getChatConversationDetail,
+			getChatMessage,
+			resetChatStoreForTesting,
+		} = await import("./chat.ts")
+		const dir = await freshStore()
+		const dbPath = `${dir}/chat.sqlite3`
+		try {
+			const conv = createChatConversation({ model: "m" })
+			const stuck = addChatMessage({
+				conversationId: conv.id,
+				role: "assistant",
+				status: "streaming",
+				content: [{ type: "text", text: "partial" }],
+			})
+			const staleAt = Date.now() - STALE_STREAMING_MS - 5_000
+			backdateMessage(dbPath, stuck.id, staleAt)
+			const convUpdatedBefore = readConversationUpdatedAt(dbPath, conv.id)
+
+			// Contract preserved: an aged-out stream is not surfaced as "generating".
+			const detail = getChatConversationDetail(conv.id)
+			assertExists(detail)
+			assertEquals(detail.messages.length, 1)
+			assertEquals(detail.messages[0].status, "complete")
+			assertEquals(detail.messages[0].content, [{ type: "text", text: "partial" }])
+
+			// ...but the read left the database untouched.
+			assertEquals(readMessageUpdatedAt(dbPath, stuck.id), staleAt)
+			assertEquals(readConversationUpdatedAt(dbPath, conv.id), convUpdatedBefore)
+			assertEquals(getChatMessage(stuck.id)?.status, "streaming")
+
+			// Repeated reads stay stable and still write nothing.
+			assertEquals(getChatConversationDetail(conv.id)?.messages[0].status, "complete")
+			assertEquals(readMessageUpdatedAt(dbPath, stuck.id), staleAt)
+		} finally {
+			resetChatStoreForTesting()
+			await Deno.remove(dir, { recursive: true })
+		}
+	},
+})
+
+Deno.test({
+	name: "chat store: fresh and active-run streams still read as streaming",
+	permissions: { env: true, ffi: true, read: true, write: true },
+	fn: async () => {
+		const {
+			STALE_STREAMING_MS,
+			addChatMessage,
+			createChatConversation,
+			getChatConversationDetail,
+			resetChatStoreForTesting,
+			startChatTurn,
+		} = await import("./chat.ts")
+		const dir = await freshStore()
+		const dbPath = `${dir}/chat.sqlite3`
+		try {
+			// In-flight turn: the run is active, so even an aged row stays streaming.
+			const active = createChatConversation({ model: "m" })
+			const turn = startChatTurn({
+				conversationId: active.id,
+				runModel: "m",
+				userContent: [{ type: "text", text: "hi" }],
+				userModel: "m",
+				assistantModel: "m",
+			})
+			backdateMessage(dbPath, turn.assistant.id, Date.now() - STALE_STREAMING_MS - 5_000)
+			assertEquals(getChatConversationDetail(active.id)?.messages[1].status, "streaming")
+
+			// No run at all, but inside the grace window: still streaming.
+			const fresh = createChatConversation({ model: "m" })
+			addChatMessage({
+				conversationId: fresh.id,
+				role: "assistant",
+				status: "streaming",
+				content: [],
+			})
+			assertEquals(getChatConversationDetail(fresh.id)?.messages[0].status, "streaming")
+		} finally {
+			resetChatStoreForTesting()
+			await Deno.remove(dir, { recursive: true })
+		}
+	},
+})
+
+Deno.test({
+	name: "chat store: sweepStaleStreamingMessages finalizes across conversations",
+	permissions: { env: true, ffi: true, read: true, write: true },
+	fn: async () => {
+		const {
+			addChatMessage,
+			createChatConversation,
+			createChatRun,
+			getChatMessage,
+			resetChatStoreForTesting,
+			sweepStaleStreamingMessages,
+		} = await import("./chat.ts")
+		const dir = await freshStore()
+		try {
+			const first = createChatConversation({ model: "m" })
+			const second = createChatConversation({ model: "m" })
+			const guarded = createChatConversation({ model: "m" })
+			const a = addChatMessage({
+				conversationId: first.id,
+				role: "assistant",
+				status: "streaming",
+				content: [{ type: "text", text: "a" }],
+			})
+			const b = addChatMessage({
+				conversationId: second.id,
+				role: "assistant",
+				status: "streaming",
+				content: [{ type: "text", text: "b" }],
+			})
+			const c = addChatMessage({
+				conversationId: guarded.id,
+				role: "assistant",
+				status: "streaming",
+				content: [{ type: "text", text: "c" }],
+			})
+			createChatRun(guarded.id, "m")
+
+			// Age gate holds for the sweep too.
+			assertEquals(sweepStaleStreamingMessages().length, 0)
+
+			const swept = sweepStaleStreamingMessages({ olderThanMs: 0 })
+			assertEquals(swept.map((m) => m.id).sort(), [a.id, b.id].sort())
+			assertEquals(getChatMessage(a.id)?.status, "complete")
+			assertEquals(getChatMessage(a.id)?.content, [{ type: "text", text: "a" }])
+			assertEquals(getChatMessage(b.id)?.status, "complete")
+			// Conversation with an active run is skipped.
+			assertEquals(getChatMessage(c.id)?.status, "streaming")
+
+			// Idempotent: nothing left to finalize.
+			assertEquals(sweepStaleStreamingMessages({ olderThanMs: 0 }).length, 0)
+		} finally {
+			resetChatStoreForTesting()
+			await Deno.remove(dir, { recursive: true })
+		}
+	},
+})
+
+Deno.test({
+	name: "chat store: reconcileOrphanAssetFiles reclaims aged DB-less files only",
+	permissions: { env: true, ffi: true, read: true, write: true },
+	fn: async () => {
+		const {
+			addChatMessage,
+			createChatAsset,
+			createChatConversation,
+			reconcileOrphanAssetFiles,
+			resetChatStoreForTesting,
+		} = await import("./chat.ts")
+		const dir = await freshStore()
+		const filesDir = `${dir}/files`
+		try {
+			// Linked asset with a DB row, deliberately aged: must survive.
+			const conv = createChatConversation({ model: "m" })
+			const linked = await createChatAsset({
+				bytes: new TextEncoder().encode("keep-me"),
+				mime: "image/png",
+				name: "keep.png",
+			})
+			addChatMessage({
+				conversationId: conv.id,
+				role: "user",
+				content: [{
+					type: "asset",
+					assetId: linked.id,
+					kind: linked.kind,
+					mime: linked.mime,
+					name: linked.name,
+					url: linked.url,
+				}],
+			})
+			const linkedFull = `${filesDir}/${linked.path}`
+			const aged = new Date(Date.now() - 10 * 60_000)
+			await Deno.utime(linkedFull, aged, aged)
+
+			// Orphan simulating a crash between writeFile and the metadata insert.
+			await Deno.mkdir(`${filesDir}/ab`, { recursive: true })
+			const oldOrphan = `${filesDir}/ab/asset_old.png`
+			await Deno.writeFile(oldOrphan, new Uint8Array([1, 2, 3]))
+			await Deno.utime(oldOrphan, aged, aged)
+
+			// Orphan that is still brand new: an upload could be in flight.
+			const newOrphan = `${filesDir}/ab/asset_new.png`
+			await Deno.writeFile(newOrphan, new Uint8Array([4, 5, 6]))
+
+			assertEquals(await reconcileOrphanAssetFiles(60_000), 1)
+			assertEquals(await exists(oldOrphan), false)
+			assertEquals(await exists(newOrphan), true)
+			assertEquals(await exists(linkedFull), true)
+			// The root files dir itself is never removed.
+			assertEquals((await Deno.stat(filesDir)).isDirectory, true)
+
+			// Second pass with a zero grace period reclaims the young orphan too.
+			assertEquals(await reconcileOrphanAssetFiles(0), 1)
+			assertEquals(await exists(newOrphan), false)
+			assertEquals(await exists(linkedFull), true)
+			assertEquals(await reconcileOrphanAssetFiles(0), 0)
+		} finally {
+			resetChatStoreForTesting()
+			await Deno.remove(dir, { recursive: true })
+		}
+	},
+})
+
+Deno.test({
+	name: "chat store: reconcileOrphanAssetFiles recovers files orphaned by failed unlink",
+	permissions: { env: true, ffi: true, read: true, write: true },
+	fn: async () => {
+		const {
+			createChatAsset,
+			deleteUnlinkedChatAsset,
+			reconcileOrphanAssetFiles,
+			resetChatStoreForTesting,
+		} = await import("./chat.ts")
+		const dir = await freshStore()
+		const filesDir = `${dir}/files`
+		try {
+			const asset = await createChatAsset({
+				bytes: new TextEncoder().encode("leaked"),
+				mime: "image/png",
+				name: "leaked.png",
+			})
+			const full = `${filesDir}/${asset.path}`
+			// Simulate the row being deleted while the file removal failed: put the
+			// file back so only the DB side of the delete took effect.
+			assertEquals(await deleteUnlinkedChatAsset(asset.id), "deleted")
+			await Deno.writeFile(full, new TextEncoder().encode("leaked"))
+			const aged = new Date(Date.now() - 10 * 60_000)
+			await Deno.utime(full, aged, aged)
+
+			// pruneUnlinkedChatAssets cannot see it: there is no row left to join on.
+			const { pruneUnlinkedChatAssets } = await import("./chat.ts")
+			assertEquals(await pruneUnlinkedChatAssets(0), 0)
+			assertEquals(await exists(full), true)
+
+			assertEquals(await reconcileOrphanAssetFiles(60_000), 1)
+			assertEquals(await exists(full), false)
+		} finally {
+			resetChatStoreForTesting()
+			await Deno.remove(dir, { recursive: true })
+		}
+	},
+})
+
+Deno.test({
+	name: "chat store: asset extensions cannot smuggle path separators",
+	permissions: { env: true, ffi: true, read: true, write: true },
+	fn: async () => {
+		const { createChatAsset, readChatAsset, resetChatStoreForTesting } = await import("./chat.ts")
+		const dir = await freshStore()
+		const filesDir = `${dir}/files`
+		try {
+			const hostile = [
+				"a.b/c",
+				"a.b\\c",
+				"a.../x",
+				"evil.p g",
+				"dots.a.b/..",
+			]
+			for (const name of hostile) {
+				const asset = await createChatAsset({
+					bytes: new TextEncoder().encode(name),
+					mime: "image/png",
+					name,
+				})
+				// path is always exactly `<shard>/<id><ext>` with a separator-free ext.
+				const segments = asset.path.split("/")
+				assertEquals(segments.length, 2, `unexpected nesting for ${name}: ${asset.path}`)
+				assertEquals(/^[0-9a-f]{2}$/.test(segments[0]), true, asset.path)
+				assertEquals(
+					/^asset_[A-Za-z0-9_-]+(\.[a-z0-9]+)?$/.test(segments[1]),
+					true,
+					`unsafe filename for ${name}: ${segments[1]}`,
+				)
+				assertEquals(asset.path.includes("\\"), false)
+				assertEquals(asset.path.includes(".."), false)
+				// Round-trips through the stored path.
+				const read = await readChatAsset(asset.id)
+				assertExists(read)
+				assertEquals(new TextDecoder().decode(read.bytes), name)
+			}
+
+			// No stray subdirectories were created: only 2-hex shard dirs exist.
+			for await (const entry of Deno.readDir(filesDir)) {
+				assertEquals(entry.isDirectory, true, `unexpected entry ${entry.name}`)
+				assertEquals(/^[0-9a-f]{2}$/.test(entry.name), true, `unexpected dir ${entry.name}`)
+				for await (const child of Deno.readDir(`${filesDir}/${entry.name}`)) {
+					assertEquals(child.isFile, true, `unexpected nested dir ${entry.name}/${child.name}`)
+				}
+			}
+
+			// Legitimate extensions are still honoured.
+			const png = await createChatAsset({
+				bytes: new Uint8Array([1]),
+				mime: "image/png",
+				name: "photo.PNG",
+			})
+			assertEquals(png.path.endsWith(".png"), true)
+			const fallback = await createChatAsset({
+				bytes: new Uint8Array([2]),
+				mime: "image/jpeg",
+				name: "no-ext",
+			})
+			assertEquals(fallback.path.endsWith(".jpg"), true)
+		} finally {
+			resetChatStoreForTesting()
+			await Deno.remove(dir, { recursive: true })
+		}
+	},
+})
+
+Deno.test({
+	name: "chat store: nested transaction rollback leaves the store usable",
+	permissions: { env: true, ffi: true, read: true, write: true },
+	fn: async () => {
+		const {
+			addChatMessage,
+			createChatConversation,
+			getChatConversationDetail,
+			hasActiveChatRun,
+			resetChatStoreForTesting,
+			startChatTurn,
+		} = await import("./chat.ts")
+		const dir = await freshStore()
+		try {
+			// startChatTurn nests createChatRun + addChatMessage inside one outer
+			// transaction; a missing conversation trips the FK inside the nested
+			// savepoint. Repeat it so a leaked savepoint would stack up and surface.
+			for (let i = 0; i < 3; i++) {
+				assertThrows(() =>
+					startChatTurn({
+						conversationId: "conv_missing",
+						runModel: "m",
+						userContent: [{ type: "text", text: "hi" }],
+						userModel: "m",
+						assistantModel: "m",
+					})
+				)
+				assertEquals(hasActiveChatRun("conv_missing"), false)
+			}
+
+			// The connection is still healthy and fully committing afterwards.
+			const conv = createChatConversation({ model: "m" })
+			const turn = startChatTurn({
+				conversationId: conv.id,
+				runModel: "m",
+				userContent: [{ type: "text", text: "hello" }],
+				userModel: "m",
+				assistantModel: "m",
+			})
+			assertEquals(hasActiveChatRun(conv.id), true)
+			const detail = getChatConversationDetail(conv.id)
+			assertEquals(detail?.messages.map((m) => m.id), [turn.user.id, turn.assistant.id])
+
+			// And a plain nested write still rolls back cleanly on its own.
+			assertThrows(() =>
+				addChatMessage({
+					conversationId: conv.id,
+					role: "user",
+					content: [{
+						type: "asset",
+						assetId: "asset_missing",
+						kind: "image",
+						mime: "image/png",
+						url: "/missing",
+					}],
+				})
+			)
+			assertEquals(getChatConversationDetail(conv.id)?.messages.length, 2)
+		} finally {
+			resetChatStoreForTesting()
+			await Deno.remove(dir, { recursive: true })
+		}
+	},
+})
+
+async function exists(path: string): Promise<boolean> {
+	try {
+		await Deno.stat(path)
+		return true
+	} catch {
+		return false
+	}
+}

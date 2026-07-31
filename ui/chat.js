@@ -67,10 +67,13 @@ const ACCEPTED_ASSET_LABEL = "PNG / JPEG / WebP / GIF"
 
 // ── Preference Persistence ──────────────────────────────────────────────────
 
-const PREF_PREFIX = "hm_"
+// Named distinctly from utils.js's own PREF_PREFIX: both files load as classic
+// scripts into the same global lexical scope, so a duplicate top-level `const`
+// is a SyntaxError that aborts this entire file.
+const CHAT_PREF_PREFIX = "hm_"
 
 function prefKey(name) {
-	return name.startsWith(PREF_PREFIX) ? name : `${PREF_PREFIX}${name}`
+	return name.startsWith(CHAT_PREF_PREFIX) ? name : `${CHAT_PREF_PREFIX}${name}`
 }
 
 /** Read a persisted preference; storage may be blocked or full. */

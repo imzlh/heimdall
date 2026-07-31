@@ -135,6 +135,31 @@ export function createSettingsApp(): Hono {
 		return c.json({ settings: redact(await getSettings()) })
 	})
 
+	/**
+	 * Reveal the proxy key in full, on explicit request.
+	 *
+	 * `GET /settings` masks it, which is right for a page that renders on every
+	 * visit. But the startup banner tells the operator to copy the key from the
+	 * UI, and before this route the only endpoint that returned a real key was
+	 * `POST /proxy-key/regenerate` — so the sole way to read the first-run key
+	 * was to destroy it and take the replacement, invalidating every client
+	 * already configured with it.
+	 *
+	 * Kept as a separate route rather than unmasking `GET /settings` so
+	 * revealing stays a deliberate act: it is a distinct audit-log line, and the
+	 * key does not ride along in every settings poll.
+	 */
+	app.get("/proxy-key", async (c) => {
+		const { proxyApiKey } = await getSettings()
+		if (!proxyApiKey) {
+			return c.json(
+				{ error: { message: "no proxy key is configured", type: "invalid_request_error" } },
+				404,
+			)
+		}
+		return c.json({ proxyApiKey })
+	})
+
 	app.post("/proxy-key/regenerate", async (c) => {
 		const proxyApiKey = newProxyApiKey()
 		const updated = await updateSettings({ proxyApiKey })

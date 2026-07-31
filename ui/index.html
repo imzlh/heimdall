@@ -651,6 +651,12 @@
                         <div class="key-row">
                             <input type="text" id="settings-proxy-key" :value="freshProxyKey || settings.proxyApiKey"
                                 readonly autocomplete="off" spellcheck="false">
+							<button type="button" class="btn" @click="revealKey()"
+								:disabled="settingsSaving || proxyKeyRevealing || proxyKeyRegenerating"
+								:aria-disabled="settingsSaving || proxyKeyRevealing || proxyKeyRegenerating">
+								<i data-lucide="eye" aria-hidden="true"></i>
+								<span x-text="proxyKeyRevealing ? '读取中…' : '显示'"></span>
+							</button>
 							<button type="button" class="btn" @click="regenKey()"
 								:disabled="settingsSaving || proxyKeyRegenerating"
 								:aria-disabled="settingsSaving || proxyKeyRegenerating">
@@ -661,13 +667,12 @@
                     </div>
                     <div class="key-reveal" x-show="freshProxyKey" role="status" aria-live="polite">
                         <div>
-                            <strong>这是新生成的完整
-                                Key，仅本次显示</strong>
+                            <strong x-text="proxyKeyWasRegenerated ? '这是新生成的完整 Key，仅本次显示' : '这是当前完整 Key，仅本次显示'"></strong>
                             <p>刷新页面或重新进入后将恢复为掩码显示。</p>
                         </div>
                         <button type="button" class="btn outline" @click="copyFreshProxyKey()">
                             <i data-lucide="copy" aria-hidden="true"></i>
-                            复制新 Key
+                            复制 Key
                         </button>
                     </div>
                 </fieldset>

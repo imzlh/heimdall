@@ -177,3 +177,37 @@ Deno.test({
 		}
 	},
 })
+
+Deno.test({
+	name: "the proxy key is readable without destroying it",
+	permissions: { env: true, read: true, write: true },
+	fn: async () => {
+		const kv = await Deno.openKv(":memory:")
+		setKvForTesting(kv)
+		try {
+			const app = createSettingsApp()
+
+			// No key configured yet: 404 rather than an empty string a client would
+			// happily send as a credential.
+			const missing = await app.request("/proxy-key")
+			assertEquals(missing.status, 404)
+			await missing.body?.cancel()
+
+			await updateSettings({ proxyApiKey: "sk-first-run-key" })
+
+			// The masked view stays masked.
+			const listed = await (await app.request("/")).json()
+			assertEquals(listed.settings.proxyApiKey, "\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022")
+
+			// The reveal route returns the real key, and leaves it in place. Before
+			// this route existed the only endpoint returning a real key was
+			// regenerate, so reading the first-run key meant invalidating every
+			// client already configured with it.
+			const revealed = await (await app.request("/proxy-key")).json()
+			assertEquals(revealed.proxyApiKey, "sk-first-run-key")
+			assertEquals((await getSettings()).proxyApiKey, "sk-first-run-key")
+		} finally {
+			closeKv()
+		}
+	},
+})

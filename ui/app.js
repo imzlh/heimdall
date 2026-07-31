@@ -148,7 +148,10 @@ function app() {
         channelSortDir: "asc",
         refreshingStats: false,
 		settingsSaving: false,
-		proxyKeyRegenerating: false,
+            proxyKeyRegenerating: false,
+            proxyKeyRevealing: false,
+            proxyKeyWasRegenerated: false,
+
 		logsLoading: false,
 		logsClearing: false,
 		recentRequestsLoading: false,
@@ -1298,6 +1301,20 @@ function app() {
 			return issues;
 		},
 
+		async revealKey() {
+			if (this.settingsSaving || this.proxyKeyRevealing || this.proxyKeyRegenerating) return;
+			this.proxyKeyRevealing = true;
+			try {
+				const resp = await api("/settings/proxy-key");
+				this.freshProxyKey = resp.proxyApiKey;
+				this.proxyKeyWasRegenerated = false;
+			} catch (e) {
+				this.reportError(e, "显示代理 Key");
+			} finally {
+				this.proxyKeyRevealing = false;
+			}
+		},
+
 		async regenKey() {
 			if (this.settingsSaving || this.proxyKeyRegenerating) return;
 			if (!confirm("重新生成后，使用旧 Key 的客户端会立即失效。确定继续吗？")) return;
@@ -1305,6 +1322,7 @@ function app() {
 			try {
 				const resp = await api("/settings/proxy-key/regenerate", { method: "POST" });
 				this.freshProxyKey = resp.proxyApiKey;
+				this.proxyKeyWasRegenerated = true;
 				this.settings = flattenSettings(resp.settings ?? this.settings);
 				this.showToast("代理 Key 已重新生成，请立即复制并更新客户端配置", "ok");
 			} catch (e) {
@@ -1707,8 +1725,11 @@ function app() {
         },
 
         visibleProxyKey() {
-            return this.freshProxyKey || this.settings?.proxyApiKey ||
-                "<你的代理Key>";
+            // settings.proxyApiKey is the mask ("••••••••"), so it must never be
+            // substituted into a config snippet the operator copies — pasting it
+            // produces a client that fails to authenticate with no clue why.
+            // Show the placeholder until the key is actually revealed.
+            return this.freshProxyKey || "<你的代理Key>";
         },
 
         openaiClientConfig() {

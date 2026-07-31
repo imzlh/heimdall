@@ -21,7 +21,6 @@ export const DEFAULT_MAX_TOKENS = 4096
  * the converters and must not be blindly forwarded.
  */
 export const PASSTHROUGH_REQUEST_FIELDS = [
-	"response_format",
 	"seed",
 	"presence_penalty",
 	"frequency_penalty",

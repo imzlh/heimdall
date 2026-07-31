@@ -71,6 +71,7 @@ export interface OAIUsage {
 	prompt_tokens: number
 	completion_tokens: number
 	total_tokens: number
+	prompt_tokens_details?: { cached_tokens?: number }
 }
 
 export interface OAIChatResponse {
@@ -157,5 +158,5 @@ export interface AntResponse {
 	content: AntContentBlock[]
 	stop_reason: string | null
 	stop_sequence: string | null
-	usage: { input_tokens: number; output_tokens: number }
+	usage: { input_tokens: number; output_tokens: number; cache_read_input_tokens?: number }
 }

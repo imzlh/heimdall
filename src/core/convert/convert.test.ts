@@ -83,7 +83,7 @@ Deno.test("openai->anthropic response: tool_calls -> tool_use + stop_reason", ()
 	const out = openAIResponseToAnthropic(resp)
 	assertEquals(out.stop_reason, "tool_use")
 	assertEquals(out.content[0], { type: "tool_use", id: "c1", name: "f", input: { a: 1 } })
-	assertEquals(out.usage, { input_tokens: 5, output_tokens: 7 })
+	assertEquals(out.usage, { input_tokens: 5, output_tokens: 7, cache_read_input_tokens: 0 })
 })
 
 // ── OpenAI request -> Anthropic ───────────────────────────────────────
@@ -146,9 +146,11 @@ Deno.test("anthropic->openai response: max_tokens stop maps to length", () => {
 	assertEquals(out.usage, { prompt_tokens: 3, completion_tokens: 4, total_tokens: 7 })
 })
 
-// ── generic field passthrough (response_format, seed, …) ──────────────
+// ── generic field passthrough (seed, presence_penalty, …) ─────────────
+// NOTE: response_format is intentionally NOT passed through because it is
+// an OpenAI-specific feature that Anthropic does not support.
 
-Deno.test("openai->anthropic request: passes through response_format and sampling controls", () => {
+Deno.test("openai->anthropic request: passes through sampling controls but not response_format", () => {
 	const req: OAIChatRequest = {
 		model: "m",
 		max_tokens: 10,
@@ -164,10 +166,8 @@ Deno.test("openai->anthropic request: passes through response_format and samplin
 		reasoning_effort: "high",
 	}
 	const out = openAIRequestToAnthropic(req) as unknown as Record<string, unknown>
-	assertEquals(out.response_format, {
-		type: "json_schema",
-		json_schema: { name: "x", schema: {} },
-	})
+	// response_format is OpenAI-specific and must not leak into Anthropic requests
+	assertEquals(out.response_format, undefined)
 	assertEquals(out.seed, 42)
 	assertEquals(out.presence_penalty, 0.5)
 	assertEquals(out.frequency_penalty, -0.25)
@@ -178,7 +178,7 @@ Deno.test("openai->anthropic request: passes through response_format and samplin
 	assertEquals(out.reasoning_effort, "high")
 })
 
-Deno.test("anthropic->openai request: passes through response_format and sampling controls", () => {
+Deno.test("anthropic->openai request: passes through sampling controls but not response_format", () => {
 	const req: AntRequest = {
 		model: "m",
 		max_tokens: 10,
@@ -190,7 +190,8 @@ Deno.test("anthropic->openai request: passes through response_format and samplin
 		reasoning_effort: "low",
 	}
 	const out = anthropicRequestToOpenAI(req) as unknown as Record<string, unknown>
-	assertEquals(out.response_format, { type: "json_object" })
+	// response_format is OpenAI-specific and must not leak into Anthropic requests
+	assertEquals(out.response_format, undefined)
 	assertEquals(out.seed, 7)
 	assertEquals(out.presence_penalty, 0.1)
 	assertEquals(out.metadata, { user_id: "u-9" })

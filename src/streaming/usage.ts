@@ -114,7 +114,7 @@ export class SseUsageTracker {
 	terminal: ProviderStreamTerminal | undefined
 	/** Number of logical events seen (comments and blank blocks are excluded). */
 	eventCount = 0
-	/** Number of non-empty data events, including a `[DONE]` sentinel. */
+	/** Number of non-empty data events, excluding the `[DONE]` sentinel. */
 	dataEventCount = 0
 
 	constructor(framing: StreamFraming = "sse", maxBufferedChars?: number) {

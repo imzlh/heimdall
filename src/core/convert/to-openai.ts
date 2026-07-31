@@ -28,7 +28,7 @@ import {
 function systemToText(system: AntRequest["system"]): string {
 	if (!system) return ""
 	if (typeof system === "string") return system
-	return system.map((b) => b.text).join("")
+	return system.map((b) => b.type === "text" ? b.text : "").join("")
 }
 
 function antToolChoiceToOpenAI(choice: AntToolChoice): OAIToolChoice {

@@ -38,11 +38,136 @@ export interface DatedCounters {
 }
 
 /**
- * Retry budget for the counter CAS loop. The merged transaction checks two
- * records instead of one, so it is a slightly wider target for a concurrent
- * writer; the budget is doubled from the original 8 to compensate.
+ * Retry budget for the counter CAS loop.
+ *
+ * Increments are coalesced per date before committing, so only one writer per
+ * date is ever in flight from this process and a lost race is close to
+ * impossible. The budget therefore only has to absorb a genuinely external
+ * writer (another process against the same KV), not in-process contention.
  */
 const MAX_STAT_ATTEMPTS = 16
+
+/**
+ * Pending increments for one date, waiting to be folded into a single commit.
+ *
+ * Concurrent requests used to race each other with independent
+ * read-modify-write CAS loops on the same two keys. Each writer had to win a CAS
+ * to make progress, so N simultaneous requests produced N competing commits and
+ * the losers burned their retry budget. Once exhausted, the increment was
+ * *discarded*: at 100 concurrent requests only 16 of them — exactly
+ * MAX_STAT_ATTEMPTS — ever landed, silently under-reporting requests and tokens
+ * by 84%. Token counts feed the usage figures an operator reads to reason about
+ * cost, so the loss was not harmless.
+ *
+ * Buffering collapses that contention: everything that arrives while a commit is
+ * in flight merges into the next batch, so a burst of any size costs about two
+ * commits instead of N racing ones.
+ */
+interface PendingBatch {
+	/** Merged delta for the day bucket. */
+	daily: StatDelta
+	/** Merged delta per model, for the day+model buckets. */
+	models: Map<string, StatDelta>
+	/** Settles once this batch has been committed (or has definitively failed). */
+	settled: Promise<void>
+	resolve: () => void
+	reject: (err: unknown) => void
+}
+
+/** Batches accumulating per date, keyed by ISO date. */
+const pendingBatches = new Map<string, PendingBatch>()
+/** Drain loop per date, so exactly one writer per date is in flight. */
+const draining = new Map<string, Promise<void>>()
+
+function mergeInto(target: StatDelta, add: StatDelta): void {
+	target.requests = (target.requests ?? 0) + (add.requests ?? 0)
+	target.successes = (target.successes ?? 0) + (add.successes ?? 0)
+	target.failures = (target.failures ?? 0) + (add.failures ?? 0)
+	target.promptTokens = (target.promptTokens ?? 0) + (add.promptTokens ?? 0)
+	target.completionTokens = (target.completionTokens ?? 0) + (add.completionTokens ?? 0)
+	target.totalTokens = (target.totalTokens ?? 0) + (add.totalTokens ?? 0)
+}
+
+function batchFor(date: string): PendingBatch {
+	const existing = pendingBatches.get(date)
+	if (existing) return existing
+	let resolve!: () => void
+	let reject!: (err: unknown) => void
+	const settled = new Promise<void>((res, rej) => {
+		resolve = res
+		reject = rej
+	})
+	const batch: PendingBatch = { daily: {}, models: new Map(), settled, resolve, reject }
+	pendingBatches.set(date, batch)
+	return batch
+}
+
+/** Commit one merged batch. Returns false when the CAS budget is exhausted. */
+async function commitBatch(date: string, batch: PendingBatch): Promise<boolean> {
+	const kv = getKv()
+	const dailyKey = KV_KEYS.dailyStats(date)
+	const modelEntries = [...batch.models.entries()].filter(([model]) => model)
+	for (let attempt = 0; attempt < MAX_STAT_ATTEMPTS; attempt++) {
+		const [dailyEntry, ...modelReads] = await Promise.all([
+			kv.get<StatsCounters>(dailyKey),
+			...modelEntries.map(([model]) => kv.get<StatsCounters>(KV_KEYS.modelDailyStats(date, model))),
+		])
+		let atomic = kv.atomic()
+			.check(dailyEntry)
+			.set(dailyKey, applyDelta(dailyEntry.value ?? emptyCounters(), batch.daily))
+		modelEntries.forEach(([model, delta], i) => {
+			const entry = modelReads[i]
+			atomic = atomic
+				.check(entry)
+				.set(
+					KV_KEYS.modelDailyStats(date, model),
+					applyDelta(entry.value ?? emptyCounters(), delta),
+				)
+		})
+		if ((await atomic.commit()).ok) return true
+	}
+	return false
+}
+
+/**
+ * Drain batches for `date` until none remain. Runs as a single writer, so
+ * increments arriving mid-commit accumulate into the following batch rather than
+ * competing with it.
+ */
+function startDraining(date: string): Promise<void> {
+	const existing = draining.get(date)
+	if (existing) return existing
+	const loop = (async () => {
+		try {
+			while (true) {
+				const batch = pendingBatches.get(date)
+				if (!batch) return
+				// Detach before committing: anything that arrives from here on belongs
+				// to the next batch, and must not be lost by this one's commit.
+				pendingBatches.delete(date)
+				try {
+					if (await commitBatch(date, batch)) batch.resolve()
+					else {
+						const models = [...batch.models.keys()].join(",") || "-"
+						console.warn(
+							`stats: dropped merged increment for date=${date} models=${models} after ` +
+								`${MAX_STAT_ATTEMPTS} retries`,
+						)
+						batch.resolve()
+					}
+				} catch (err) {
+					batch.reject(err)
+				}
+			}
+		} finally {
+			draining.delete(date)
+			// A batch may have arrived between the emptiness check and cleanup.
+			if (pendingBatches.has(date)) startDraining(date)
+		}
+	})()
+	draining.set(date, loop)
+	return loop
+}
 
 /** Records deleted per atomic commit, well under the KV mutation cap. */
 const PRUNE_COMMIT_SIZE = 64
@@ -70,41 +195,46 @@ function applyDelta(base: StatsCounters, d: StatDelta): StatsCounters {
 }
 
 /**
- * Record a stat delta into the daily and the per-model daily buckets as a
- * single all-or-nothing transaction. Deno KV atomics accept several checks and
- * several mutations, so both counters share one commit: either both advance or
- * neither does, and the day total can never disagree with the sum of its models.
+ * Record a stat delta into the daily and the per-model daily buckets.
+ *
+ * Increments for the same date are merged and written by a single writer, so a
+ * burst of concurrent requests costs about two commits rather than one per
+ * request. Both buckets still move in one all-or-nothing transaction, so a day
+ * total can never disagree with the sum of its models.
+ *
+ * The returned promise settles once the delta has been committed, so callers
+ * that need to observe their own write can await it.
  */
 export async function recordStat(
 	model: string,
 	delta: StatDelta,
 	date: string = todayISO(),
 ): Promise<void> {
-	const kv = getKv()
-	const dailyKey = KV_KEYS.dailyStats(date)
-	const modelKey = model ? KV_KEYS.modelDailyStats(date, model) : null
-	for (let attempt = 0; attempt < MAX_STAT_ATTEMPTS; attempt++) {
-		const [dailyEntry, modelEntry] = await Promise.all([
-			kv.get<StatsCounters>(dailyKey),
-			modelKey ? kv.get<StatsCounters>(modelKey) : Promise.resolve(null),
-		])
-		let atomic = kv.atomic()
-			.check(dailyEntry)
-			.set(dailyKey, applyDelta(dailyEntry.value ?? emptyCounters(), delta))
-		if (modelKey && modelEntry) {
-			atomic = atomic
-				.check(modelEntry)
-				.set(modelKey, applyDelta(modelEntry.value ?? emptyCounters(), delta))
+	const batch = batchFor(date)
+	mergeInto(batch.daily, delta)
+	if (model) {
+		const existing = batch.models.get(model)
+		if (existing) mergeInto(existing, delta)
+		else {
+			const fresh: StatDelta = {}
+			mergeInto(fresh, delta)
+			batch.models.set(model, fresh)
 		}
-		if ((await atomic.commit()).ok) return
 	}
-	// Best-effort: under extreme contention we drop a single increment rather
-	// than spin forever. Stats are advisory, not billing-grade. Dropping is now
-	// symmetric (both buckets or neither), so totals stay internally consistent.
-	console.warn(
-		`stats: dropped increment for date=${date} model=${model || "-"} after ` +
-			`${MAX_STAT_ATTEMPTS} retries`,
-	)
+	const settled = batch.settled
+	startDraining(date)
+	await settled
+}
+
+/**
+ * Flush buffered stat increments. Tests that assert on totals need the buffer
+ * empty before reading, and shutdown should not leave counted work unwritten.
+ */
+export async function drainPendingStats(): Promise<void> {
+	while (pendingBatches.size > 0 || draining.size > 0) {
+		await Promise.allSettled([...draining.values()])
+		for (const date of [...pendingBatches.keys()]) await startDraining(date)
+	}
 }
 
 export async function getDailyStats(date: string = todayISO()): Promise<DatedCounters> {

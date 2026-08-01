@@ -108,7 +108,7 @@ Deno.test("recordStat: daily total always equals the sum of its models", async (
 	await kv.close()
 })
 
-Deno.test("recordStat: a contended increment is dropped from BOTH buckets or neither", async () => {
+Deno.test("recordStat: concurrent increments are all recorded, none dropped", async () => {
 	const kv = await freshKv()
 	const date = "2026-06-14"
 	await Promise.all(
@@ -116,12 +116,44 @@ Deno.test("recordStat: a contended increment is dropped from BOTH buckets or nei
 	)
 	const daily = await getDailyStats(date)
 	const models = await getModelStatsForDate(date)
-	// Whatever survived contention, the invariant holds: the day is exactly the
-	// sum of its models. (Pre-fix, an independent CAS drop broke this.)
+	// Every increment must survive. This previously asserted only that the day
+	// equalled the sum of its models, which held even while increments were being
+	// discarded: concurrent writers raced independent CAS loops, and one that
+	// exhausted its retry budget threw the delta away. Requests and tokens then
+	// under-reported by whatever share lost the race — at 100 concurrent
+	// increments only 16 survived. Asserting the exact total is what catches that.
+	assertEquals(daily.counters.requests, 24)
+	assertEquals(
+		models.reduce((n, m) => n + m.counters.requests, 0),
+		24,
+	)
+	// The day total still has to agree with the sum of its models.
 	assertEquals(
 		models.reduce((n, m) => n + m.counters.requests, 0),
 		daily.counters.requests,
 	)
+	await kv.close()
+})
+
+Deno.test("recordStat: a large concurrent burst loses nothing", async () => {
+	const kv = await freshKv()
+	const date = "2026-06-15"
+	// A burst well past the old retry budget. Buffering means this costs a couple
+	// of commits rather than one race per increment.
+	await Promise.all(
+		Array.from({ length: 200 }, () =>
+			recordStat("burst-model", {
+				requests: 1,
+				successes: 1,
+				totalTokens: 7,
+			}, date)),
+	)
+	const daily = await getDailyStats(date)
+	assertEquals(daily.counters.requests, 200)
+	assertEquals(daily.counters.successes, 200)
+	// Token totals feed the usage figures an operator reads to reason about cost,
+	// so a shortfall here is not cosmetic.
+	assertEquals(daily.counters.totalTokens, 1_400)
 	await kv.close()
 })
 

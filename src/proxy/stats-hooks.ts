@@ -1,6 +1,6 @@
 import type { ForwardHooks, ForwardOutcome } from "./forward.ts"
 import type { StatDelta } from "../store/stats.ts"
-import { recordStat } from "../store/stats.ts"
+import { drainPendingStats, recordStat } from "../store/stats.ts"
 import { recordRequest } from "../services/logger.ts"
 import { log } from "../util/log.ts"
 import { normalizeModelId } from "../core/models/normalize.ts"
@@ -110,12 +110,23 @@ const statsSink = createBestEffortStatsSink(recordStat, {
  * response), but that means a test can close its KV while a write is still
  * queued, producing a `BadResource` warning and cross-test flakiness. Tests can
  * await this before tearing down their store.
+ *
+ * Draining the sink alone is not sufficient: `recordStat` buffers increments per
+ * date and commits them from a single writer, so a delta can be handed off by
+ * the sink and still be uncommitted. The store-level buffer is flushed here too,
+ * so an empty sink really does mean "nothing left to write".
  */
 export async function drainStatsSinkForTesting(timeoutMs = 5_000): Promise<void> {
 	const deadline = Date.now() + timeoutMs
 	while (Date.now() < deadline) {
 		const { active, queued } = statsSink.snapshot()
-		if (active === 0 && queued === 0) return
+		if (active === 0 && queued === 0) {
+			await drainPendingStats()
+			// A late enqueue may have landed while the buffer was flushing.
+			const after = statsSink.snapshot()
+			if (after.active === 0 && after.queued === 0) return
+			continue
+		}
 		await new Promise((r) => setTimeout(r, 5))
 	}
 }

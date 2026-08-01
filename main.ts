@@ -2,6 +2,7 @@ import { Hono } from "hono"
 import { type Env, EnvConfigError, type LoadedEnv, loadEnv } from "./src/config/env.ts"
 import { closeKv, initKv } from "./src/store/kv.ts"
 import { getSettings, updateSettings } from "./src/store/settings.ts"
+import { drainPendingStats } from "./src/store/stats.ts"
 import { createProxyApp } from "./src/api/proxy-routes.ts"
 import { createAdminApp } from "./src/api/admin/index.ts"
 import { createChatApi } from "./src/api/chat.ts"
@@ -296,7 +297,13 @@ async function main(): Promise<void> {
 			stopScheduler()
 		},
 		drainServer: () => server.shutdown(),
-		flush: flushLogs,
+		flush: async () => {
+			// Counted work must not be lost on exit: stat increments are buffered per
+			// date and committed by a single writer, so a burst can still be pending
+			// after the last response was sent.
+			await drainPendingStats().catch(() => {})
+			await flushLogs()
+		},
 		closeStores: () => {
 			closeChatStore()
 			closeKv()

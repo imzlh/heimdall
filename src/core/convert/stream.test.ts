@@ -181,3 +181,49 @@ Deno.test("anthropic.messages -> openai.chat: ignores frames after message_stop"
 	assertEquals(payloads.some((data) => data.includes("late")), false)
 	assertEquals(events.filter((event) => event.data === "[DONE]").length, 1)
 })
+
+Deno.test("streamed reasoning survives conversion in both directions", () => {
+	// A reasoning model streams its chain-of-thought outside `content`, under
+	// `reasoning_content` or `reasoning`. Anthropic's equivalent is a thinking
+	// block. Without a mapping the visible thinking is dropped on a converted
+	// stream while the non-streaming path keeps it, so the same request returns
+	// reasoning or not depending only on whether the client asked to stream.
+	const outbound = getStreamConverter("openai.chat", "anthropic.messages")!
+	const events = drive(outbound, [
+		'data: {"id":"c1","model":"m","choices":[{"index":0,"delta":{"role":"assistant"}}]}\n\n',
+		'data: {"id":"c1","model":"m","choices":[{"index":0,"delta":{"reasoning_content":"step one"}}]}\n\n',
+		'data: {"id":"c1","model":"m","choices":[{"index":0,"delta":{"reasoning":" step two"}}]}\n\n',
+		'data: {"id":"c1","model":"m","choices":[{"index":0,"delta":{"content":"OK"}}]}\n\n',
+		'data: {"id":"c1","model":"m","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n',
+		"data: [DONE]\n\n",
+	])
+	const starts = events.filter((e) => e.event === "content_block_start")
+		.map((e) => JSON.parse(e.data).content_block.type)
+	// Thinking opens before text and closes before it, matching the order
+	// Anthropic emits, so a client rendering blocks in order does not interleave
+	// reasoning with the answer.
+	assertEquals(starts, ["thinking", "text"])
+
+	const thinking = events.filter((e) => e.event === "content_block_delta")
+		.map((e) => JSON.parse(e.data).delta)
+		.filter((d) => d.type === "thinking_delta")
+		.map((d) => d.thinking)
+		.join("")
+	// Both field spellings are accepted, because providers disagree on which.
+	assertEquals(thinking, "step one step two")
+
+	// The reverse: a thinking_delta becomes the field OpenAI clients read, never
+	// folded into `content`, which would corrupt the answer.
+	const inbound = getStreamConverter("anthropic.messages", "openai.chat")!
+	const back = drive(inbound, [
+		'event: message_start\ndata: {"type":"message_start","message":{"id":"m1","model":"claude","usage":{"input_tokens":3}}}\n\n',
+		'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}\n\n',
+		'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"pondering"}}\n\n',
+		'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"answer"}}\n\n',
+	])
+	const deltas = back.filter((e) => e.data !== "[DONE]")
+		.map((e) => JSON.parse(e.data).choices?.[0]?.delta ?? {})
+	assertEquals(deltas.some((d) => d.reasoning_content === "pondering"), true)
+	assertEquals(deltas.some((d) => d.content === "answer"), true)
+	assertEquals(deltas.some((d) => d.content === "pondering"), false)
+})

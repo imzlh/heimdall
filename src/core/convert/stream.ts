@@ -85,6 +85,8 @@ class OpenAIToAnthropic implements StreamConverter {
 	private msgId = ""
 	private textIndex: number | null = null
 	private textOpen = false
+	private thinkingIndex: number | null = null
+	private thinkingOpen = false
 	private tools = new Map<number, { index: number; open: boolean }>()
 	private nextIndex = 0
 	/** Buffered OpenAI usage (often arrives on a late choices:[] chunk). */
@@ -127,6 +129,17 @@ class OpenAIToAnthropic implements StreamConverter {
 
 	private closeBlocks(): string[] {
 		const out: string[] = []
+		// Thinking opens before text and must close before it, so the block order a
+		// client sees matches the order Anthropic itself emits.
+		if (this.thinkingOpen && this.thinkingIndex !== null) {
+			out.push(
+				encodeSseEvent("content_block_stop", {
+					type: "content_block_stop",
+					index: this.thinkingIndex,
+				}),
+			)
+			this.thinkingOpen = false
+		}
 		if (this.textOpen && this.textIndex !== null) {
 			out.push(
 				encodeSseEvent("content_block_stop", { type: "content_block_stop", index: this.textIndex }),
@@ -193,6 +206,30 @@ class OpenAIToAnthropic implements StreamConverter {
 		if (this.pendingStop) return out
 
 		const delta = (choice?.delta as Record<string, unknown> | undefined) ?? {}
+
+		// Reasoning models stream their chain-of-thought outside `content`, under
+		// `reasoning_content` (DeepSeek, GLM) or `reasoning` (SenseNova). Anthropic's
+		// equivalent is a thinking block, so without this the visible thinking is
+		// silently dropped on a converted stream — for these models that is most of
+		// what was generated, and the non-streaming path already carries it, so the
+		// same request would return reasoning or not depending only on `stream`.
+		const reasoning = delta.reasoning_content ?? delta.reasoning
+		if (typeof reasoning === "string" && reasoning.length > 0) {
+			if (this.thinkingIndex === null) {
+				this.thinkingIndex = this.nextIndex++
+				this.thinkingOpen = true
+				out.push(encodeSseEvent("content_block_start", {
+					type: "content_block_start",
+					index: this.thinkingIndex,
+					content_block: { type: "thinking", thinking: "" },
+				}))
+			}
+			out.push(encodeSseEvent("content_block_delta", {
+				type: "content_block_delta",
+				index: this.thinkingIndex,
+				delta: { type: "thinking_delta", thinking: reasoning },
+			}))
+		}
 
 		const content = delta.content
 		if (typeof content === "string" && content.length > 0) {
@@ -334,6 +371,13 @@ class AnthropicToOpenAI implements StreamConverter {
 				const index = data.index as number
 				const delta = data.delta as Record<string, unknown> | undefined
 				if (delta?.type === "text_delta") return [this.chunk({ content: delta.text })]
+				// Extended thinking becomes the field OpenAI-compatible reasoning models
+				// use, rather than being folded into `content` (which would corrupt the
+				// answer) or dropped. The non-streaming converter does the same, so a
+				// client sees reasoning either way.
+				if (delta?.type === "thinking_delta") {
+					return [this.chunk({ reasoning_content: delta.thinking })]
+				}
 				if (delta?.type === "input_json_delta") {
 					const toolIndex = this.toolMap.get(index) ?? 0
 					return [this.chunk({

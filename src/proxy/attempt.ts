@@ -5,7 +5,7 @@ import type { InboundRequest } from "./request.ts"
 import type { StreamFraming } from "../streaming/sse.ts"
 import { ENDPOINT_PROTOCOL } from "../types/protocol.ts"
 import { getConverter } from "../core/convert/index.ts"
-import { drain, FetchTimeoutError, fetchWithTimeout } from "../util/http.ts"
+import { drain, FetchTimeoutError, fetchWithTimeout, readResponseBody } from "../util/http.ts"
 import { NONSTREAM_RESPONSE_TIMEOUT_MS, SAME_CHANNEL_5XX_RETRIES } from "../config/constants.ts"
 import type { RateLimitSnapshot } from "../types/stats.ts"
 import { mapModel } from "./request.ts"
@@ -305,8 +305,32 @@ export async function runAttempt(
 			}
 		}
 		if (res.status === 401 || res.status === 403) {
-			await drain(res)
-			return { kind: "switch", failure: { status: res.status } }
+			// Some gateways report an exhausted quota as 403 rather than 429, and say
+			// so in the body: `error.type: "rate_limit_error"` with a `Retry-After`
+			// naming the reset. Draining without looking would classify a shared pool
+			// that refills in an hour as a permanently bad credential, benching a
+			// working channel over a transient condition and discarding the provider's
+			// own instruction about when to come back.
+			const { rateLimit, retryAfterMs } = inspectProviderRateLimit(
+				res.headers,
+				ENDPOINT_PROTOCOL[target],
+				Date.now(),
+			)
+			const body = await readResponseBody(
+				res,
+				MAX_AUTH_ERROR_BODY_BYTES,
+				NONSTREAM_RESPONSE_TIMEOUT_MS,
+				options.signal,
+			).catch(() => undefined)
+			return {
+				kind: "switch",
+				failure: {
+					status: res.status,
+					retryAfterMs,
+					rateLimit,
+					quotaExhausted: body !== undefined && declaresRateLimit(body),
+				},
+			}
 		}
 		// Fetch rejects ordinary redirects, but still exposes non-redirect 3xx
 		// statuses such as 300/305/306. None is a completed inference response.
@@ -353,4 +377,31 @@ export async function runAttempt(
 	}
 	// Unreachable (loop always returns), but satisfies the type checker.
 	return { kind: "switch", failure: { error: "exhausted same-channel retries" } }
+}
+
+/** Cap on the 401/403 body read: enough for an error envelope, never a payload. */
+const MAX_AUTH_ERROR_BODY_BYTES = 8 * 1024
+
+/**
+ * Whether an auth-shaped rejection actually declares a quota problem.
+ *
+ * Only an explicit, machine-readable claim counts — `error.type` of
+ * `rate_limit_error`, or a code naming a quota. Matching on prose would guess at
+ * an upstream's wording and could silently downgrade a genuinely revoked key to
+ * a temporary cooldown, which is the failure this must not cause.
+ */
+function declaresRateLimit(body: Uint8Array): boolean {
+	let payload: unknown
+	try {
+		payload = JSON.parse(new TextDecoder().decode(body))
+	} catch {
+		return false
+	}
+	if (!payload || typeof payload !== "object") return false
+	const error = (payload as Record<string, unknown>).error
+	const record = error && typeof error === "object" ? error as Record<string, unknown> : undefined
+	const type = record?.type ?? (payload as Record<string, unknown>).type
+	if (typeof type === "string" && /rate[_-]?limit|quota/i.test(type)) return true
+	const code = record?.code ?? (payload as Record<string, unknown>).code
+	return typeof code === "string" && /rate[_-]?limit|quota|exhaust/i.test(code)
 }

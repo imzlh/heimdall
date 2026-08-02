@@ -541,3 +541,18 @@ Deno.test({
 		}
 	},
 })
+
+Deno.test("a 403 declaring a quota is rate limited, not a dead credential", () => {
+	// Some gateways report an exhausted shared pool as 403 rather than 429. Reading
+	// that as a revoked key benches a working channel for a condition that clears
+	// on its own, and skips the cooldown path that would honor the provider's own
+	// Retry-After.
+	assertEquals(
+		classifyFailure({ status: 403, quotaExhausted: true }, false),
+		{ kind: "rate_limit", dead: false },
+	)
+	// Without that explicit declaration an auth status is still an auth failure:
+	// a genuinely revoked key must not be retried forever.
+	assertEquals(classifyFailure({ status: 403 }, false), { kind: "auth", dead: true })
+	assertEquals(classifyFailure({ status: 401 }, false), { kind: "auth", dead: true })
+})

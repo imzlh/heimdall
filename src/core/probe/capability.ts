@@ -11,7 +11,7 @@ import type {
 import type { Channel } from "../../types/channel.ts"
 import { isServable, normalizeBaseUrl } from "../compat.ts"
 import { drain, fetchWithTimeout, readResponseBody } from "../../util/http.ts"
-import { log } from "../../util/log.ts"
+import { boundText, log, redactText } from "../../util/log.ts"
 import { normalizeModelIds } from "../models/normalize.ts"
 import { discoverChannelModels, probeChannelHealth } from "../../plugins/registry.ts"
 import { resolvePluginBaseUrl } from "../../plugins/context.ts"
@@ -32,10 +32,19 @@ import { buildUpstreamTarget, transportConfiguredModels } from "../upstream-tran
  * ≤100-token budget).
  */
 
-type Existence = "exists" | "missing" | "unauthorized" | "unavailable" | "error"
+type Existence =
+	| "exists"
+	| "missing"
+	| "unauthorized"
+	/** Credential accepted, but the upstream declared its quota spent for now. */
+	| "exhausted"
+	| "unavailable"
+	| "error"
 
 const PROBE_VALIDATION_STATUSES = new Set([400, 409, 415, 422])
 const MAX_PROBE_ERROR_BYTES = 64 * 1024
+/** Cap on an upstream explanation kept for the admin UI. */
+const MAX_PROBE_MESSAGE_CHARS = 300
 const MAX_CONCURRENT_DEPLOYMENT_PROBES = 4
 
 export interface ProbeChannelOptions {
@@ -154,6 +163,35 @@ function isPlausibleEndpointBody(bytes: Uint8Array | undefined, endpoint: string
 	return Array.isArray(record[field])
 }
 
+/**
+ * Read the upstream's own explanation out of a probe response.
+ *
+ * A channel rejected at save time never serves a request, so nothing else will
+ * ever log why. Without this the operator is told only that the source is
+ * "unreachable" and is left to guess between a wrong base URL, a bad key, an
+ * exhausted quota, and an endpoint that answers 200 with prose — which are four
+ * completely different things to go and fix.
+ */
+function upstreamProbeMessage(body: Uint8Array | undefined): string | undefined {
+	if (!body || body.length === 0) return undefined
+	let payload: unknown
+	try {
+		payload = JSON.parse(new TextDecoder().decode(body))
+	} catch {
+		return undefined
+	}
+	if (!payload || typeof payload !== "object") return undefined
+	const record = payload as Record<string, unknown>
+	const error = record.error
+	const nested = error && typeof error === "object" ? error as Record<string, unknown> : undefined
+	for (const candidate of [nested?.message, error, record.msg, record.message, record.detail]) {
+		if (typeof candidate === "string" && candidate.trim()) {
+			return boundText(redactText(candidate), MAX_PROBE_MESSAGE_CHARS)
+		}
+	}
+	return undefined
+}
+
 /** POST an empty body and classify whether the endpoint exists. */
 async function classifyPost(
 	url: string,
@@ -161,7 +199,7 @@ async function classifyPost(
 	azure = false,
 	signal?: AbortSignal,
 	endpoint = "",
-): Promise<Existence> {
+): Promise<{ existence: Existence; message?: string }> {
 	try {
 		const res = await fetchWithTimeout(
 			url,
@@ -169,21 +207,63 @@ async function classifyPost(
 			PROBE_TIMEOUT_MS,
 		)
 		let errorBody: Uint8Array | undefined
-		// A 2xx has to be inspected, not trusted: see isPlausibleEndpointBody.
-		if ((azure && PROBE_VALIDATION_STATUSES.has(res.status)) || res.ok) {
+		// A 2xx has to be inspected, not trusted: see isPlausibleEndpointBody. An
+		// auth-shaped rejection is read too, because a shared pool reports an
+		// exhausted quota as 403 and only the body says so.
+		if (
+			(azure && PROBE_VALIDATION_STATUSES.has(res.status)) || res.ok ||
+			res.status === 401 || res.status === 403
+		) {
 			errorBody = await readResponseBody(res, MAX_PROBE_ERROR_BYTES, PROBE_TIMEOUT_MS, signal)
 		} else {
 			await drain(res)
 		}
-		if (res.status === 404) return "missing"
-		if (res.status === 401 || res.status === 403) return "unauthorized"
-		if (azure && errorBody && isAzureUnsupportedError(errorBody)) return "missing"
-		if (res.ok) return isPlausibleEndpointBody(errorBody, endpoint) ? "exists" : "unavailable"
-		if (PROBE_VALIDATION_STATUSES.has(res.status)) return "exists"
-		return "unavailable"
-	} catch {
-		return "error"
+		const message = upstreamProbeMessage(errorBody)
+		if (res.status === 404) return { existence: "missing" }
+		if (res.status === 401 || res.status === 403) {
+			// A declared quota problem is not a credential problem: the endpoint is
+			// there and the key is accepted, the pool is simply empty for now.
+			return {
+				existence: errorBody && declaresProbeRateLimit(errorBody) ? "exhausted" : "unauthorized",
+				message,
+			}
+		}
+		if (azure && errorBody && isAzureUnsupportedError(errorBody)) return { existence: "missing" }
+		if (res.ok) {
+			return {
+				existence: isPlausibleEndpointBody(errorBody, endpoint) ? "exists" : "unavailable",
+				message,
+			}
+		}
+		if (PROBE_VALIDATION_STATUSES.has(res.status)) return { existence: "exists" }
+		return { existence: "unavailable", message }
+	} catch (err) {
+		return {
+			existence: "error",
+			message: boundText(redactText(String(err)), MAX_PROBE_MESSAGE_CHARS),
+		}
 	}
+}
+
+/**
+ * Whether an auth-shaped probe rejection declares a quota problem. Only an
+ * explicit machine-readable claim counts; matching on prose would guess at an
+ * upstream's wording and could excuse a genuinely revoked key.
+ */
+function declaresProbeRateLimit(body: Uint8Array): boolean {
+	let payload: unknown
+	try {
+		payload = JSON.parse(new TextDecoder().decode(body))
+	} catch {
+		return false
+	}
+	if (!payload || typeof payload !== "object") return false
+	const error = (payload as Record<string, unknown>).error
+	const record = error && typeof error === "object" ? error as Record<string, unknown> : undefined
+	const type = record?.type ?? (payload as Record<string, unknown>).type
+	if (typeof type === "string" && /rate[_-]?limit|quota/i.test(type)) return true
+	const code = record?.code ?? (payload as Record<string, unknown>).code
+	return typeof code === "string" && /rate[_-]?limit|quota|exhaust/i.test(code)
 }
 
 function extractModelIds(data: unknown): string[] | undefined {
@@ -254,38 +334,53 @@ async function probeOpenAI(
 				const modelsTarget = target("models")
 				return fetchModels(modelsTarget.url, modelsTarget.headers, signal)
 			})(),
-		mapWithConcurrency(deployments, MAX_CONCURRENT_DEPLOYMENT_PROBES, async (requestedModel) => {
-			if (signal.aborted) {
-				return {
-					chat: "error" as Existence,
-					completions: "error" as Existence,
-					responses: "error" as Existence,
-					embeddings: "error" as Existence,
-					images: "error" as Existence,
+		mapWithConcurrency<string | undefined, DeploymentProbe>(
+			deployments,
+			MAX_CONCURRENT_DEPLOYMENT_PROBES,
+			async (requestedModel) => {
+				if (signal.aborted) {
+					return {
+						chat: "error" as Existence,
+						completions: "error" as Existence,
+						responses: "error" as Existence,
+						embeddings: "error" as Existence,
+						images: "error" as Existence,
+						messages: [] as string[],
+						aborted: true,
+					}
 				}
-			}
-			const chatTarget = target("chat/completions", requestedModel)
-			const completionsTarget = target("completions", requestedModel)
-			const responsesTarget = target("responses", requestedModel)
-			const embeddingsTarget = target("embeddings", requestedModel)
-			const imagesTarget = target("images/generations", requestedModel)
-			const [chat, completions, responses, embeddings, images] = await Promise.all([
-				classifyPost(chatTarget.url, chatTarget.headers, azure, signal, "chat"),
-				classifyPost(
-					completionsTarget.url,
-					completionsTarget.headers,
-					azure,
-					signal,
-					"completions",
-				),
-				classifyPost(responsesTarget.url, responsesTarget.headers, azure, signal, "responses"),
-				classifyPost(embeddingsTarget.url, embeddingsTarget.headers, azure, signal, "embeddings"),
-				classifyPost(imagesTarget.url, imagesTarget.headers, azure, signal, "images"),
-			])
-			return { chat, completions, responses, embeddings, images }
-		}),
+				const chatTarget = target("chat/completions", requestedModel)
+				const completionsTarget = target("completions", requestedModel)
+				const responsesTarget = target("responses", requestedModel)
+				const embeddingsTarget = target("embeddings", requestedModel)
+				const imagesTarget = target("images/generations", requestedModel)
+				const [chat, completions, responses, embeddings, images] = await Promise.all([
+					classifyPost(chatTarget.url, chatTarget.headers, azure, signal, "chat"),
+					classifyPost(
+						completionsTarget.url,
+						completionsTarget.headers,
+						azure,
+						signal,
+						"completions",
+					),
+					classifyPost(responsesTarget.url, responsesTarget.headers, azure, signal, "responses"),
+					classifyPost(embeddingsTarget.url, embeddingsTarget.headers, azure, signal, "embeddings"),
+					classifyPost(imagesTarget.url, imagesTarget.headers, azure, signal, "images"),
+				])
+				return {
+					chat: chat.existence,
+					completions: completions.existence,
+					responses: responses.existence,
+					embeddings: embeddings.existence,
+					images: images.existence,
+					messages: [chat, completions, responses, embeddings, images]
+						.map((result) => result.message)
+						.filter((message): message is string => message !== undefined),
+				}
+			},
+		),
 	])
-	const endpointState = (name: keyof (typeof deploymentResults)[number]): Existence[] =>
+	const endpointState = (name: EndpointName): Existence[] =>
 		deploymentResults.map((result) => result[name])
 	// Azure deployments are partitioned by model: a gpt-4 deployment serves
 	// chat/completions while an embedding deployment 404s chat yet serves
@@ -295,7 +390,7 @@ async function probeOpenAI(
 	// deployment cannot mask existence proven on another; only a truly absent
 	// endpoint (no deployment ever confirmed it) stays false. Non-Azure channels
 	// probe a single implicit deployment, so this collapses to the old behavior.
-	const supportedAnywhere = (name: keyof (typeof deploymentResults)[number]): boolean =>
+	const supportedAnywhere = (name: EndpointName): boolean =>
 		endpointState(name).some((result) => result === "exists")
 	const endpoints: EndpointSupport = {
 		models: models.exists,
@@ -307,16 +402,23 @@ async function probeOpenAI(
 	}
 	const reachable = (["chat", "completions", "responses", "embeddings", "images"] as const)
 		.some(supportedAnywhere)
-	const inference = deploymentResults.flatMap((result) => Object.values(result))
+	const inference = deploymentResults.flatMap((result) =>
+		[
+			result.chat,
+			result.completions,
+			result.responses,
+			result.embeddings,
+			result.images,
+		] as Existence[]
+	)
+	const upstreamMessages: string[] = [
+		...new Set(deploymentResults.flatMap((result) => result.messages)),
+	]
 	return {
 		reachable,
 		endpoints,
 		models: models.models,
-		error: !reachable && inference.some((result) => result === "unauthorized")
-			? "upstream authentication rejected"
-			: !reachable && inference.some((result) => result === "unavailable" || result === "error")
-			? "upstream inference endpoints are unavailable"
-			: undefined,
+		error: reachable ? undefined : unreachableReason(inference, upstreamMessages),
 	}
 }
 
@@ -344,14 +446,17 @@ async function probeAnthropic(
 		fetchModels(modelsTarget.url, modelsTarget.headers, signal),
 	])
 	const endpoints: EndpointSupport = {
-		messages: messages === "exists",
+		messages: messages.existence === "exists",
 		models: models.exists,
 	}
+	const reachable = messages.existence === "exists"
 	return {
-		reachable: messages === "exists",
+		reachable,
 		endpoints,
 		models: models.models,
-		error: messages === "unauthorized" ? "upstream authentication rejected" : undefined,
+		error: reachable
+			? undefined
+			: unreachableReason([messages.existence], messages.message ? [messages.message] : []),
 	}
 }
 
@@ -538,4 +643,58 @@ export async function probeChannel(
 		pluginHealth: caps.pluginHealth?.healthy,
 	})
 	return caps
+}
+
+/**
+ * Explain why no inference endpoint could be confirmed.
+ *
+ * The reason has to reflect what actually happened to most endpoints, not
+ * whichever verdict is checked first. A source whose endpoints answer 200 with a
+ * status envelope while one of them reports an exhausted quota was previously
+ * reported as "authentication rejected", sending the operator to check a
+ * credential that was never the problem — and a channel rejected at save time
+ * serves no request that would log the truth later.
+ */
+function unreachableReason(
+	inference: readonly Existence[],
+	upstreamMessages: readonly string[],
+): string {
+	const tally = (kind: Existence) => inference.filter((result) => result === kind).length
+	const exhausted = tally("exhausted")
+	const unauthorized = tally("unauthorized")
+	const unavailable = tally("unavailable")
+	const errored = tally("error")
+	// Rank by how many endpoints each verdict actually explains. A source whose
+	// endpoints answer 200 with a status envelope while one reports a spent quota
+	// is misconfigured, not throttled, and naming the minority reason sends the
+	// operator to fix the wrong thing.
+	let reason: string
+	if (exhausted > 0 && exhausted >= unavailable + errored && exhausted >= unauthorized) {
+		reason = "upstream quota is exhausted for now"
+	} else if (unauthorized > 0 && unauthorized >= unavailable + errored) {
+		reason = "upstream authentication rejected"
+	} else if (unavailable > 0) {
+		// The common shape behind this: HTTP 200 carrying a status envelope instead
+		// of a completion, which is what a retired or unrouted endpoint returns.
+		reason = "upstream endpoints did not answer with a usable completion"
+	} else if (errored > 0) {
+		reason = "upstream inference endpoints could not be reached"
+	} else {
+		reason = "upstream inference endpoints are unavailable"
+	}
+	// The upstream's own words are the part an operator can act on.
+	return upstreamMessages.length > 0 ? `${reason}: ${upstreamMessages.join(" | ")}` : reason
+}
+
+/** Endpoints an OpenAI-compatible deployment probe classifies. */
+type EndpointName = "chat" | "completions" | "responses" | "embeddings" | "images"
+
+/**
+ * One deployment's probe verdicts, plus whatever the upstream said about them.
+ * The messages travel with the verdicts because a channel rejected at save time
+ * never serves a request that would log them anywhere else.
+ */
+interface DeploymentProbe extends Record<EndpointName, Existence> {
+	messages: string[]
+	aborted?: boolean
 }

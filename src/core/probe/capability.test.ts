@@ -228,7 +228,14 @@ Deno.test({
 		try {
 			const caps = await probeChannel(channel)
 			assertEquals(caps.openai?.reachable, false)
-			assertEquals(caps.openai?.error, "upstream inference endpoints are unavailable")
+			// The reason names what actually happened rather than a generic
+			// unavailability, because a channel rejected at save time never serves a
+			// request that would explain itself in a log later. A 503 to every endpoint
+			// is a source that answered but produced nothing usable.
+			assertEquals(
+				caps.openai?.error,
+				"upstream endpoints did not answer with a usable completion",
+			)
 			assertEquals(validateChannel(channel, caps).ok, false)
 		} finally {
 			globalThis.fetch = originalFetch
@@ -626,6 +633,81 @@ Deno.test({
 		try {
 			const caps = await probeChannel(testChannel())
 			assertEquals(caps.openai?.endpoints.chat, true)
+		} finally {
+			globalThis.fetch = originalFetch
+		}
+	},
+})
+
+Deno.test({
+	name: "an auth-shaped rejection declaring a quota is not treated as a bad credential",
+	permissions: { env: true, read: true },
+	fn: async () => {
+		const originalFetch = globalThis.fetch
+		// Shared free pools report an exhausted quota as 403 with a rate-limit
+		// envelope. Reading that as a revoked key benches a working channel over a
+		// condition that clears on its own, and discards the reset time the upstream
+		// just supplied.
+		globalThis.fetch = ((input: string | URL | Request) => {
+			const url = String(input instanceof Request ? input.url : input)
+			if (url.includes("/models")) {
+				return Promise.resolve(Response.json({ object: "list", data: [{ id: "m1" }] }))
+			}
+			return Promise.resolve(
+				Response.json({
+					error: {
+						message: "本时段全站额度已用完，请在 今天 21:00 后再试",
+						type: "rate_limit_error",
+						code: "global_fixed_window_quota_exhausted",
+					},
+				}, { status: 403, headers: { "retry-after": "5169" } }),
+			)
+		}) as typeof fetch
+		try {
+			const caps = await probeChannel(testChannel())
+			assertEquals(caps.openai?.reachable, false)
+			// Named as a quota problem, not an authentication one.
+			assertMatch(String(caps.openai?.error), /quota is exhausted/)
+			// And the upstream's own words survive, since this channel will never
+			// serve a request that could log them.
+			assertMatch(String(caps.openai?.error), /21:00/)
+		} finally {
+			globalThis.fetch = originalFetch
+		}
+	},
+})
+
+Deno.test({
+	name: "a status-envelope source is not blamed on authentication",
+	permissions: { env: true, read: true },
+	fn: async () => {
+		const originalFetch = globalThis.fetch
+		// A retired relay answers 200 with a status envelope on most endpoints while
+		// one of them reports a spent quota. Reporting "authentication rejected" here
+		// sends the operator to check a credential that was never the problem.
+		globalThis.fetch = ((input: string | URL | Request) => {
+			const url = String(input instanceof Request ? input.url : input)
+			if (url.includes("/models")) {
+				return Promise.resolve(Response.json({ object: "list", data: [{ id: "m1" }] }))
+			}
+			if (url.includes("/responses")) {
+				return Promise.resolve(
+					Response.json({ error: { message: "no quota", type: "rate_limit_error" } }, {
+						status: 403,
+					}),
+				)
+			}
+			return Promise.resolve(
+				Response.json({ code: 0, msg: "该接口未接入公益站独立网关，旧转发链路已关闭", data: null }),
+			)
+		}) as typeof fetch
+		try {
+			const caps = await probeChannel(testChannel())
+			assertEquals(caps.openai?.reachable, false)
+			const error = String(caps.openai?.error)
+			assertEquals(error.includes("authentication rejected"), false)
+			// The upstream's own explanation is the actionable part.
+			assertMatch(error, /未接入/)
 		} finally {
 			globalThis.fetch = originalFetch
 		}

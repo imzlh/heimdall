@@ -46,6 +46,12 @@ export interface FailureInfo {
 	error?: string
 	/** Sanitized quota metadata observed on the failed response. */
 	rateLimit?: RateLimitSnapshot
+	/**
+	 * The upstream returned an auth-shaped status but declared a quota problem in
+	 * the body. Some gateways report an exhausted shared pool as 403 rather than
+	 * 429, and a refill an hour away is not a bad credential.
+	 */
+	quotaExhausted?: boolean
 }
 
 /** Consecutive failures after which a channel is escalated to `dead`. */
@@ -92,6 +98,13 @@ export function classifyFailure(
 	const s = info.status
 	if (s === 429) return { kind: "rate_limit", dead: false }
 	if (s === 401 || s === 403) {
+		// An upstream that answers with an auth status but declares a quota problem
+		// in its body is rate limited, not misconfigured. Shared free pools do this:
+		// a 403 whose `error.type` is `rate_limit_error`, carrying a `Retry-After`
+		// naming the reset. Reading it as a bad credential benches a working channel
+		// for a condition that clears on its own, and throws away the provider's own
+		// instruction about when to retry.
+		if (info.quotaExhausted) return { kind: "rate_limit", dead: false }
 		// An auth failure is normally a bad key (persistent) -> dead. Some upstreams
 		// misuse 401 for transient throttling; `treat401AsCooldown` opts into that.
 		return { kind: "auth", dead: !treat401AsCooldown }

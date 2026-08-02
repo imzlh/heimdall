@@ -350,6 +350,25 @@ export function relayWithUsage(
 							return
 						}
 						if (pendingFrameIndex < pendingFrames.length || terminalPending) continue
+						// A stream that stops with no terminal marker, no finish reason, and no
+						// usage was cut off mid-answer. The client receives a truncated response
+						// and can tell, because the sentinel is never invented for it; booking
+						// that as a success would credit the channel and overstate the success
+						// rate for a failed inference.
+						//
+						// The test is deliberately narrow, because a false positive benches a
+						// working channel while a false negative only overstates a success rate.
+						// It applies only to a stream whose frames claim to be chat chunks, since
+						// that is the contract promising a finish reason; a provider that omits
+						// the sentinel still reports one, and one that reports neither still
+						// emits usage once generation is done.
+						if (tracker.sawChatChunk && !tracker.sawCompletionSignal && !tracker.usage) {
+							reportStreamFailure(new Error("upstream stream ended before completing"))
+							await finalize("error")
+							closed = true
+							controller.close()
+							return
+						}
 						await finalize("complete")
 						closed = true
 						controller.close()
@@ -562,6 +581,16 @@ export function relayFramedWithUsage(
 						if (tracker.dataEventCount === 0) {
 							const err = new Error("upstream stream ended without data events")
 							reportStreamFailure(err)
+							await finalize("error")
+							closed = true
+							controller.close()
+							return
+						}
+						// Same reasoning as the passthrough relay: no terminal marker, no finish
+						// reason, and no usage means the answer was truncated rather than that
+						// the provider simply omits the sentinel.
+						if (tracker.sawChatChunk && !tracker.sawCompletionSignal && !tracker.usage) {
+							reportStreamFailure(new Error("upstream stream ended before completing"))
 							await finalize("error")
 							closed = true
 							controller.close()

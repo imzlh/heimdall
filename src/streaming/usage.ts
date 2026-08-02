@@ -123,6 +123,19 @@ export class SseUsageTracker {
 	eventCount = 0
 	/** Number of non-empty data events, excluding the `[DONE]` sentinel. */
 	dataEventCount = 0
+	/**
+	 * True once a frame has reported that generation finished, via a
+	 * `finish_reason` or `stop_reason`. Distinguishes a provider that omits the
+	 * terminal sentinel from a stream that was cut off mid-answer.
+	 */
+	sawCompletionSignal = false
+	/**
+	 * True once a frame has arrived that claims to be a chat completion chunk (it
+	 * carries a `choices` array). Only such a stream can be held to the chat
+	 * contract's promise of a finish reason; a relay carrying anything else is not
+	 * making that promise and must not be judged against it.
+	 */
+	sawChatChunk = false
 
 	constructor(framing: StreamFraming = "sse", maxBufferedChars?: number) {
 		this.parser = framing === "sse"
@@ -157,11 +170,47 @@ export class SseUsageTracker {
 		if (payload === "[DONE]") return
 		this.dataEventCount++
 		try {
-			this.usage = mergeUsage(this.usage, extractUsageFromPayload(JSON.parse(payload)))
+			const parsed = JSON.parse(payload)
+			this.usage = mergeUsage(this.usage, extractUsageFromPayload(parsed))
+			if (hasCompletionSignal(parsed)) this.sawCompletionSignal = true
+			if (isChatChunk(parsed)) this.sawChatChunk = true
 		} catch {
 			// ignore malformed frame
 		}
 	}
+}
+
+/**
+ * Whether a frame reports that generation finished on the provider's side.
+ *
+ * A stream can end without its protocol's terminal marker for two very
+ * different reasons, and this is what separates them: a provider that simply
+ * never emits `[DONE]` still marks the last choice with a `finish_reason`, while
+ * a stream cut off mid-generation has neither. Without that distinction, either
+ * a truncated answer is booked as a success or every response from a
+ * sentinel-less provider is booked as a failure.
+ */
+function hasCompletionSignal(payload: unknown): boolean {
+	if (!payload || typeof payload !== "object" || Array.isArray(payload)) return false
+	const record = payload as Record<string, unknown>
+	// OpenAI chat/completions: a per-choice reason on the final chunk.
+	const choices = record.choices
+	if (Array.isArray(choices)) {
+		for (const choice of choices) {
+			if (!choice || typeof choice !== "object") continue
+			const reason = (choice as Record<string, unknown>).finish_reason ??
+				(choice as Record<string, unknown>).stop_reason
+			if (typeof reason === "string" && reason) return true
+		}
+	}
+	// Anthropic messages: the stop reason rides on a delta rather than a choice.
+	const delta = record.delta
+	if (delta && typeof delta === "object") {
+		const reason = (delta as Record<string, unknown>).stop_reason
+		if (typeof reason === "string" && reason) return true
+	}
+	if (typeof record.stop_reason === "string" && record.stop_reason) return true
+	return false
 }
 
 /** Parse usage from a complete (non-streamed) JSON body string. */
@@ -174,4 +223,17 @@ export function extractUsageFromJson(body: string): Usage | undefined {
 	} catch {
 		return undefined
 	}
+}
+
+/**
+ * Whether a frame is shaped like a chat completion chunk.
+ *
+ * The chat protocols promise a finish reason on the final chunk, so a stream of
+ * these frames that simply stops has demonstrably not finished. A relay may also
+ * carry frames of other shapes, and those carry no such promise — judging them
+ * by it would mark every response from such a stream as truncated.
+ */
+function isChatChunk(payload: unknown): boolean {
+	if (!payload || typeof payload !== "object" || Array.isArray(payload)) return false
+	return Array.isArray((payload as Record<string, unknown>).choices)
 }

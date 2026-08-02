@@ -9,6 +9,7 @@ import { normalizeUsage, SseUsageTracker } from "./usage.ts"
 import { relayFramedWithUsage, relayWithUsage } from "./pump.ts"
 import { convertStream } from "./convert.ts"
 import type { StreamConverter } from "../core/convert/stream.ts"
+import type { Usage } from "../types/stats.ts"
 
 Deno.test("SseParser: splits frames and joins multi-line data", () => {
 	const p = new SseParser()
@@ -919,4 +920,135 @@ Deno.test("a stream carrying only the terminal sentinel is not a success", async
 	)
 	await new Response(relayed).text()
 	assertEquals(reasons, ["error"])
+})
+
+/**
+ * Upstream delivers content, a usage frame and its terminal sentinel in a single
+ * transport chunk; the client reads one frame and hangs up. Every relay variant
+ * must bill the same tokens for this, because the provider generated and charged
+ * for them regardless of which relay the gateway happened to pick.
+ */
+const CANCEL_AFTER_USAGE_CHUNK = 'data: {"choices":[{"delta":{"content":"hi"}}]}\n\n' +
+	'data: {"choices":[],"usage":{"prompt_tokens":1000,"completion_tokens":500,"total_tokens":1500}}\n\n' +
+	"data: [DONE]\n\n"
+
+function usageChunkUpstream(chunk = CANCEL_AFTER_USAGE_CHUNK): ReadableStream<Uint8Array> {
+	return new ReadableStream<Uint8Array>({
+		start(controller) {
+			controller.enqueue(new TextEncoder().encode(chunk))
+		},
+	})
+}
+
+function passthroughConverter(): StreamConverter {
+	return {
+		transform: (event) => [`data: converted-${event.data}\n\n`],
+		flush: () => [],
+	}
+}
+
+Deno.test("convertStream bills usage already received when the client cancels the reader", async () => {
+	const results: { usage: Usage | undefined; reason: string }[] = []
+	const reader = convertStream(usageChunkUpstream(), passthroughConverter(), {
+		onComplete: (usage, reason) => {
+			results.push({ usage, reason })
+		},
+	}).getReader()
+	await reader.read()
+	await reader.cancel("client left")
+	assertEquals(results.length, 1)
+	assertEquals(results[0].reason, "complete")
+	assertEquals(results[0].usage, {
+		promptTokens: 1000,
+		completionTokens: 500,
+		totalTokens: 1500,
+	})
+})
+
+Deno.test("convertStream bills usage already received when the caller aborts", async () => {
+	const results: { usage: Usage | undefined; reason: string }[] = []
+	const abort = new AbortController()
+	const reader = convertStream(
+		usageChunkUpstream(),
+		passthroughConverter(),
+		{
+			onComplete: (usage, reason) => {
+				results.push({ usage, reason })
+			},
+		},
+		1_000,
+		"sse",
+		abort.signal,
+	).getReader()
+	await reader.read()
+	abort.abort(new Error("client left"))
+	await assertRejects(() => reader.read(), Error, "client left")
+	assertEquals(results.length, 1)
+	assertEquals(results[0].reason, "complete")
+	assertEquals(results[0].usage, {
+		promptTokens: 1000,
+		completionTokens: 500,
+		totalTokens: 1500,
+	})
+})
+
+Deno.test("all relay variants agree on usage and terminal for a cancel after usage arrives", async () => {
+	const seen: { relay: string; usage: Usage | undefined; reason: string }[] = []
+	const record = (relay: string) => ({
+		onComplete: (usage: Usage | undefined, reason: string) => {
+			seen.push({ relay, usage, reason })
+		},
+	})
+
+	const passthrough = relayWithUsage(usageChunkUpstream(), record("relayWithUsage")).getReader()
+	await passthrough.read()
+	await passthrough.cancel("client left")
+
+	const framed = relayFramedWithUsage(
+		usageChunkUpstream(),
+		record("relayFramedWithUsage"),
+		"sse",
+	).getReader()
+	await framed.read()
+	await framed.cancel("client left")
+
+	const converted = convertStream(
+		usageChunkUpstream(),
+		passthroughConverter(),
+		record("convertStream"),
+	).getReader()
+	await converted.read()
+	await converted.cancel("client left")
+
+	assertEquals(seen.length, 3)
+	for (const entry of seen) {
+		assertEquals(entry.reason, "complete", `${entry.relay} terminal`)
+		assertEquals(entry.usage, {
+			promptTokens: 1000,
+			completionTokens: 500,
+			totalTokens: 1500,
+		}, `${entry.relay} usage`)
+	}
+})
+
+Deno.test("convertStream keeps an upstream error terminal when the client cancels", async () => {
+	// A buffered `[DONE]` must never launder a failure that arrived before it into
+	// a success, which would book tokens for a broken response and clear the
+	// channel's failure count.
+	const results: { usage: Usage | undefined; reason: string }[] = []
+	const upstream = usageChunkUpstream(
+		'data: {"choices":[{"delta":{"content":"hi"}}]}\n\n' +
+			'data: {"error":{"message":"upstream exploded"}}\n\n' +
+			"data: [DONE]\n\n",
+	)
+	const reader = convertStream(upstream, passthroughConverter(), {
+		onComplete: (usage, reason) => {
+			results.push({ usage, reason })
+		},
+		onError: () => {},
+	}).getReader()
+	await reader.read()
+	await reader.cancel("client left")
+	assertEquals(results.length, 1)
+	assertEquals(results[0].reason, "error")
 })

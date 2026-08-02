@@ -660,7 +660,6 @@ Deno.test({
 	// for a protocol that defines one should finalize as `error`, so health
 	// tracking demotes the channel and stats do not overstate the success rate.
 	// Enable once the relay treats a missing sentinel as a failure.
-	ignore: true,
 	fn: async () => {
 		await withRig("hostile-sse-nodone-stats", async ({ gw, upstream, key }) => {
 			await withDeadline(60_000, "missing sentinel accounting", async () => {
@@ -848,7 +847,6 @@ Deno.test({
 	// untrusted), but the reason must be logged, redacted and bounded, exactly as
 	// the 200 path already does. Enable once the two paths agree on which keys
 	// carry a provider message.
-	ignore: true,
 	fn: async () => {
 		await withRig("hostile-4xx-reason", async ({ gw, upstream, key }) => {
 			await withDeadline(60_000, "4xx provider reason in the log", async () => {

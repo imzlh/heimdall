@@ -1,10 +1,12 @@
 import { assert, assertEquals } from "@std/assert"
 import type { ChannelHealth } from "../types/stats.ts"
 import {
+	AUTH_DEAD_THRESHOLD,
 	backoffMs,
 	classifyFailure,
 	DEAD_ESCALATION_THRESHOLD,
 	healthAfterFailure,
+	healthAfterSuccess,
 	isProbeEligible,
 	isSelectable,
 	jitteredMs,
@@ -15,7 +17,9 @@ import {
 	selectionTier,
 } from "./health.ts"
 import {
+	DEAD_RECOVERY_MS,
 	MAX_BACKOFF_MS,
+	PROBE_INTERVAL_MS,
 	RATE_LIMIT_COOLDOWN_MS,
 	SERVICE_UNAVAILABLE_MS,
 } from "../config/constants.ts"
@@ -201,6 +205,8 @@ Deno.test("promoteExpired: expired cooldown -> uncertain", () => {
 
 Deno.test("isSelectable: dead never, active cooldown never, uncertain yes", () => {
 	const now = 10_000
+	// A `dead` record with no recorded failure time has no measurable bench time,
+	// so it stays out of selection.
 	assert(!isSelectable(h({ status: "dead" }), now))
 	assert(!isSelectable(h({ status: "cooldown", cooldownUntil: 20_000 }), now))
 	assert(isSelectable(h({ status: "uncertain" }), now))
@@ -225,6 +231,139 @@ Deno.test("selectionTier ordering", () => {
 	assert(selectionTier("available") < selectionTier("uncertain"))
 	assert(selectionTier("uncertain") < selectionTier("cooldown"))
 	assert(selectionTier("cooldown") < selectionTier("dead"))
+})
+
+Deno.test("promoteExpired: a benched dead channel decays back to uncertain", () => {
+	const failedAt = 1_000_000
+	const dead = h({ status: "dead", consecutiveFailures: 9, lastFailureAt: failedAt })
+
+	// Still benched one tick before the window closes.
+	assertEquals(promoteExpired(dead, failedAt + DEAD_RECOVERY_MS - 1).status, "dead")
+	assert(!isSelectable(dead, failedAt + DEAD_RECOVERY_MS - 1))
+
+	// Once the bench time is served it is selectable again, at the back of the
+	// order. Without this a `dead` channel needed a probe success to return, and
+	// nothing guarantees a probe can ever succeed.
+	const recovered = promoteExpired(dead, failedAt + DEAD_RECOVERY_MS)
+	assertEquals(recovered.status, "uncertain")
+	assertEquals(recovered.cooldownUntil, undefined)
+	assert(isSelectable(dead, failedAt + DEAD_RECOVERY_MS))
+	// And it stays recoverable arbitrarily far in the future.
+	assert(isSelectable(dead, failedAt + 1e12))
+})
+
+Deno.test("probe failures alone never escalate a channel to dead", () => {
+	const channel = cooldownChannel()
+	// An idle channel whose upstream is simply slower than the probe budget: every
+	// sweep reports it unreachable and nothing ever resets consecutiveFailures.
+	// This used to reach `dead` after DEAD_ESCALATION_THRESHOLD sweeps and then
+	// stay there forever, because only a probe success could clear it.
+	let health: ChannelHealth | null = null
+	let now = 1_000_000
+	for (let sweep = 0; sweep < DEAD_ESCALATION_THRESHOLD * 3; sweep++) {
+		health = healthAfterFailure(
+			channel,
+			health,
+			{ error: "probe unreachable" },
+			{ probe: true },
+			now,
+			() => 0.5,
+		)
+		assertEquals(
+			health.status,
+			"cooldown",
+			`sweep ${sweep + 1} must stay in cooldown, not escalate to dead`,
+		)
+		now += PROBE_INTERVAL_MS
+	}
+	// The backoff still grew — probe evidence is not ignored, it just cannot be
+	// the sole cause of removal from the pool.
+	assertEquals(health?.consecutiveFailures, DEAD_ESCALATION_THRESHOLD * 3)
+	// The bench is bounded by MAX_BACKOFF_MS rather than permanent: once the last
+	// cooldown expires the channel is selectable again with no probe success
+	// required, so real traffic gets the chance to settle the question.
+	assertEquals(health?.status, "cooldown")
+	assert((health?.cooldownUntil ?? 0) <= (health?.lastFailureAt ?? 0) + MAX_BACKOFF_MS)
+	assert(isSelectable(health!, (health?.cooldownUntil ?? 0) + 1), "recovers without a probe")
+})
+
+Deno.test("a probe auth rejection cools down instead of killing the channel", () => {
+	const channel = cooldownChannel()
+	const now = 2_000_000
+	// The probe posts a synthetic body from the control plane. An upstream that
+	// answers it with 401 has not proven that a real request's credential is bad,
+	// so this must not be the evidence that removes the channel.
+	let health = healthAfterFailure(
+		channel,
+		null,
+		{ status: 401, error: "upstream authentication rejected" },
+		{ probe: true },
+		now,
+		() => 0.5,
+	)
+	assertEquals(health.status, "cooldown")
+	assertEquals(health.cooldownUntil, now + RATE_LIMIT_COOLDOWN_MS)
+
+	// Repeated probe rejections keep it benched but never dead, so the decay
+	// anchor cannot be refreshed forever by the probe loop itself.
+	for (let i = 0; i < 10; i++) {
+		health = healthAfterFailure(
+			channel,
+			health,
+			{ status: 401, error: "upstream authentication rejected" },
+			{ probe: true },
+			now,
+			() => 0.5,
+		)
+		assertEquals(health.status, "cooldown")
+	}
+
+	// Real traffic that succeeds clears it outright.
+	const recovered = healthAfterSuccess(channel.id, health, {}, now)
+	assertEquals(recovered.status, "available")
+	assertEquals(recovered.consecutiveFailures, 0)
+})
+
+Deno.test("a single live auth failure cools down; two consecutive escalate to dead", () => {
+	const channel = cooldownChannel()
+	const now = 4_000_000
+	const auth = { status: 401 as const, error: "HTTP 401" }
+
+	// One 401 is a key rotation seen mid-flight or an odd request shape, not proof
+	// of a bad key. It costs a cooldown, not the channel's place in the pool.
+	const first = healthAfterFailure(channel, null, auth, {}, now, () => 0.5)
+	assertEquals(first.status, "cooldown")
+	assertEquals(first.consecutiveFailures, 1)
+	assertEquals(first.cooldownUntil, now + RATE_LIMIT_COOLDOWN_MS)
+
+	// A success in between proves the credential works and resets the evidence.
+	const cleared = healthAfterSuccess(channel.id, first, {}, now)
+	const afterClear = healthAfterFailure(channel, cleared, auth, {}, now, () => 0.5)
+	assertEquals(afterClear.status, "cooldown")
+	assertEquals(afterClear.consecutiveFailures, 1)
+
+	// Two consecutive auth failures still fail fast, well before the generic
+	// DEAD_ESCALATION_THRESHOLD.
+	const second = healthAfterFailure(channel, first, auth, {}, now, () => 0.5)
+	assertEquals(second.consecutiveFailures, AUTH_DEAD_THRESHOLD)
+	assertEquals(second.status, "dead")
+	assertEquals(second.cooldownUntil, undefined)
+	assert(!isSelectable(second, now))
+
+	// ...and that dead state is still recoverable, so a genuinely rotated key that
+	// starts working again does not need the channel to be recreated.
+	assert(isSelectable(second, now + DEAD_RECOVERY_MS))
+	assertEquals(promoteExpired(second, now + DEAD_RECOVERY_MS).status, "uncertain")
+})
+
+Deno.test("treat401AsCooldown still avoids dead entirely for live auth failures", () => {
+	const channel = cooldownChannel({ treat401AsCooldown: true })
+	const now = 6_000_000
+	let health: ChannelHealth | null = null
+	for (let i = 0; i < AUTH_DEAD_THRESHOLD + 2; i++) {
+		health = healthAfterFailure(channel, health, { status: 401 }, {}, now, () => 0.5)
+		assertEquals(health.status, "cooldown")
+	}
 })
 
 Deno.test({

@@ -5,6 +5,7 @@ import type { ChannelHealth } from "../types/stats.ts"
 import { getCapabilities } from "../store/capabilities.ts"
 import { deleteChannel, getHealth } from "../store/channels.ts"
 import { closeKv, KV_KEYS, setKvForTesting } from "../store/kv.ts"
+import { DEAD_ESCALATION_THRESHOLD } from "./health.ts"
 import {
 	createProbeSweepRunner,
 	PROBE_CONCURRENCY,
@@ -381,8 +382,7 @@ Deno.test({
 })
 
 Deno.test({
-	name:
-		"probeOne treats explicit authentication rejection as dead but keeps network errors transient",
+	name: "probeOne benches an authentication rejection without killing the channel",
 	permissions: { env: true, read: true, write: true },
 	fn: async () => {
 		const kv = await Deno.openKv(":memory:")
@@ -418,7 +418,15 @@ Deno.test({
 				},
 			}))
 
-			assertEquals(authResult?.status, "dead")
+			// A probe sends a synthetic request from the control plane, so a 401 to
+			// *it* is not proof that a real request's credential is rejected — some
+			// relays 401 an empty probe body, and some answer probes from a
+			// different auth path entirely. Escalating on that evidence removed a
+			// working channel from the pool with no way back, because leaving `dead`
+			// required the very probe that kept failing to start succeeding.
+			// A cooldown still benches the channel immediately; the `dead` verdict
+			// is reserved for repeated failures of real traffic.
+			assertEquals(authResult?.status, "cooldown")
 			assertEquals(networkResult?.status, "cooldown")
 			const authProtocol = await kv.get<ChannelHealth>(
 				KV_KEYS.protocolHealth(authChannel.id, "openai"),
@@ -426,8 +434,53 @@ Deno.test({
 			const networkProtocol = await kv.get<ChannelHealth>(
 				KV_KEYS.protocolHealth(networkChannel.id, "openai"),
 			)
-			assertEquals(authProtocol.value?.status, "dead")
+			assertEquals(authProtocol.value?.status, "cooldown")
 			assertEquals(networkProtocol.value?.status, "cooldown")
+			// The auth failure is still recorded and still classified as auth, so the
+			// admin UI shows the real reason and the backoff uses the auth base.
+			assertEquals(authProtocol.value?.lastError, "upstream authentication rejected")
+		} finally {
+			closeKv()
+		}
+	},
+})
+
+Deno.test({
+	name: "repeated probe sweeps never remove an idle channel from the pool",
+	permissions: { env: true, read: true, write: true },
+	fn: async () => {
+		const kv = await Deno.openKv(":memory:")
+		setKvForTesting(kv)
+		const slow = channel("probe-idle-never-dies")
+		slow.compat = { openai: { baseUrl: "https://slow.example", models: ["model"] } }
+
+		try {
+			await kv.set(KV_KEYS.channel(slow.id), slow)
+			// An upstream slower than the probe budget: unreachable on every sweep,
+			// with no live traffic to ever reset the failure counter. This is the
+			// idle-channel death spiral — enough sweeps used to reach `dead`, and
+			// `dead` could only be left via a probe success that never came.
+			let last: ChannelHealth | null = null
+			for (let sweep = 0; sweep < DEAD_ESCALATION_THRESHOLD * 2; sweep++) {
+				last = await probeOne(slow, async () => ({
+					probedAt: sweep + 1,
+					openai: {
+						reachable: false,
+						endpoints: {},
+						error: "channel capability probe timed out after 30000ms",
+					},
+				}))
+				assertEquals(last?.status, "cooldown", `sweep ${sweep + 1} must not be dead`)
+			}
+			assertEquals(last?.consecutiveFailures, DEAD_ESCALATION_THRESHOLD * 2)
+
+			// And a later success fully restores it.
+			const recovered = await probeOne(slow, async () => ({
+				probedAt: 999,
+				openai: { reachable: true, endpoints: { chat: true }, models: ["model"] },
+			}))
+			assertEquals(recovered?.status, "available")
+			assertEquals(recovered?.consecutiveFailures, 0)
 		} finally {
 			closeKv()
 		}

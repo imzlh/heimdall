@@ -3,6 +3,7 @@ import type { ChannelHealth, HealthStatus, RateLimitSnapshot } from "../types/st
 import type { WireProtocol } from "../types/protocol.ts"
 import {
 	COOLDOWN_JITTER_RATIO,
+	DEAD_RECOVERY_MS,
 	MAX_BACKOFF_MS,
 	NETWORK_ERROR_MS,
 	PROBE_INTERVAL_MS,
@@ -21,6 +22,11 @@ import { getKv, KV_KEYS } from "../store/kv.ts"
  *     and easily-desynced flag.
  *   - Cooldown expiry is computed purely (`promoteExpired`) and is NEVER
  *     persisted from the hot selection path (no write-on-read).
+ *   - No status is terminal. `dead` is the longest bench available, not a
+ *     grave: it decays back to `uncertain` after `DEAD_RECOVERY_MS`, and only
+ *     data-plane failures can put a channel there in the first place. There is
+ *     no operator-facing health reset, so any state a channel can reach without
+ *     human help must also be one it can leave without human help.
  */
 
 export type FailureKind =
@@ -46,6 +52,20 @@ export interface FailureInfo {
 export const DEAD_ESCALATION_THRESHOLD = 8
 
 /**
+ * Consecutive persistent-class (auth) failures required to escalate to `dead`.
+ *
+ * A bad key really is persistent, so failing fast is deliberate — waiting for
+ * `DEAD_ESCALATION_THRESHOLD` would keep feeding doomed traffic to a channel
+ * that cannot answer. But a *single* 401 is not proof of a bad key: a key
+ * rotation observed mid-flight, a relay that 401s one unusual request shape, or
+ * an upstream briefly returning 401 instead of 429 all produce exactly one.
+ * Requiring a second consecutive auth failure keeps the fast-fail (two strikes
+ * instead of eight) while making a one-off blip cost a cooldown rather than the
+ * channel's place in the pool.
+ */
+export const AUTH_DEAD_THRESHOLD = 2
+
+/**
  * Floor for any cooldown produced by a failure transition.
  *
  * A cooldown that expires at (or before) the instant it is written is not a
@@ -56,7 +76,15 @@ export const DEAD_ESCALATION_THRESHOLD = 8
  */
 export const MIN_COOLDOWN_MS = 1_000
 
-/** Classify an upstream failure into a cooldown kind + whether it is fatal. */
+/**
+ * Classify an upstream failure into a cooldown kind + whether it is
+ * persistent-class evidence.
+ *
+ * `dead` here means "this failure kind indicates a persistent fault", not "kill
+ * the channel now": the caller still requires `AUTH_DEAD_THRESHOLD` consecutive
+ * occurrences before escalating, so one transient auth blip cannot bench a
+ * channel indefinitely.
+ */
 export function classifyFailure(
 	info: FailureInfo,
 	treat401AsCooldown: boolean,
@@ -122,15 +150,40 @@ export function selectionTier(status: HealthStatus): number {
 }
 
 /**
- * Pure cooldown-expiry promotion. A cooldown whose deadline has passed becomes
- * `uncertain` (recovered-but-unconfirmed). Callers use this for in-memory
- * decisions; the probe loop persists the confirmed result.
+ * Pure expiry promotion. A cooldown whose deadline has passed becomes
+ * `uncertain` (recovered-but-unconfirmed), and so does a `dead` channel that has
+ * been benched for `DEAD_RECOVERY_MS`. Callers use this for in-memory decisions;
+ * the probe loop persists the confirmed result.
+ *
+ * The `dead` decay is what makes `dead` recoverable at all. `consecutiveFailures`
+ * decays only on success, and a `dead` channel is excluded from live selection,
+ * so it can never earn that success from traffic — leaving a probe success as the
+ * sole exit. When probes cannot succeed (a stalled or probe-hostile upstream, or
+ * simply a probe budget tighter than the upstream's real latency) that exit does
+ * not exist and the channel is gone until someone deletes and recreates it.
+ * Decaying to `uncertain` returns it to the back of the selection order, where a
+ * single real request can either restore it or re-bench it on the evidence of
+ * actual traffic.
+ *
+ * `lastFailureAt` is the anchor, so a channel that keeps failing keeps getting
+ * re-benched for another full window instead of flapping back every interval. A
+ * record with no `lastFailureAt` has no measurable bench time and stays `dead`.
  */
 export function promoteExpired(health: ChannelHealth, now = Date.now()): ChannelHealth {
 	if (health.status === "cooldown" && (health.cooldownUntil ?? 0) <= now) {
 		return { ...health, status: "uncertain", cooldownUntil: undefined }
 	}
+	if (health.status === "dead" && isDeadRecoverable(health, now)) {
+		return { ...health, status: "uncertain", cooldownUntil: undefined }
+	}
 	return health
+}
+
+/** Has a `dead` channel served its bench time and earned another attempt? */
+function isDeadRecoverable(health: ChannelHealth, now: number): boolean {
+	const since = health.lastFailureAt
+	if (since === undefined || !Number.isFinite(since)) return false
+	return now - since >= DEAD_RECOVERY_MS
 }
 
 /** Is this (already promoted) health record eligible for live selection? */
@@ -202,9 +255,25 @@ export function healthAfterFailure(
 	const current = prior ?? initialHealth(channel.id)
 	const { kind, dead } = classifyFailure(info, channel.treat401AsCooldown === true)
 	const failures = current.consecutiveFailures + 1
+	// `dead` is reserved for data-plane evidence. A probe is a cheap synthetic
+	// liveness check and is never the sole reason a channel leaves the pool:
+	//
+	//   - Probe failures alone used to accumulate on a perfectly idle channel.
+	//     Nothing resets `consecutiveFailures` without a success, and a `dead`
+	//     channel gets no traffic that could produce one, so ~8 sweeps of pure
+	//     idleness permanently removed a channel no real request had ever failed.
+	//   - The probe's request shape is not a real request's. An upstream that
+	//     rejects an empty probe body with 401, or that answers the probe from a
+	//     different auth path, is not evidence that a live credential is bad.
+	//
+	// Probe failures still drive the backoff below — growing the bench when an
+	// upstream looks unreachable is correct — but the verdict that removes a
+	// channel from selection outright waits for real traffic.
+	const threshold = dead ? AUTH_DEAD_THRESHOLD : DEAD_ESCALATION_THRESHOLD
+	const escalate = !opts.probe && failures >= threshold
 	let status: HealthStatus
 	let cooldownUntil: number | undefined
-	if (dead || failures >= DEAD_ESCALATION_THRESHOLD) {
+	if (escalate) {
 		status = "dead"
 		cooldownUntil = undefined
 	} else {

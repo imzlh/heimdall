@@ -25,6 +25,22 @@ export const MAX_BACKOFF_MS = 30 * 60_000
  * down, expire, and are re-probed in lockstep.
  */
 export const COOLDOWN_JITTER_RATIO = 0.2
+/**
+ * How long a `dead` channel stays out of live selection before it decays back to
+ * `uncertain` and is given another chance.
+ *
+ * `dead` must be a long bench, never a grave. `consecutiveFailures` only decays
+ * on success, and a `dead` channel receives no traffic that could produce one,
+ * so without a time-based exit the only escape is a successful probe. Any
+ * condition that keeps probes failing — a tight probe budget against a slow
+ * upstream, a probe-only network path, an upstream that rejects the probe's
+ * request shape — therefore removed the channel from the pool permanently, with
+ * no operator-visible way back short of deleting and recreating it.
+ *
+ * Anchored on `lastFailureAt`, so a channel that keeps failing keeps being
+ * re-benched rather than flapping every interval.
+ */
+export const DEAD_RECOVERY_MS = 30 * 60_000
 
 // ---------------------------------------------------------------------------
 // Probing (active health recovery)
@@ -32,10 +48,26 @@ export const COOLDOWN_JITTER_RATIO = 0.2
 
 /** How often the background probe loop runs. */
 export const PROBE_INTERVAL_MS = 5 * 60_000
-/** Per-probe upstream timeout. */
-export const PROBE_TIMEOUT_MS = 5_000
-/** Hard wall-clock deadline for one complete channel capability probe. */
-export const CHANNEL_PROBE_TIMEOUT_MS = 5_000
+/**
+ * Per-request upstream timeout inside a capability probe.
+ *
+ * This has to stay in proportion to what a real request is allowed (see
+ * `NONSTREAM_RESPONSE_TIMEOUT_MS`). A probe that gives up far sooner than the
+ * data plane does not measure "is this channel usable?", it measures "is this
+ * channel fast?" — and a slow-but-working upstream (reasoning models, cold-start
+ * relays, queueing proxies) then reports as unreachable on every single sweep
+ * while serving live traffic perfectly well. Being generous here costs a stalled
+ * probe some wall-clock; being stingy silently benched healthy capacity.
+ */
+export const PROBE_TIMEOUT_MS = 30_000
+/**
+ * Hard wall-clock deadline for one complete channel capability probe.
+ *
+ * Larger than `PROBE_TIMEOUT_MS` because one probe fans out across protocols and
+ * optional plugin hooks. Interactive callers (an admin saving a channel) pass a
+ * shorter explicit budget rather than making this default stricter for everyone.
+ */
+export const CHANNEL_PROBE_TIMEOUT_MS = 45_000
 
 // ---------------------------------------------------------------------------
 // Proxy attempts / retries

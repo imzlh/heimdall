@@ -897,3 +897,26 @@ Deno.test("convertStream accepts NDJSON framing in its fifth argument", async ()
 	assertEquals(seen, ['{"n":1}', '{"n":2}'])
 	assertEquals(body, 'data: converted-{"n":1}\n\ndata: converted-{"n":2}\n\n')
 })
+
+Deno.test("a stream carrying only the terminal sentinel is not a success", async () => {
+	// An upstream that answers with nothing but `data: [DONE]` produced no output,
+	// so booking it as a success cleared its failure count and kept it winning
+	// selection while serving empty responses. The sentinel is framing, not
+	// content, so it must not satisfy the zero-content guard.
+	const reasons: string[] = []
+	const relayed = relayWithUsage(
+		new ReadableStream<Uint8Array>({
+			start(controller) {
+				controller.enqueue(new TextEncoder().encode("data: [DONE]\n\n"))
+				controller.close()
+			},
+		}),
+		{
+			onComplete: (_usage, reason) => {
+				reasons.push(reason)
+			},
+		},
+	)
+	await new Response(relayed).text()
+	assertEquals(reasons, ["error"])
+})

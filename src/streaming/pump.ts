@@ -264,7 +264,13 @@ export function relayWithUsage(
 		else if (tracker.protocolError) {
 			reason = "error"
 			reportStreamFailure(tracker.protocolError)
-		} else if (tracker.terminal) reason = tracker.terminal
+		} else if (tracker.terminal && reason !== "error") {
+			// A caller that already decided "error" wins. A `[DONE]` seen earlier in a
+			// stream that then produced nothing usable must not relabel the outcome as
+			// a clean completion, which would clear the channel's failure count and
+			// book a success for a response the client never received.
+			reason = tracker.terminal
+		}
 		reportProviderError()
 		try {
 			await callbacks.onComplete(tracker.usage, reason)
@@ -317,7 +323,17 @@ export function relayWithUsage(
 						closed = true
 						reportProviderError()
 						await (terminalCancellation ?? cancelUpstream(tracker.providerError))
-						await finalize(terminalPending)
+						// A terminal marker with no content before it is not a completed
+						// response. This branch runs before the EOF guard below, so without
+						// checking here a stream of nothing but `data: [DONE]` was booked as
+						// a success — clearing the channel's failure count and keeping it
+						// selectable while it served empty replies.
+						if (tracker.dataEventCount === 0) {
+							reportStreamFailure(new Error("upstream stream ended without data events"))
+							await finalize("error")
+						} else {
+							await finalize(terminalPending)
+						}
 						controller.close()
 						return
 					}
@@ -468,7 +484,13 @@ export function relayFramedWithUsage(
 		else if (tracker.protocolError) {
 			reason = "error"
 			reportStreamFailure(tracker.protocolError)
-		} else if (tracker.terminal) reason = tracker.terminal
+		} else if (tracker.terminal && reason !== "error") {
+			// A caller that already decided "error" wins. A `[DONE]` seen earlier in a
+			// stream that then produced nothing usable must not relabel the outcome as
+			// a clean completion, which would clear the channel's failure count and
+			// book a success for a response the client never received.
+			reason = tracker.terminal
+		}
 		reportProviderError()
 		try {
 			await callbacks.onComplete(tracker.usage, reason)

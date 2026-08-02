@@ -80,6 +80,16 @@ export class ChatWsSession {
 	#chain: Promise<void> = Promise.resolve()
 	#send: ChatWsSendFn
 	#emit: ChatWsEmitFn
+	/**
+	 * Conversations this socket has actually sent to.
+	 *
+	 * `activeConversationRuns` is process-wide and keyed only by conversation id,
+	 * so aborting straight from it let any connected client cancel any other
+	 * client's generation just by naming a conversation — and ids are handed out
+	 * in plaintext by `GET /api/chat/conversations`. A `stop` may only reach a
+	 * conversation this socket itself started.
+	 */
+	#owned = new Set<string>()
 
 	constructor(send: ChatWsSendFn, emit: ChatWsEmitFn) {
 		this.#send = send
@@ -111,8 +121,9 @@ export class ChatWsSession {
 		}
 		if (payload.type === "stop") {
 			// Immediate abort; do not queue behind the in-flight send.
-			if (payload.conversationId) {
-				activeConversationRuns.get(payload.conversationId)?.controller.abort()
+			const target = payload.conversationId?.trim()
+			if (target && this.#owned.has(target)) {
+				activeConversationRuns.get(target)?.controller.abort()
 			}
 			this.#active?.abort()
 			return Promise.resolve()
@@ -123,6 +134,12 @@ export class ChatWsSession {
 		// WebSocket, while allowing a detached run to finish in the background.
 		this.#active?.abort()
 		const conversationId = payload.conversationId?.trim() || undefined
+		// Hand the orchestrator the same normalized id the registry is keyed on.
+		// An id with surrounding whitespace used to key the registry trimmed while
+		// the orchestrator looked up the raw string, found nothing, and silently
+		// created a second conversation — forking the history and bypassing the
+		// single-run-per-conversation ordering the registry exists to provide.
+		payload = { ...payload, conversationId }
 		const priorConversationRun = conversationId
 			? activeConversationRuns.get(conversationId)
 			: undefined
@@ -135,8 +152,11 @@ export class ChatWsSession {
 		}
 		const run = Promise.all(predecessors.map((pending) => pending.catch(() => {}))).then(
 			async () => {
-				if (controller.signal.aborted) return
+				// Clean up even when the run is aborted before it starts: returning
+				// early used to skip the `finally`, leaving `#active` set forever and a
+				// dead controller pinned in the process-wide registry.
 				try {
+					if (controller.signal.aborted) return
 					await this.#send(payload, this.#emit, { signal: controller.signal })
 				} catch (err) {
 					this.#emit({
@@ -156,6 +176,7 @@ export class ChatWsSession {
 		)
 		this.#chain = run.catch(() => {})
 		if (conversationId) {
+			this.#owned.add(conversationId)
 			activeConversationRuns.set(conversationId, {
 				controller,
 				settled: this.#chain,

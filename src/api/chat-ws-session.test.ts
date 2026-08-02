@@ -152,3 +152,70 @@ Deno.test("validateChatWsClientEvent throwing is observable via assertRejects", 
 		validateChatWsClientEvent({ type: "send", model: "x".repeat(600) })
 	})
 })
+
+Deno.test("a stop cannot abort a conversation this socket never sent to", async () => {
+	resetActiveChatWsRunsForTesting()
+	const started = deferred()
+	const gate = deferred()
+	let victimAborted = false
+	const victim = new ChatWsSession(
+		(_input, _emit, { signal }) => {
+			signal.addEventListener("abort", () => {
+				victimAborted = true
+			})
+			started.resolve()
+			return gate.promise
+		},
+		() => {},
+	)
+	const victimRun = victim.handleFrame(
+		JSON.stringify({ type: "send", model: "gpt-4", conversationId: "victim-conv" }),
+	)
+	await started.promise
+
+	// The run registry is process-wide and keyed only by conversation id, and ids
+	// are handed out in plaintext by the conversation list. Without an ownership
+	// check any connected client could cancel any other client's generation just
+	// by naming it.
+	const attacker = new ChatWsSession(() => Promise.resolve(), () => {})
+	await attacker.handleFrame(
+		JSON.stringify({ type: "stop", conversationId: "victim-conv" }),
+	)
+	assert(!victimAborted, "a foreign socket must not be able to abort this run")
+
+	// The owner can still stop its own run.
+	await victim.handleFrame(JSON.stringify({ type: "stop", conversationId: "victim-conv" }))
+	assert(victimAborted, "the owning socket must still be able to stop its run")
+	gate.resolve()
+	await victimRun
+})
+
+Deno.test("a send aborted before it starts still releases its registry entry", async () => {
+	resetActiveChatWsRunsForTesting()
+	const session = new ChatWsSession(() => Promise.resolve(), () => {})
+	// Queue a send, then stop it while it is still waiting behind the chain. The
+	// early-return path used to skip cleanup, leaving the session permanently
+	// "busy" and a dead controller pinned in the process-wide registry.
+	const queued = session.handleFrame(
+		JSON.stringify({ type: "send", model: "gpt-4", conversationId: "c-leak" }),
+	)
+	await session.handleFrame(JSON.stringify({ type: "stop", conversationId: "c-leak" }))
+	await queued
+	assert(!session.hasActiveRun, "an aborted queued send must not leave the session active")
+})
+
+Deno.test("a conversationId with surrounding whitespace reaches the orchestrator normalized", async () => {
+	resetActiveChatWsRunsForTesting()
+	let seen: string | undefined = "unset"
+	const session = new ChatWsSession((input) => {
+		seen = input.conversationId
+		return Promise.resolve()
+	}, () => {})
+	await session.handleFrame(
+		JSON.stringify({ type: "send", model: "gpt-4", conversationId: "  c-trim  " }),
+	)
+	// The registry keys on the trimmed id. If the orchestrator received the raw
+	// string it would fail its lookup and silently create a second conversation,
+	// forking the history and bypassing the single-run-per-conversation ordering.
+	assertEquals(seen, "c-trim")
+})

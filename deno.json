@@ -8,8 +8,8 @@
 		"selfsigned": "npm:selfsigned@2.4.1"
 	},
 	"tasks": {
-		"start": "deno run --unstable-kv -A main.ts",
-		"dev": "deno run --unstable-kv -A --watch main.ts",
+		"start": "deno run --env-file=.env --unstable-kv -A main.ts",
+		"dev": "deno run --env-file=.env --unstable-kv -A --watch main.ts",
 		"check": "deno check --frozen main.ts",
 		"lint": "deno lint main.ts main.test.ts src scripts tests",
 		"fmt:check": "deno fmt --check main.ts main.test.ts src scripts tests deno.json",

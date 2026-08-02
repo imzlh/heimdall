@@ -33,10 +33,37 @@ const SUFFIX_ROUTES: ReadonlyArray<[RegExp, EndpointKind]> = [
 	[/models(\/.*)?(\?|$)/, "openai.models"],
 ]
 
-/** Resolve which endpoint a gateway path targets, or null if unrecognized. */
-export function parseEndpoint(path: string): EndpointKind | null {
+/**
+ * Whether the caller speaks the Anthropic protocol.
+ *
+ * Both protocols publish their catalog at `GET /v1/models`, and the gateway
+ * exposes a single set of paths for both, so the path cannot distinguish them.
+ * `anthropic-version` is the discriminator: the Anthropic SDKs send it on every
+ * request (it is required by their API), and OpenAI clients have no equivalent
+ * and never send it.
+ *
+ * `x-api-key` is not used for this even though Anthropic clients send it too,
+ * because the gateway accepts it as an alternative way to present the proxy key
+ * (see the auth check in `api/proxy-routes`), so an OpenAI client may legitimately
+ * authenticate with it — treating it as a protocol signal would hand those callers
+ * a body their SDK cannot parse.
+ */
+function speaksAnthropic(headers: Headers | undefined): boolean {
+	return headers?.has("anthropic-version") ?? false
+}
+
+/**
+ * Resolve which endpoint a gateway path targets, or null if unrecognized.
+ *
+ * Headers are optional so callers that only classify a path keep working; they
+ * are required to resolve a catalog request, which is protocol-ambiguous by path
+ * alone and defaults to OpenAI without them.
+ */
+export function parseEndpoint(path: string, headers?: Headers): EndpointKind | null {
 	for (const [re, kind] of SUFFIX_ROUTES) {
-		if (re.test(path)) return kind
+		if (!re.test(path)) continue
+		if (kind === "openai.models" && speaksAnthropic(headers)) return "anthropic.models"
+		return kind
 	}
 	return null
 }
@@ -55,7 +82,7 @@ export interface RawRequest {
 
 /** Parse a raw request; returns null when the path maps to no known endpoint. */
 export function parseInbound(raw: RawRequest): InboundRequest | null {
-	const endpoint = parseEndpoint(raw.path)
+	const endpoint = parseEndpoint(raw.path, raw.headers)
 	if (!endpoint) return null
 
 	let parsed: Record<string, unknown> | undefined

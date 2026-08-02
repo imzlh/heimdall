@@ -453,3 +453,162 @@ Deno.test({
 		}
 	},
 })
+
+/**
+ * Seed one enabled channel so the catalog has entries, and clear the discovery
+ * cache so the listing reflects this store rather than a previous test's.
+ */
+async function freshCatalogApp(models: string[]) {
+	const { upsertChannel } = await import("../store/channels.ts")
+	const { invalidateModelCatalog } = await import("../core/models/discovery.ts")
+	const kv = await Deno.openKv(":memory:")
+	setKvForTesting(kv)
+	resetRateLimits()
+	await updateSettings({ proxyApiKey: "sk-catalog", rateLimitPerMin: 0 })
+	if (models.length > 0) {
+		await upsertChannel({
+			id: "catalog-channel",
+			name: "catalog",
+			enabled: true,
+			priority: 0,
+			apiKey: "sk-upstream",
+			compat: { openai: { baseUrl: "https://upstream.invalid", models } },
+			createdAt: "",
+			updatedAt: "",
+		})
+	}
+	invalidateModelCatalog()
+	return { app: createProxyApp(), kv }
+}
+
+Deno.test({
+	name: "GET /v1/models: an OpenAI client receives the OpenAI catalog shape",
+	permissions: { env: true, read: true, write: true },
+	fn: async () => {
+		const { app, kv } = await freshCatalogApp(["model-a", "model-b"])
+		try {
+			const res = await app.request("/v1/models", { headers: { "x-api-key": "sk-catalog" } })
+			assertEquals(res.status, 200)
+			assertEquals(await res.json(), {
+				object: "list",
+				data: [
+					{ id: "model-a", object: "model", created: 0, owned_by: "heimdall" },
+					{ id: "model-b", object: "model", created: 0, owned_by: "heimdall" },
+				],
+			})
+		} finally {
+			resetRateLimits()
+			kv.close()
+		}
+	},
+})
+
+Deno.test({
+	name: "GET /v1/models: an Anthropic client receives the Anthropic catalog shape",
+	permissions: { env: true, read: true, write: true },
+	fn: async () => {
+		const { app, kv } = await freshCatalogApp(["model-a", "model-b"])
+		try {
+			const res = await app.request("/v1/models", {
+				headers: { "x-api-key": "sk-catalog", "anthropic-version": "2023-06-01" },
+			})
+			assertEquals(res.status, 200)
+			assertEquals(await res.json(), {
+				data: [
+					{
+						id: "model-a",
+						type: "model",
+						display_name: "model-a",
+						created_at: "1970-01-01T00:00:00Z",
+					},
+					{
+						id: "model-b",
+						type: "model",
+						display_name: "model-b",
+						created_at: "1970-01-01T00:00:00Z",
+					},
+				],
+				has_more: false,
+				first_id: "model-a",
+				last_id: "model-b",
+			})
+		} finally {
+			resetRateLimits()
+			kv.close()
+		}
+	},
+})
+
+Deno.test({
+	name: "GET /v1/models: an empty catalog is well-formed in both shapes",
+	permissions: { env: true, read: true, write: true },
+	fn: async () => {
+		const { app, kv } = await freshCatalogApp([])
+		try {
+			const openai = await app.request("/v1/models", { headers: { "x-api-key": "sk-catalog" } })
+			assertEquals(openai.status, 200)
+			assertEquals(await openai.json(), { object: "list", data: [] })
+
+			const anthropic = await app.request("/v1/models", {
+				headers: { "x-api-key": "sk-catalog", "anthropic-version": "2023-06-01" },
+			})
+			assertEquals(anthropic.status, 200)
+			assertEquals(await anthropic.json(), {
+				data: [],
+				has_more: false,
+				first_id: null,
+				last_id: null,
+			})
+		} finally {
+			resetRateLimits()
+			kv.close()
+		}
+	},
+})
+
+Deno.test({
+	name: "GET /v1/models: Anthropic pagination fields agree with the returned data",
+	permissions: { env: true, read: true, write: true },
+	fn: async () => {
+		const { app, kv } = await freshCatalogApp(["m1", "m2", "m3"])
+		try {
+			const res = await app.request("/v1/models", {
+				headers: { "x-api-key": "sk-catalog", "anthropic-version": "2023-06-01" },
+			})
+			const body = await res.json() as {
+				data: Array<{ id: string }>
+				has_more: boolean
+				first_id: string | null
+				last_id: string | null
+			}
+			assertEquals(body.data.map((entry) => entry.id), ["m1", "m2", "m3"])
+			assertEquals(body.first_id, body.data[0].id)
+			assertEquals(body.last_id, body.data[body.data.length - 1].id)
+			assertEquals(body.has_more, false)
+		} finally {
+			resetRateLimits()
+			kv.close()
+		}
+	},
+})
+
+Deno.test({
+	name: "GET /v1/models: a per-model path keeps serving the protocol-matched catalog",
+	permissions: { env: true, read: true, write: true },
+	fn: async () => {
+		// `/v1/models/<id>` classifies as a listing, so it must not fall through to
+		// upstream forwarding and must still answer in the caller's protocol.
+		const { app, kv } = await freshCatalogApp(["model-a"])
+		try {
+			const res = await app.request("/v1/models/model-a", {
+				headers: { "x-api-key": "sk-catalog", "anthropic-version": "2023-06-01" },
+			})
+			assertEquals(res.status, 200)
+			const body = await res.json() as { data: Array<{ type: string }> }
+			assertEquals(body.data[0].type, "model")
+		} finally {
+			resetRateLimits()
+			kv.close()
+		}
+	},
+})

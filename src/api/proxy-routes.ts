@@ -1,8 +1,12 @@
 import { Hono } from "hono"
 import type { Context } from "hono"
 import { getConnInfo } from "hono/deno"
-import { isModelListing } from "../types/protocol.ts"
-import { getPublicModels, toOpenAIModelList } from "../core/models/discovery.ts"
+import { ENDPOINT_PROTOCOL, isModelListing } from "../types/protocol.ts"
+import {
+	getPublicModels,
+	toAnthropicModelList,
+	toOpenAIModelList,
+} from "../core/models/discovery.ts"
 import { parseEndpoint, parseInbound } from "../proxy/request.ts"
 import { forwardInference } from "../proxy/forward.ts"
 import { getSettings } from "../store/settings.ts"
@@ -266,12 +270,16 @@ export function createProxyApp(options: ProxyRoutesOptions = {}): Hono {
 			return await chatMessageHandler(body, { signal: req.signal })
 		}
 
-		const endpoint = parseEndpoint(url.pathname)
+		const endpoint = parseEndpoint(url.pathname, req.headers)
 		if (!endpoint) {
 			return c.json({ error: { message: "unknown endpoint", type: "invalid_request_error" } }, 404)
 		}
 
 		// Model catalog: served from the cached discovery layer, no upstream call.
+		// The body is shaped for the protocol the client speaks, because an SDK
+		// parses this response strictly — an Anthropic client handed the OpenAI
+		// shape sees no `display_name` and no pagination fields, and an OpenAI
+		// client handed the Anthropic shape finds no `object: "list"`.
 		if (isModelListing(endpoint)) {
 			try {
 				const models = await withProxyControlPlaneDeadline(
@@ -279,7 +287,11 @@ export function createProxyApp(options: ProxyRoutesOptions = {}): Hono {
 					PROXY_CONTROL_PLANE_TIMEOUT_MS,
 					req.signal,
 				)
-				return c.json(toOpenAIModelList(models))
+				return c.json(
+					ENDPOINT_PROTOCOL[endpoint] === "anthropic"
+						? toAnthropicModelList(models)
+						: toOpenAIModelList(models),
+				)
 			} catch {
 				if (req.signal.aborted) {
 					return cancelledResponse()

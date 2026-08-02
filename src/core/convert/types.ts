@@ -40,6 +40,18 @@ export interface OAIMessage {
 	name?: string
 	tool_calls?: OAIToolCall[]
 	tool_call_id?: string
+	/**
+	 * Chain-of-thought text from a reasoning model, carried outside `content`.
+	 *
+	 * Not part of the OpenAI spec, but emitted by most reasoning models behind an
+	 * OpenAI-compatible surface — DeepSeek and GLM use `reasoning_content`, others
+	 * use `reasoning`. Both spellings are declared because a gateway that
+	 * normalized them would change what the client receives; the value is relayed
+	 * as sent. Dropping it during conversion loses the model's visible thinking,
+	 * which for some models is the bulk of the response a user paid for.
+	 */
+	reasoning_content?: string
+	reasoning?: string
 }
 
 export interface OAITool {
@@ -113,8 +125,20 @@ export interface AntToolResultBlock {
 	is_error?: boolean
 }
 
+/**
+ * Anthropic's extended-thinking block, the counterpart to the OpenAI-style
+ * `reasoning_content` field. Modelling it lets reasoning text survive a
+ * conversion in either direction instead of being discarded.
+ */
+export interface AntThinkingBlock {
+	type: "thinking"
+	thinking: string
+	signature?: string
+}
+
 export type AntContentBlock =
 	| AntTextBlock
+	| AntThinkingBlock
 	| AntImageBlock
 	| AntToolUseBlock
 	| AntToolResultBlock
@@ -158,5 +182,16 @@ export interface AntResponse {
 	content: AntContentBlock[]
 	stop_reason: string | null
 	stop_sequence: string | null
-	usage: { input_tokens: number; output_tokens: number; cache_read_input_tokens?: number }
+	usage: {
+		input_tokens: number
+		output_tokens: number
+		/**
+		 * Anthropic reports both cache figures SEPARATELY from `input_tokens`, so a
+		 * consumer sums all three to get billed input. Omitting `cache_creation`
+		 * here made the non-streaming Anthropic→OpenAI conversion unable to see it,
+		 * and it reported an input total far below what the provider charged.
+		 */
+		cache_read_input_tokens?: number
+		cache_creation_input_tokens?: number
+	}
 }

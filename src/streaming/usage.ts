@@ -41,12 +41,19 @@ function nestedNum(raw: Record<string, unknown>, outer: string, inner: string): 
 }
 
 export function normalizeUsage(raw: Record<string, unknown>): Usage | undefined {
-	const inputTokens = num(raw.prompt_tokens) ?? num(raw.input_tokens) ?? 0
-	// Anthropic cache tokens are independent of input_tokens and must be summed
-	// into the billed input total.
+	const openAiInput = num(raw.prompt_tokens)
+	const anthropicInput = num(raw.input_tokens)
 	const cacheCreation = num(raw.cache_creation_input_tokens) ?? 0
 	const cacheRead = num(raw.cache_read_input_tokens) ?? 0
-	const promptTokens = inputTokens + cacheCreation + cacheRead
+	// Which base won decides whether cache tokens are additive. Anthropic reports
+	// them separately from `input_tokens`, so they must be summed or a caching
+	// upstream is under-counted. OpenAI's `prompt_tokens` already includes them,
+	// so adding them again inflates the cheapest token class — and a body carrying
+	// BOTH shapes (which the gateway's own OpenAI→Anthropic conversion produces)
+	// would otherwise be double-counted.
+	const promptTokens = openAiInput !== undefined
+		? openAiInput
+		: (anthropicInput ?? 0) + cacheCreation + cacheRead
 	const completionTokens = num(raw.completion_tokens) ?? num(raw.output_tokens) ?? 0
 	const totalTokens = Math.max(num(raw.total_tokens) ?? 0, promptTokens + completionTokens)
 	// OpenAI reports cached tokens as a subset of prompt_tokens; Anthropic's
@@ -142,8 +149,13 @@ export class SseUsageTracker {
 		if (terminal === "error" || this.terminal === undefined) this.terminal = terminal
 		const payload = event.data.trim()
 		if (!payload) return
-		this.dataEventCount++
+		// The sentinel is a framing marker, not content. Counting it here made the
+		// zero-content guards downstream unreachable, so an upstream that answered
+		// with nothing but `data: [DONE]` was booked as a success — clearing its
+		// consecutive-failure count, keeping it selectable, and recording a request
+		// that produced no output at all.
 		if (payload === "[DONE]") return
+		this.dataEventCount++
 		try {
 			this.usage = mergeUsage(this.usage, extractUsageFromPayload(JSON.parse(payload)))
 		} catch {

@@ -12,6 +12,7 @@ import type {
 	OAIToolChoice,
 } from "./types.ts"
 import {
+	anthropicUsageFromOpenAI,
 	copyPassthroughFields,
 	DEFAULT_MAX_TOKENS,
 	genId,
@@ -152,6 +153,14 @@ export function openAIResponseToAnthropic(resp: OAIChatResponse): AntResponse {
 	const choice = resp.choices?.[0]
 	const msg = choice?.message
 	const blocks: AntContentBlock[] = []
+	// Reasoning precedes the answer, matching how Anthropic orders a thinking
+	// block ahead of its text. Providers disagree on the field name, so accept
+	// either. Without this the model's visible thinking is dropped on conversion,
+	// and for a reasoning model that can be most of what the user paid for.
+	const reasoning = msg?.reasoning_content ?? msg?.reasoning
+	if (typeof reasoning === "string" && reasoning.length > 0) {
+		blocks.push({ type: "thinking", thinking: reasoning })
+	}
 	const text = oaiContentToText(msg?.content)
 	if (text.length > 0) blocks.push({ type: "text", text })
 	for (const tc of msg?.tool_calls ?? []) {
@@ -170,10 +179,6 @@ export function openAIResponseToAnthropic(resp: OAIChatResponse): AntResponse {
 		content: blocks,
 		stop_reason: openAIFinishToAnthropic(choice?.finish_reason, (msg?.tool_calls?.length ?? 0) > 0),
 		stop_sequence: null,
-		usage: {
-			input_tokens: resp.usage?.prompt_tokens ?? 0,
-			output_tokens: resp.usage?.completion_tokens ?? 0,
-			cache_read_input_tokens: resp.usage?.prompt_tokens_details?.cached_tokens ?? 0,
-		},
+		usage: anthropicUsageFromOpenAI(resp.usage),
 	}
 }

@@ -1,4 +1,10 @@
-import type { AntContentBlock, AntImageSource, OAIContentPart, OAITextPart } from "./types.ts"
+import type {
+	AntContentBlock,
+	AntImageSource,
+	OAIContentPart,
+	OAITextPart,
+	OAIUsage,
+} from "./types.ts"
 
 /** Shared primitives used by both conversion directions. */
 
@@ -139,4 +145,63 @@ export function antToolResultToText(content: string | AntContentBlock[]): string
 	return content
 		.map((b) => (b.type === "text" ? b.text : `[${b.type}]`))
 		.join("")
+}
+
+/**
+ * Translate OpenAI usage into Anthropic's shape.
+ *
+ * The two protocols disagree on whether cached input is already counted:
+ * OpenAI's `prompt_tokens` INCLUDES cached tokens and reports them again under
+ * `prompt_tokens_details.cached_tokens` for information, while Anthropic's
+ * `input_tokens` EXCLUDES them and expects a consumer to add the cache figures.
+ *
+ * Copying `prompt_tokens` straight across therefore inflates the total for any
+ * client that follows the Anthropic spec: a 100-token request with 80 cached
+ * would read as 180. Subtract the cached portion so the sum matches the original.
+ */
+export function anthropicUsageFromOpenAI(
+	usage: OAIUsage | undefined,
+): { input_tokens: number; output_tokens: number; cache_read_input_tokens: number } {
+	const prompt = usage?.prompt_tokens ?? 0
+	const cached = usage?.prompt_tokens_details?.cached_tokens ?? 0
+	// Never go negative if an upstream reports a cached count above its own total.
+	const uncached = Math.max(0, prompt - cached)
+	return {
+		input_tokens: uncached,
+		output_tokens: usage?.completion_tokens ?? 0,
+		cache_read_input_tokens: Math.min(cached, prompt),
+	}
+}
+
+/**
+ * Translate Anthropic usage into OpenAI's shape.
+ *
+ * Both cache figures are additive on the Anthropic side, so billed input is
+ * `input + cache_creation + cache_read`. OpenAI's `prompt_tokens` is the
+ * cache-inclusive number, and the cached portion is surfaced again under
+ * `prompt_tokens_details` where clients expect to find it. Dropping the cache
+ * fields here understated input by the entire cached amount.
+ */
+export function openAIUsageFromAnthropic(
+	usage:
+		| {
+			input_tokens?: number
+			output_tokens?: number
+			cache_read_input_tokens?: number
+			cache_creation_input_tokens?: number
+		}
+		| undefined,
+): OAIUsage {
+	const input = usage?.input_tokens ?? 0
+	const cacheRead = usage?.cache_read_input_tokens ?? 0
+	const cacheCreation = usage?.cache_creation_input_tokens ?? 0
+	const promptTokens = input + cacheRead + cacheCreation
+	const completionTokens = usage?.output_tokens ?? 0
+	const out: OAIUsage = {
+		prompt_tokens: promptTokens,
+		completion_tokens: completionTokens,
+		total_tokens: promptTokens + completionTokens,
+	}
+	if (cacheRead > 0) out.prompt_tokens_details = { cached_tokens: cacheRead }
+	return out
 }

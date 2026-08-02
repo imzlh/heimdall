@@ -228,3 +228,103 @@ Deno.test("openai->anthropic: tool_choice none removes tools instead of enabling
 	assertEquals(out.tools, undefined)
 	assertEquals(out.tool_choice, undefined)
 })
+
+Deno.test("reasoning text survives conversion in both directions", () => {
+	// Reasoning models behind an OpenAI-compatible surface put the answer in
+	// `content` and the chain-of-thought in `reasoning_content` (DeepSeek, GLM) or
+	// `reasoning` (SenseNova). Conversion used to keep only `content`, so a client
+	// on the other protocol lost the thinking entirely.
+	const toAnthropic = openAIResponseToAnthropic({
+		id: "c1",
+		object: "chat.completion",
+		created: 1,
+		model: "deepseek-v4",
+		choices: [{
+			index: 0,
+			message: { role: "assistant", content: "OK", reasoning_content: "step 1, step 2" },
+			finish_reason: "stop",
+		}],
+	})
+	// Thinking precedes the answer, matching Anthropic's own block ordering.
+	assertEquals(toAnthropic.content[0], { type: "thinking", thinking: "step 1, step 2" })
+	assertEquals(toAnthropic.content[1], { type: "text", text: "OK" })
+
+	// The alternate spelling is accepted too.
+	const alternate = openAIResponseToAnthropic({
+		id: "c2",
+		object: "chat.completion",
+		created: 1,
+		model: "sensenova",
+		choices: [{
+			index: 0,
+			message: { role: "assistant", content: "OK", reasoning: "thinking aloud" },
+			finish_reason: "stop",
+		}],
+	})
+	assertEquals(alternate.content[0], { type: "thinking", thinking: "thinking aloud" })
+
+	const backToOpenAI = anthropicResponseToOpenAI({
+		id: "m1",
+		type: "message",
+		role: "assistant",
+		model: "claude",
+		content: [
+			{ type: "thinking", thinking: "considering options" },
+			{ type: "text", text: "answer" },
+		],
+		stop_reason: "end_turn",
+		stop_sequence: null,
+		usage: { input_tokens: 5, output_tokens: 2 },
+	})
+	// Thinking must not be folded into `content`, which would corrupt the answer.
+	assertEquals(backToOpenAI.choices[0].message.content, "answer")
+	assertEquals(backToOpenAI.choices[0].message.reasoning_content, "considering options")
+})
+
+Deno.test("cached input tokens keep their meaning across both conversions", () => {
+	// OpenAI's prompt_tokens INCLUDES cached tokens; Anthropic's input_tokens
+	// EXCLUDES them and expects a consumer to add the cache figures. Copying the
+	// number straight across made a 100-token request read as 180.
+	const toAnthropic = openAIResponseToAnthropic({
+		id: "c1",
+		object: "chat.completion",
+		created: 1,
+		model: "m",
+		choices: [{ index: 0, message: { role: "assistant", content: "hi" }, finish_reason: "stop" }],
+		usage: {
+			prompt_tokens: 100,
+			completion_tokens: 10,
+			total_tokens: 110,
+			prompt_tokens_details: { cached_tokens: 80 },
+		},
+	})
+	assertEquals(toAnthropic.usage.input_tokens, 20)
+	assertEquals(toAnthropic.usage.cache_read_input_tokens, 80)
+	// Summing per the Anthropic spec reproduces the original figure.
+	assertEquals(
+		toAnthropic.usage.input_tokens + (toAnthropic.usage.cache_read_input_tokens ?? 0),
+		100,
+	)
+
+	// The reverse direction dropped cache tokens entirely, understating input by
+	// the whole cached amount.
+	const toOpenAI = anthropicResponseToOpenAI({
+		id: "m1",
+		type: "message",
+		role: "assistant",
+		model: "claude",
+		content: [{ type: "text", text: "hi" }],
+		stop_reason: "end_turn",
+		stop_sequence: null,
+		usage: {
+			input_tokens: 10,
+			output_tokens: 4,
+			cache_creation_input_tokens: 200,
+			cache_read_input_tokens: 30,
+		},
+	})
+	assertEquals(toOpenAI.usage?.prompt_tokens, 240)
+	assertEquals(toOpenAI.usage?.completion_tokens, 4)
+	assertEquals(toOpenAI.usage?.total_tokens, 244)
+	assertEquals(toOpenAI.usage?.prompt_tokens_details?.cached_tokens, 30)
+})

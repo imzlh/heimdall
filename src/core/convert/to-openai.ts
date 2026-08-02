@@ -16,6 +16,7 @@ import {
 	antToolResultToText,
 	copyPassthroughFields,
 	genId,
+	openAIUsageFromAnthropic,
 } from "./shared.ts"
 
 /**
@@ -125,9 +126,11 @@ export function anthropicRequestToOpenAI(req: AntRequest): OAIChatRequest {
 
 export function anthropicResponseToOpenAI(resp: AntResponse): OAIChatResponse {
 	let text = ""
+	let thinking = ""
 	const toolCalls: OAIToolCall[] = []
 	for (const b of resp.content ?? []) {
 		if (b.type === "text") text += b.text
+		else if (b.type === "thinking") thinking += b.thinking
 		else if (b.type === "tool_use") {
 			toolCalls.push({
 				id: b.id,
@@ -137,6 +140,10 @@ export function anthropicResponseToOpenAI(resp: AntResponse): OAIChatResponse {
 		}
 	}
 	const message: OAIMessage = { role: "assistant", content: text.length > 0 ? text : null }
+	// Surface extended thinking under the field name OpenAI-compatible reasoning
+	// models use, rather than folding it into `content` (which would corrupt the
+	// answer) or discarding it.
+	if (thinking.length > 0) message.reasoning_content = thinking
 	if (toolCalls.length > 0) message.tool_calls = toolCalls
 
 	return {
@@ -149,12 +156,6 @@ export function anthropicResponseToOpenAI(resp: AntResponse): OAIChatResponse {
 			message,
 			finish_reason: anthropicStopToOpenAI(resp.stop_reason, toolCalls.length > 0),
 		}],
-		usage: resp.usage
-			? {
-				prompt_tokens: resp.usage.input_tokens,
-				completion_tokens: resp.usage.output_tokens,
-				total_tokens: resp.usage.input_tokens + resp.usage.output_tokens,
-			}
-			: undefined,
+		usage: resp.usage ? openAIUsageFromAnthropic(resp.usage) : undefined,
 	}
 }

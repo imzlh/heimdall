@@ -184,7 +184,13 @@ export function proxyConsoleLog(
 /**
  * Map a terminal forward outcome to a stats counter delta (no `requests`).
  * Failures: upstream_error, client_error, no_upstream.
- * Success: successes + tokens. Cancel: empty (client abort is not a failure).
+ * Success: successes + tokens.
+ *
+ * A cancelled request counts as neither a success nor a failure — the client
+ * hanging up is not the upstream's fault — but any tokens it generated before
+ * the abort were still billed by the provider. Omitting them makes the daily
+ * totals understate real spend by however much a cancelled generation produced,
+ * which on a long stream that a user interrupts is most of it.
  */
 export function resultStatDelta(outcome: ForwardOutcome): StatDelta {
 	if (outcome.terminal === "success") {
@@ -201,6 +207,13 @@ export function resultStatDelta(outcome: ForwardOutcome): StatDelta {
 		outcome.terminal === "no_upstream"
 	) {
 		return { failures: 1 }
+	}
+	if (outcome.terminal === "client_cancel" && outcome.usage) {
+		const delta: StatDelta = {}
+		if (outcome.usage.promptTokens) delta.promptTokens = outcome.usage.promptTokens
+		if (outcome.usage.completionTokens) delta.completionTokens = outcome.usage.completionTokens
+		if (outcome.usage.totalTokens) delta.totalTokens = outcome.usage.totalTokens
+		return delta
 	}
 	return {}
 }

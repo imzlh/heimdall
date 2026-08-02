@@ -5,6 +5,7 @@ import { clearRecentRequests, listRecentRequests } from "../services/logger.ts"
 import {
 	createBestEffortStatsSink,
 	createForwardStatsHooks,
+	proxyConsoleLog,
 	recordInferenceGatewayFailure,
 	recordInferenceStart,
 	resultStatDelta,
@@ -57,6 +58,29 @@ Deno.test("resultStatDelta: failure terminals map to failures:1; cancel is empty
 		failures: 1,
 	})
 	assertEquals(resultStatDelta(baseOutcome({ status: 499, terminal: "client_cancel" })), {})
+})
+
+Deno.test("resultStatDelta: a cancelled request still accounts for tokens already billed", () => {
+	// The provider charges for whatever it generated before the client hung up,
+	// so dropping these tokens understates real spend on every abandoned stream.
+	assertEquals(
+		resultStatDelta(baseOutcome({
+			status: 499,
+			terminal: "client_cancel",
+			usage: { promptTokens: 12, completionTokens: 40, totalTokens: 52 },
+		})),
+		{ promptTokens: 12, completionTokens: 40, totalTokens: 52 },
+	)
+	// A cancellation is neither a success nor a failure: the upstream did nothing
+	// wrong, so neither counter may move.
+	const delta = resultStatDelta(baseOutcome({
+		status: 499,
+		terminal: "client_cancel",
+		usage: { promptTokens: 5, completionTokens: 0, totalTokens: 5 },
+	}))
+	assertEquals("successes" in delta, false)
+	assertEquals("failures" in delta, false)
+	assertEquals(delta.promptTokens, 5)
 })
 
 Deno.test("best-effort stats sink bounds running and queued writes", async () => {
@@ -132,6 +156,32 @@ Deno.test({
 			kv.close()
 		}
 	},
+})
+
+Deno.test("proxyConsoleLog: omits PROXY marker when no upstream was contacted", () => {
+	const lines: string[] = []
+	const original = console.log
+	console.log = (...args: unknown[]) => void lines.push(args.map(String).join(" "))
+	try {
+		proxyConsoleLog("POST", "/v1/chat/completions", 503, {
+			protocol: undefined,
+			model: "m",
+			durationMs: 7,
+		})
+		proxyConsoleLog("POST", "/v1/messages", 200, {
+			protocol: "anthropic",
+			model: "m",
+			upstream: "Up",
+			durationMs: 9,
+		})
+	} finally {
+		console.log = original
+	}
+	// A request rejected before routing never reached an upstream, so naming a
+	// protocol would point incident triage at a provider that was never called.
+	assertEquals(lines[0].includes("PROXY:"), false)
+	assertEquals(lines[0], "POST /v1/chat/completions 503 (MODEL:m 7ms)")
+	assertEquals(lines[1], "POST /v1/messages 200 (PROXY:anthropic MODEL:m UPSTREAM:Up 9ms)")
 })
 
 Deno.test({

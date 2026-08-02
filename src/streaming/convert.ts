@@ -22,6 +22,10 @@ import { cancelReader, StreamIdleGuard } from "./pump.ts"
  * to a stateful `StreamConverter` that emits client-protocol frames, and sniff
  * token usage from the upstream events along the way. On end we flush the
  * parser's residual frame (tail-frame fix) and the converter's closing frames.
+ *
+ * Cancellation drains whatever the upstream already sent before reporting, so a
+ * client that hangs up mid-stream is billed the same as the passthrough relays
+ * would bill it. Conversion changes the wire format, never the token count.
  */
 
 function safeJson(data: string): unknown {
@@ -67,21 +71,6 @@ export function convertStream(
 	const pendingFrames: Uint8Array[] = []
 	const cancelUpstream = (reason?: unknown): Promise<void> =>
 		upstreamCancellation ??= cancelReader(reader, reason)
-
-	const finalize = async (reason: "complete" | "error" | "cancel") => {
-		if (finalized) return
-		finalized = true
-		disposeAbort()
-		try {
-			await callbacks.onComplete(usage, reason)
-		} catch (err) {
-			try {
-				callbacks.onError?.(err)
-			} catch {
-				// Observability callbacks must never alter stream delivery.
-			}
-		}
-	}
 
 	const sniff = (ev: SseEvent): void => {
 		const found = extractUsageFromPayload(safeJson(ev.data))
@@ -154,6 +143,67 @@ export function convertStream(
 		// broken upstream bundled them in the same transport chunk.
 		pendingEvents.length = 0
 		pendingEventIndex = 0
+	}
+
+	/**
+	 * Account for events that were parsed but never handed to a `pull`.
+	 *
+	 * Output frames are produced one per `pull`, so a client that reads a single
+	 * frame and hangs up leaves the rest of the upstream's chunk queued — usage
+	 * and terminal markers included. Those tokens were generated and charged by
+	 * the provider whether or not the client stayed to read them, so the billing
+	 * record has to reflect what arrived rather than what was delivered. The
+	 * converter is deliberately not run here: its frames have nowhere to go, and
+	 * only usage and the terminal state affect accounting.
+	 */
+	const drainUndelivered = (): void => {
+		while (pendingEventIndex < pendingEvents.length && !terminalReason) {
+			const ev = takeEvent()
+			const protocolError = providerProtocolErrorFromSseEvent(ev)
+			if (protocolError) throw protocolError
+			sniff(ev)
+			const terminal = providerTerminalFromSseEvent(ev)
+			if (!terminal) continue
+			terminalReason = terminal
+			terminalError = terminal === "error" ? providerErrorFromSseEvent(ev) : undefined
+			if (terminalError) reportRelayError(terminalError)
+		}
+	}
+
+	const finalize = async (reason: "complete" | "error" | "cancel") => {
+		if (finalized) return
+		finalized = true
+		disposeAbort()
+		if (reason === "cancel") {
+			try {
+				drainUndelivered()
+				if (!terminalReason) {
+					// Bytes still buffered in the parser can hold the usage frame when the
+					// upstream omitted the trailing blank line of its last event.
+					finishParser()
+					drainUndelivered()
+				}
+			} catch (err) {
+				reportRelayError(err)
+				reason = "error"
+			}
+		}
+		if (terminalError) reason = "error"
+		else if (terminalReason && reason !== "error") {
+			// An already-decided "error" wins. A `[DONE]` parsed earlier in a stream
+			// that then produced nothing usable must not relabel the outcome as a clean
+			// completion, which would book a success for a response that failed.
+			reason = terminalReason
+		}
+		try {
+			await callbacks.onComplete(usage, reason)
+		} catch (err) {
+			try {
+				callbacks.onError?.(err)
+			} catch {
+				// Observability callbacks must never alter stream delivery.
+			}
+		}
 	}
 
 	const finishTerminal = async (
@@ -272,7 +322,9 @@ export function convertStream(
 			try {
 				await (cancellation ?? cancelUpstream(reason))
 			} finally {
-				await finalize(terminalReason ?? "cancel")
+				// `finalize` decides whether an already-parsed terminal outranks the
+				// client's hang-up; this only reports the transport-level fact.
+				await finalize("cancel")
 			}
 		},
 	})

@@ -28,6 +28,11 @@ import { createBoundedFlight } from "../util/bounded-flight.ts"
  * catalog, and otherwise hands off to `forwardInference`. All routing, health,
  * conversion, and streaming logic lives behind that call.
  *
+ * Every route here is public, so every route is metered — including the model
+ * catalog and rejected credentials. Metering happens once, before dispatch, so
+ * an early return cannot accidentally create an unmetered path; adding a route
+ * that returns before that point silently exempts it.
+ *
  * Stats are recorded via shared `proxy/stats-hooks` (also used by Web Chat):
  * a `requests` increment up front, `failures` when the gateway returns >=400,
  * and `successes` + token usage via the forward hook (which fires on stream
@@ -92,22 +97,75 @@ function peerAddress(c: Context): string | undefined {
 }
 
 /**
- * Rate-limit bucket key.
+ * Rate-limit scope for an inbound request.
  *
- * Deployments typically front the gateway with a single shared proxy key, so
- * keying purely on the credential would collapse every client into one global
- * bucket (one noisy client starves everyone). We therefore combine the
- * credential with the **real transport peer address** (never the spoofable
- * `X-Forwarded-For`/`X-Real-IP`), giving each distinct client its own bucket
- * while ensuring a direct client cannot rotate forwarded headers to escape the
- * limit. When no peer address is available we fall back to the credential alone
- * so the limit still applies (fail-closed).
+ * The scope is the **real transport peer address** and nothing else. It must not
+ * include anything the client chooses, which rules out the presented credential:
+ *
+ *   - With no proxy key configured, nothing validates the credential, so it is
+ *     just an attacker-supplied string. Mixing it into the key lets a caller
+ *     mint a fresh budget per request by rotating `Authorization` / `x-api-key`,
+ *     which removes the limit entirely rather than raising it.
+ *   - With a proxy key configured, every authenticated caller presents the same
+ *     value, so it is a constant and distinguishes nobody.
+ *
+ * `proxyApiKey` is a single shared secret (see `Settings`), so there is no set of
+ * distinct valid keys to separate here. Were per-tenant credentials introduced,
+ * the right scope would add the *validated* key's identity — never the presented
+ * bytes — so tenants get independent budgets while an unauthenticated caller
+ * still cannot manufacture scopes.
+ *
+ * Forwarded headers (`X-Forwarded-For`, `X-Real-IP`) are deliberately ignored:
+ * they are client-settable and rotating them is the same bypass in another
+ * costume. Trusting them requires knowing which hop is trustworthy, which this
+ * layer cannot determine.
+ *
+ * Tradeoff, accepted knowingly: callers sharing one egress address (NAT, a
+ * corporate proxy) share one bucket, so a busy neighbour can consume the budget.
+ * The alternative is strictly worse — subdividing on a client-controlled value
+ * means anyone can opt out of limiting, which leaves no protection for anyone.
+ * Operators fronting many users behind one address should raise
+ * `rateLimitPerMin` accordingly; genuine per-user isolation needs per-user
+ * credentials, which this settings model does not yet have.
+ *
+ * When the peer address is unavailable the scope collapses to one shared bucket
+ * rather than falling back to the credential. That is deliberately fail-closed:
+ * a degraded lookup must not become the bypass.
  */
-function clientKey(headers: Headers, peer: string | undefined): string {
-	const credential = extractClientKey(headers)
-	const scope = credential ? `k:${credential.slice(-16)}` : "anon"
-	if (peer) return `${scope}|ip:${peer.trim()}`
-	return scope
+function peerScope(peer: string | undefined): string {
+	const address = peer?.trim()
+	return address ? `ip:${address}` : "ip:unknown"
+}
+
+/**
+ * Bucket for requests that are served (or at least authenticated).
+ *
+ * Kept separate from the credential-guessing bucket so a burst of rejected
+ * guesses from one address cannot consume the budget a legitimate caller at the
+ * same address needs.
+ */
+function servedKey(scope: string): string {
+	return `served|${scope}`
+}
+
+/** Bucket for rejected credentials, so guessing is metered rather than free. */
+function authFailureKey(scope: string): string {
+	return `auth|${scope}`
+}
+
+/**
+ * Requests per minute when the configured value is unusable.
+ *
+ * The limiter treats any non-finite limit as "no limit", so a malformed stored
+ * setting (`NaN` from a bad write or a hand-edited store) would disable metering
+ * on every public route while still looking configured. An explicit `0` remains
+ * a real operator choice and stays disabled; anything that is not a finite,
+ * non-negative number falls back to the documented default instead.
+ */
+function effectiveLimit(configured: number | undefined): number {
+	if (configured === undefined) return DEFAULT_RATE_LIMIT_PER_MIN
+	if (!Number.isFinite(configured) || configured < 0) return DEFAULT_RATE_LIMIT_PER_MIN
+	return Math.floor(configured)
 }
 
 function cancelledResponse(): Response {
@@ -160,20 +218,31 @@ export function createProxyApp(options: ProxyRoutesOptions = {}): Hono {
 			)
 		}
 		const proxyKey = settings.proxyApiKey
-		const limit = fixedLimit ?? settings.rateLimitPerMin ?? DEFAULT_RATE_LIMIT_PER_MIN
+		const limit = fixedLimit ?? effectiveLimit(settings.rateLimitPerMin)
+		const scope = peerScope(peerAddress(c))
+		const rateLimited = () =>
+			c.json({ error: { message: "rate limit exceeded", type: "rate_limit_error" } }, 429)
+
 		if (proxyKey) {
 			const presented = extractClientKey(req.headers)
 			if (!presented || !timingSafeEqual(presented, proxyKey)) {
+				// Meter the rejection. A 401 that costs nothing lets a caller test
+				// candidate keys at the server's full request rate, so the only thing
+				// standing between an exposed gateway and its credential is the
+				// keyspace. Guessing draws from a bucket of its own, so it cannot be
+				// used to deny service to a valid caller sharing the address.
+				if (!checkRateLimit(authFailureKey(scope), limit)) return rateLimited()
 				return c.json({ error: { message: "invalid api key", type: "auth_error" } }, 401)
 			}
 		}
 
-		const rateLimitKey = clientKey(req.headers, peerAddress(c))
+		// Meter once, here, for every public route below. Anything that returns
+		// before this point is unmetered and therefore free to call in a loop —
+		// which is how the model catalog (a cached-but-not-free read) and the
+		// unknown-endpoint 404 (a free endpoint scan) escaped the limit.
+		if (!checkRateLimit(servedKey(scope), limit)) return rateLimited()
 
 		if (url.pathname.replace(/\/+$/, "") === "/v1/chat/message") {
-			if (!checkRateLimit(rateLimitKey, limit)) {
-				return c.json({ error: { message: "rate limit exceeded", type: "rate_limit_error" } }, 429)
-			}
 			let body: unknown = null
 			try {
 				const bytes = await readRequestBody(req, maxRequestBytes, {
@@ -220,10 +289,6 @@ export function createProxyApp(options: ProxyRoutesOptions = {}): Hono {
 					503,
 				)
 			}
-		}
-
-		if (!checkRateLimit(rateLimitKey, limit)) {
-			return c.json({ error: { message: "rate limit exceeded", type: "rate_limit_error" } }, 429)
 		}
 
 		let bodyBytes: Uint8Array | null = null

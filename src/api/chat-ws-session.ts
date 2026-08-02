@@ -11,6 +11,21 @@ export type ChatWsSendFn = (
 
 export type ChatWsEmitFn = (event: ChatServerEvent) => void
 
+/**
+ * How many accepted runs may outlive their socket at once.
+ *
+ * `close()` deliberately does not abort accepted work so a browser that loses
+ * its connection can reconnect without losing a generation. That grace is also
+ * the cheapest denial-of-service in the service: opening a socket, sending one
+ * frame and closing costs a client nothing while each surviving run holds a
+ * funded upstream generation and a stream of database writes. Detaching is rare
+ * and short-lived in normal use (a reconnect window measured in seconds), so a
+ * small ceiling covers every honest reconnect while capping what a burst of
+ * open-send-close sockets can leave running behind it. Runs on a live socket
+ * are not counted here; they are bounded by the connection itself.
+ */
+const MAX_DETACHED_CHAT_RUNS = 8
+
 function optionalString(
 	payload: Record<string, unknown>,
 	key: string,
@@ -90,6 +105,13 @@ export class ChatWsSession {
 	 * conversation this socket itself started.
 	 */
 	#owned = new Set<string>()
+	/**
+	 * Registry entries for runs this socket started that have not settled yet,
+	 * including one whose conversation id is still unknown. `close()` needs to
+	 * hand exactly these to the detached-run budget.
+	 */
+	#live = new Set<ActiveConversationRun>()
+	#closed = false
 
 	constructor(send: ChatWsSendFn, emit: ChatWsEmitFn) {
 		this.#send = send
@@ -122,10 +144,16 @@ export class ChatWsSession {
 		if (payload.type === "stop") {
 			// Immediate abort; do not queue behind the in-flight send.
 			const target = payload.conversationId?.trim()
-			if (target && this.#owned.has(target)) {
+			if (target && this.#mayStop(target)) {
 				activeConversationRuns.get(target)?.controller.abort()
 			}
 			this.#active?.abort()
+			return Promise.resolve()
+		}
+		if (this.#closed) {
+			// Frames after a close would create runs no socket can ever observe or
+			// stop, sidestepping the detached-run budget entirely.
+			this.#emit({ type: "error", message: "websocket session is closed" })
 			return Promise.resolve()
 		}
 		// Supersede any in-flight run immediately, then enqueue the new send so
@@ -146,6 +174,22 @@ export class ChatWsSession {
 		priorConversationRun?.controller.abort()
 		const controller = new AbortController()
 		this.#active = controller
+		// One mutable entry shared with the registry: `settled` is filled in below,
+		// and the same object is re-registered under the conversation id the
+		// orchestrator creates, so a later reader always sees the current promise.
+		const entry: ActiveConversationRun = {
+			controller,
+			settled: Promise.resolve(),
+			owner: this,
+			detached: false,
+		}
+		this.#live.add(entry)
+		const keys = new Set<string>()
+		const register = (id: string) => {
+			keys.add(id)
+			this.#owned.add(id)
+			activeConversationRuns.set(id, entry)
+		}
 		const predecessors = [this.#chain]
 		if (priorConversationRun && priorConversationRun.settled !== this.#chain) {
 			predecessors.push(priorConversationRun.settled)
@@ -157,7 +201,7 @@ export class ChatWsSession {
 				// dead controller pinned in the process-wide registry.
 				try {
 					if (controller.signal.aborted) return
-					await this.#send(payload, this.#emit, { signal: controller.signal })
+					await this.#send(payload, this.#emitFor(register), { signal: controller.signal })
 				} catch (err) {
 					this.#emit({
 						type: "error",
@@ -165,33 +209,83 @@ export class ChatWsSession {
 					})
 				} finally {
 					if (this.#active === controller) this.#active = null
-					if (
-						conversationId &&
-						activeConversationRuns.get(conversationId)?.controller === controller
-					) {
-						activeConversationRuns.delete(conversationId)
+					this.#live.delete(entry)
+					if (entry.detached) {
+						entry.detached = false
+						detachedChatRuns--
+					}
+					for (const key of keys) {
+						if (activeConversationRuns.get(key) === entry) activeConversationRuns.delete(key)
 					}
 				}
 			},
 		)
 		this.#chain = run.catch(() => {})
-		if (conversationId) {
-			this.#owned.add(conversationId)
-			activeConversationRuns.set(conversationId, {
-				controller,
-				settled: this.#chain,
-			})
-		}
+		entry.settled = this.#chain
+		if (conversationId) register(conversationId)
 		return run
+	}
+
+	/**
+	 * Wrap `emit` so the conversation the orchestrator creates for a send that
+	 * omitted `conversationId` — every first message — is registered as it is
+	 * announced. Without this the run is addressable by nothing once the socket
+	 * closes: a reconnecting client cannot stop it and shutdown cannot reach it,
+	 * because the only id that identifies it never left the orchestrator.
+	 */
+	#emitFor(register: (id: string) => void): ChatWsEmitFn {
+		return (event) => {
+			if (event.type === "conversation" && event.conversation.id) {
+				register(event.conversation.id)
+			}
+			this.#emit(event)
+		}
+	}
+
+	/**
+	 * A `stop` may abort a run this socket started, or one whose socket has since
+	 * gone away. The second case is what lets a reconnected browser cancel the
+	 * generation it detached from; adopting it also transfers responsibility, so
+	 * the run stops counting against the detached budget.
+	 */
+	#mayStop(conversationId: string): boolean {
+		const entry = activeConversationRuns.get(conversationId)
+		if (!entry) return false
+		if (entry.owner === this) return true
+		if (entry.owner !== null) return false
+		entry.owner = this
+		if (entry.detached) {
+			entry.detached = false
+			detachedChatRuns--
+		}
+		this.#owned.add(conversationId)
+		this.#live.add(entry)
+		return true
 	}
 
 	/**
 	 * Detach the socket without aborting accepted work. The orchestrator persists
 	 * deltas and completion, so a browser can reconnect or poll the conversation
 	 * without losing a generation because of a transient network break.
+	 *
+	 * Only `MAX_DETACHED_CHAT_RUNS` runs may be waiting for a reconnect at once.
+	 * Past that the grace is what an attacker is spending, so the excess run is
+	 * aborted rather than left to burn an upstream generation for nobody.
 	 */
 	close(): void {
 		// Explicit `stop` remains the cancellation path.
+		this.#closed = true
+		for (const entry of this.#live) {
+			entry.owner = null
+			if (detachedChatRuns >= MAX_DETACHED_CHAT_RUNS) {
+				entry.controller.abort()
+				continue
+			}
+			entry.detached = true
+			detachedChatRuns++
+		}
+		this.#live.clear()
+		this.#active = null
 	}
 
 	get hasActiveRun(): boolean {
@@ -202,12 +296,38 @@ export class ChatWsSession {
 interface ActiveConversationRun {
 	controller: AbortController
 	settled: Promise<void>
+	/**
+	 * The session that started the run, or `null` once its socket has gone away.
+	 *
+	 * Ownership is what stops one client from cancelling another's generation by
+	 * naming a conversation id. A detached run has no live owner left to protect,
+	 * and only a client that already knows the id reaches it, so the first socket
+	 * to name it may adopt and stop it — that is how a reconnecting browser
+	 * regains control of the generation it left behind.
+	 */
+	owner: ChatWsSession | null
+	/** True while this run is counted against `MAX_DETACHED_CHAT_RUNS`. */
+	detached: boolean
 }
 
 const activeConversationRuns = new Map<string, ActiveConversationRun>()
 
+/** Runs that outlived their socket, counted against `MAX_DETACHED_CHAT_RUNS`. */
+let detachedChatRuns = 0
+
 /** Test-only cleanup for detached runs that intentionally outlive their socket. */
 export function resetActiveChatWsRunsForTesting(): void {
-	for (const run of activeConversationRuns.values()) run.controller.abort()
+	for (const run of activeConversationRuns.values()) {
+		// Clear the flag first: each aborted run still runs its own release, which
+		// would otherwise drive the counter negative and hand out extra budget.
+		run.detached = false
+		run.controller.abort()
+	}
 	activeConversationRuns.clear()
+	detachedChatRuns = 0
+}
+
+/** Visible for tests and diagnostics: how many runs currently have no socket. */
+export function detachedChatRunCountForTesting(): number {
+	return detachedChatRuns
 }

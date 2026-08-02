@@ -219,3 +219,125 @@ Deno.test("a conversationId with surrounding whitespace reaches the orchestrator
 	// forking the history and bypassing the single-run-per-conversation ordering.
 	assertEquals(seen, "c-trim")
 })
+
+/** A session whose run is parked until its gate is released, like a live generation. */
+function parkedSession(
+	conversationId: string | undefined,
+	onAbort: () => void,
+	announce?: string,
+): {
+	session: ChatWsSession
+	run: Promise<void>
+	started: Promise<void>
+	release: () => void
+} {
+	const started = deferred()
+	const gate = deferred()
+	const session = new ChatWsSession(
+		async (_input, emit, { signal }) => {
+			signal.addEventListener("abort", () => {
+				onAbort()
+				gate.resolve()
+			})
+			// A send without a conversationId makes the orchestrator create one; the
+			// announcement is the only place that id is ever exposed.
+			if (announce) {
+				await emit({
+					type: "conversation",
+					conversation: {
+						id: announce,
+						title: "t",
+						model: "gpt-4",
+						systemPrompt: "",
+						mode: "text",
+						imageModel: "",
+						createdAt: 0,
+						updatedAt: 0,
+						messages: [],
+					},
+				})
+			}
+			started.resolve()
+			await gate.promise
+		},
+		() => {},
+	)
+	const frame: Record<string, unknown> = { type: "send", model: "gpt-4" }
+	if (conversationId) frame.conversationId = conversationId
+	const run = session.handleFrame(JSON.stringify(frame))
+	return { session, run, started: started.promise, release: () => gate.resolve() }
+}
+
+Deno.test("only a bounded number of runs may outlive their sockets", async () => {
+	resetActiveChatWsRunsForTesting()
+	// Each iteration is the whole attack: open a socket, send one frame, close.
+	// Every accepted run is a funded upstream generation, so the number that may
+	// survive without a socket has to be capped or one client can pin the gateway
+	// to arbitrarily many concurrent generations for free.
+	const aborted: number[] = []
+	const parked: Array<ReturnType<typeof parkedSession>> = []
+	const total = 12
+	for (let index = 0; index < total; index++) {
+		const held = parkedSession(`c${index}`, () => aborted.push(index))
+		parked.push(held)
+		await held.started
+		held.session.close()
+	}
+	try {
+		assertEquals(
+			aborted.length,
+			4,
+			`only the detached budget may survive a close, aborted ${aborted.length} of ${total}`,
+		)
+		// The runs kept alive are the earliest arrivals; the overflow is shed.
+		assertEquals(aborted, [8, 9, 10, 11])
+
+		// Budget is a live count, not a high-water mark: when a detached run
+		// finishes, the next socket to close may detach again.
+		parked[0].release()
+		await parked[0].run
+		const next = parkedSession("c-after", () => aborted.push(99))
+		parked.push(next)
+		await next.started
+		next.session.close()
+		assertEquals(aborted.includes(99), false, "a freed detach slot must be reusable")
+	} finally {
+		resetActiveChatWsRunsForTesting()
+		await Promise.all(parked.map((held) => held.run))
+	}
+})
+
+Deno.test("a detached run on a server-created conversation is still stoppable", async () => {
+	resetActiveChatWsRunsForTesting()
+	let aborted = false
+	// No conversationId: the first message of every conversation. The id exists
+	// only inside the orchestrator until it is announced.
+	const held = parkedSession(undefined, () => {
+		aborted = true
+	}, "conv-server")
+	await held.started
+	held.session.close()
+
+	// The browser reconnects on a new socket and cancels the generation it left.
+	const reconnected = new ChatWsSession(() => Promise.resolve(), () => {})
+	await reconnected.handleFrame(
+		JSON.stringify({ type: "stop", conversationId: "conv-server" }),
+	)
+	assert(aborted, "a reconnected socket must be able to stop the run it detached from")
+	await held.run
+})
+
+Deno.test("a detached run on a server-created conversation is reachable for shutdown", async () => {
+	resetActiveChatWsRunsForTesting()
+	let aborted = false
+	const held = parkedSession(undefined, () => {
+		aborted = true
+	}, "conv-shutdown")
+	await held.started
+	held.session.close()
+	// A run addressable by nothing cannot be drained on shutdown either: it keeps
+	// writing to the store while the process is trying to stop.
+	resetActiveChatWsRunsForTesting()
+	assert(aborted, "a detached run must remain reachable through the run registry")
+	await held.run
+})

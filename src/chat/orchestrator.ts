@@ -36,6 +36,7 @@ import {
 } from "../streaming/sse.ts"
 import { cancelReader } from "../streaming/pump.ts"
 import { normalizeModelId } from "../core/models/normalize.ts"
+import { log } from "../util/log.ts"
 
 export interface SendChatInput {
 	conversationId?: string
@@ -51,6 +52,66 @@ export type EmitChatEvent = (event: ChatServerEvent) => void | Promise<void>
 
 export interface ChatRunOptions {
 	signal?: AbortSignal
+}
+
+/**
+ * Wall-clock ceiling for one chat run, measured from the moment it is accepted.
+ *
+ * `STREAM_IDLE_TIMEOUT_MS` only bounds the *gap* between frames and is reset by
+ * every one of them, so a provider that emits a single token just inside that
+ * window streams for as long as it likes — writing a database row per delta the
+ * whole time. This deadline is the bound that cannot be reset from outside: 15
+ * minutes is far longer than any interactive completion (long reasoning answers
+ * land in low single-digit minutes) while still guaranteeing a run releases its
+ * upstream connection, its assistant row and its place in the conversation's
+ * single-run ordering.
+ */
+const RUN_DEADLINE_MS = 15 * 60_000
+
+/**
+ * Ceiling on generated tokens per text completion.
+ *
+ * Without `max_tokens` the only limit on a completion is the provider's own, so
+ * a looping or misconfigured model can bill an unbounded generation and append
+ * to one assistant row indefinitely. 8k output tokens is well past a normal chat
+ * answer (roughly 6000 English words) so honest replies are unaffected, while a
+ * runaway generation now costs a fixed, known maximum.
+ */
+const MAX_COMPLETION_TOKENS = 8192
+
+/**
+ * Newest messages included in the `conversation` event that opens a send.
+ *
+ * The event is the client's resume snapshot, not the model's prompt, so it needs
+ * a bound of its own: emitting the whole history made both the JSON parsing on
+ * read and the bytes on the wire grow with the age of the conversation, on every
+ * single message. This matches the store's own page ceiling, so a resuming
+ * WebSocket client sees the same window a REST reader gets.
+ */
+const MAX_CONVERSATION_EVENT_MESSAGES = 200
+
+/**
+ * Post-completion diagnostics: run status and the event log.
+ *
+ * Separated from the completion itself because they are written *after* the
+ * assistant message is already durable. A failure here must never be able to
+ * turn a delivered answer into an error, so the default implementations are the
+ * store writes and tests can substitute a failing one.
+ */
+export interface ChatRunBookkeeping {
+	finishRun: (runId: string, status: "complete" | "error", error?: string) => void
+	recordEvent: (runId: string, type: string, payload: unknown) => void
+}
+
+const defaultBookkeeping: ChatRunBookkeeping = {
+	finishRun: finishChatRun,
+	recordEvent: recordChatEvent,
+}
+
+export interface ChatOrchestratorOptions {
+	/** Overridable so tests do not have to wait out the real deadline. */
+	runDeadlineMs?: number
+	bookkeeping?: ChatRunBookkeeping
 }
 
 export type ChatForwarder = (
@@ -360,6 +421,7 @@ async function runTextCompletion(
 			model,
 			messages,
 			stream: true,
+			max_tokens: MAX_COMPLETION_TOKENS,
 		}),
 		chatStatsHooks(model, path, started, resultRecorded),
 		{ signal: options.signal },
@@ -973,12 +1035,61 @@ export async function sendChatMessage(
 
 export class ChatOrchestrator {
 	#forwarder: ChatForwarder
+	#runDeadlineMs: number
+	#bookkeeping: ChatRunBookkeeping
 
-	constructor(forwarder: ChatForwarder = forwardInference) {
+	constructor(forwarder: ChatForwarder = forwardInference, options: ChatOrchestratorOptions = {}) {
 		this.#forwarder = forwarder
+		this.#runDeadlineMs = options.runDeadlineMs ?? RUN_DEADLINE_MS
+		this.#bookkeeping = options.bookkeeping ?? defaultBookkeeping
 	}
 
+	/**
+	 * Accept one turn, bounded by a wall-clock deadline.
+	 *
+	 * The deadline aborts through the same signal a client `stop` uses, so a run
+	 * that overruns is finalized by the existing abort path: partial text is kept
+	 * and exactly one terminal event is emitted. That keeps the deadline from
+	 * being a second way to end a run, which is how double terminals appear.
+	 */
 	async send(
+		input: SendChatInput,
+		emit: EmitChatEvent,
+		options: ChatRunOptions = {},
+	): Promise<void> {
+		const deadline = new AbortController()
+		const timer = setTimeout(() => deadline.abort(), this.#runDeadlineMs)
+		const external = options.signal
+		const onExternalAbort = () => deadline.abort()
+		external?.addEventListener("abort", onExternalAbort, { once: true })
+		if (external?.aborted) deadline.abort()
+		try {
+			return await this.#run(input, emit, { ...options, signal: deadline.signal })
+		} finally {
+			clearTimeout(timer)
+			external?.removeEventListener("abort", onExternalAbort)
+		}
+	}
+
+	/**
+	 * Record run status and the event log without letting a failure here undo work
+	 * that is already durable. These are diagnostics written after the assistant
+	 * message has been committed; a full disk or a busy database must not be able
+	 * to convert a delivered completion into an error.
+	 */
+	#book(action: () => void, context: string, runId: string): void {
+		try {
+			action()
+		} catch (err) {
+			log.warn("chat run bookkeeping failed", {
+				context,
+				runId,
+				error: err instanceof Error ? err.message : String(err),
+			})
+		}
+	}
+
+	async #run(
 		input: SendChatInput,
 		emit: EmitChatEvent,
 		options: ChatRunOptions = {},
@@ -1001,7 +1112,21 @@ export class ChatOrchestrator {
 		}
 		const userParts = await partsFromInput(text, input.assetIds)
 
-		let conversation = input.conversationId ? getChatConversationDetail(input.conversationId) : null
+		// One bounded read serves existence, settings and the client's resume
+		// snapshot. Reading the conversation twice with no page limit meant every
+		// message was loaded and JSON-parsed twice per send, so the cost of sending
+		// one message grew with the age of the conversation.
+		let conversation = input.conversationId
+			? getChatConversationDetail(input.conversationId, {
+				limit: MAX_CONVERSATION_EVENT_MESSAGES,
+			})
+			: null
+		// A named conversation that does not exist is a client error, not licence to
+		// invent one. Silently creating a fresh conversation left the client
+		// appending to an id the server had replaced: its next send targeted a
+		// conversation it never saw, and the turn it thought it had stored was
+		// somewhere else. The REST routes 404 the same case.
+		if (input.conversationId && !conversation) throw new Error("conversation not found")
 		// One effective value drives both the run and what we persist, so the stored
 		// `imageModel` always reflects the model actually used. Falling back to the
 		// conversation's saved value keeps an explicit earlier choice from being lost
@@ -1018,14 +1143,17 @@ export class ChatOrchestrator {
 			})
 			conversation = { ...conv, messages: [] }
 		} else {
-			updateChatConversation(conversation.id, {
+			const updated = updateChatConversation(conversation.id, {
 				model,
 				systemPrompt: input.systemPrompt ?? conversation.systemPrompt,
 				mode,
 				imageModel,
 				title: conversation.title === "新对话" ? titleFrom(text) : conversation.title,
 			})
-			conversation = getChatConversationDetail(conversation.id)!
+			if (!updated) throw new Error("conversation not found")
+			// Reuse the page already in hand rather than re-reading every message to
+			// pick up fields we just wrote.
+			conversation = { ...updated, messages: conversation.messages }
 		}
 		await emit({ type: "conversation", conversation })
 
@@ -1042,7 +1170,7 @@ export class ChatOrchestrator {
 		let terminalEmitted = false
 		try {
 			await emit({ type: "message", message: user })
-			recordChatEvent(runId, "user_message", user)
+			this.#book(() => this.#bookkeeping.recordEvent(runId, "user_message", user), "user", runId)
 			await emit({ type: "message", message: assistant })
 			const done = mode === "image"
 				? await runImageGeneration(
@@ -1054,9 +1182,16 @@ export class ChatOrchestrator {
 					this.#forwarder,
 				)
 				: await runTextCompletion(conversation.id, assistant, model, emit, options, this.#forwarder)
-			finishChatRun(runId, "complete")
-			recordChatEvent(runId, "assistant_message", done)
+			// The completion is durable from here. Claim the terminal before any
+			// bookkeeping so a failure while recording it cannot fall into the error
+			// branch and overwrite the answer that was already written.
 			terminalEmitted = true
+			this.#book(() => this.#bookkeeping.finishRun(runId, "complete"), "finish", runId)
+			this.#book(
+				() => this.#bookkeeping.recordEvent(runId, "assistant_message", done),
+				"assistant",
+				runId,
+			)
 			await emit({ type: "done", runId, message: done })
 		} catch (err) {
 			if (terminalEmitted) throw err
@@ -1066,8 +1201,8 @@ export class ChatOrchestrator {
 					status: "complete",
 					content: current?.content ?? [{ type: "text", text: "" }],
 				})
-				finishChatRun(runId, "complete")
 				terminalEmitted = true
+				this.#book(() => this.#bookkeeping.finishRun(runId, "complete"), "finish", runId)
 				await emit({ type: "stopped", runId, message: stopped ?? undefined })
 				return
 			}
@@ -1076,8 +1211,8 @@ export class ChatOrchestrator {
 				status: "error",
 				content: [{ type: "error", message }],
 			})
-			finishChatRun(runId, "error", message)
 			terminalEmitted = true
+			this.#book(() => this.#bookkeeping.finishRun(runId, "error", message), "finish", runId)
 			await emit({ type: "error", runId, messageId: assistant.id, message })
 			if (failed) await emit({ type: "done", runId, message: failed })
 		}

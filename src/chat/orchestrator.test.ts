@@ -745,6 +745,208 @@ Deno.test({
 })
 
 Deno.test({
+	name: "sendChatMessage: a text completion is sent with a bounded max_tokens",
+	permissions: { env: true, ffi: true, read: true, write: true },
+	fn: async () => {
+		const { ChatOrchestrator } = await import("./orchestrator.ts")
+		const { dir, kv } = await freshStore()
+		try {
+			let captured: Record<string, unknown> = {}
+			const orchestrator = new ChatOrchestrator(async (inbound) => {
+				captured = bodyJson(inbound)
+				return jsonResponse({ choices: [{ message: { content: "ok" } }] })
+			})
+			await orchestrator.send({ model: "m", text: "hi" }, () => {})
+			// Without an explicit cap the only limit on a generation is the provider's
+			// own, so a looping model bills an unbounded completion and appends to one
+			// assistant row for as long as it keeps talking.
+			const cap = captured.max_tokens
+			assertEquals(typeof cap, "number", `max_tokens must be sent, got ${JSON.stringify(cap)}`)
+			assert(typeof cap === "number" && cap > 0 && cap <= 32_000, `implausible cap: ${cap}`)
+		} finally {
+			await cleanupStore(dir, kv)
+		}
+	},
+})
+
+Deno.test({
+	name: "sendChatMessage: a wall-clock deadline ends a run that keeps resetting the idle timer",
+	permissions: { env: true, ffi: true, read: true, write: true },
+	fn: async () => {
+		const { ChatOrchestrator } = await import("./orchestrator.ts")
+		const { getChatConversationDetail } = await import("../store/chat.ts")
+		const { dir, kv } = await freshStore()
+		try {
+			// A provider that never idles: one delta at a time, forever. The idle
+			// timeout is reset by every frame, so before the deadline existed this
+			// stream had no bound at all and wrote a database row per delta.
+			let chunks = 0
+			const stream = new ReadableStream<Uint8Array>({
+				async pull(controller) {
+					await new Promise((resolve) => setTimeout(resolve, 5))
+					chunks++
+					controller.enqueue(
+						new TextEncoder().encode(
+							`data: ${JSON.stringify({ choices: [{ delta: { content: "x" } }] })}\n\n`,
+						),
+					)
+				},
+			})
+			const orchestrator = new ChatOrchestrator(
+				async () => new Response(stream, { headers: { "content-type": "text/event-stream" } }),
+				{ runDeadlineMs: 150 },
+			)
+			const events: ChatServerEvent[] = []
+			let timer: ReturnType<typeof setTimeout> | undefined
+			try {
+				await Promise.race([
+					orchestrator.send({ model: "m", text: "hi" }, (event) => {
+						events.push(event)
+					}),
+					new Promise<never>((_, reject) => {
+						timer = setTimeout(
+							() => reject(new Error("run outlived its wall-clock deadline")),
+							5_000,
+						)
+					}),
+				])
+			} finally {
+				if (timer) clearTimeout(timer)
+			}
+			assert(chunks > 1, "the provider must have streamed past one frame")
+			// Ended through the abort path: exactly one terminal, partial text kept.
+			const stopped = eventsOfType(events, "stopped")
+			assertEquals(stopped.length, 1, "the deadline must produce exactly one terminal event")
+			assertEquals(eventsOfType(events, "done").length, 0)
+			const conv = eventsOfType(events, "conversation")[0]?.conversation
+			assertExists(conv)
+			const assistant = getChatConversationDetail(conv.id)?.messages[1]
+			assertEquals(assistant?.status, "complete", "the partial answer must be finalized")
+		} finally {
+			await cleanupStore(dir, kv)
+		}
+	},
+})
+
+Deno.test({
+	name: "sendChatMessage: an unknown conversation id is an error, not a new conversation",
+	permissions: { env: true, ffi: true, read: true, write: true },
+	fn: async () => {
+		const { ChatOrchestrator } = await import("./orchestrator.ts")
+		const { listChatConversations } = await import("../store/chat.ts")
+		const { dir, kv } = await freshStore()
+		try {
+			let forwarded = 0
+			const orchestrator = new ChatOrchestrator(async () => {
+				forwarded++
+				return jsonResponse({ choices: [{ message: { content: "ok" } }] })
+			})
+			// Naming a deleted conversation used to yield a brand new one with a
+			// different id and no error, so the client believed it had appended to the
+			// conversation it named while the server had written somewhere else.
+			await assertRejects(
+				() =>
+					orchestrator.send({ conversationId: "conv_missing", model: "m", text: "hi" }, () => {}),
+				Error,
+				"conversation not found",
+			)
+			assertEquals(listChatConversations().length, 0, "no conversation may be forked into being")
+			assertEquals(forwarded, 0, "an unknown conversation must not reach the provider")
+		} finally {
+			await cleanupStore(dir, kv)
+		}
+	},
+})
+
+Deno.test({
+	name: "sendChatMessage: the conversation event is a bounded page, not the whole history",
+	permissions: { env: true, ffi: true, read: true, write: true },
+	fn: async () => {
+		const { ChatOrchestrator } = await import("./orchestrator.ts")
+		const { addChatMessage, createChatConversation } = await import("../store/chat.ts")
+		const { dir, kv } = await freshStore()
+		try {
+			const conv = createChatConversation({ model: "m" })
+			// 600 stored messages: past any per-send snapshot a client needs.
+			for (let i = 0; i < 300; i++) {
+				addChatMessage({
+					conversationId: conv.id,
+					role: "user",
+					content: [{ type: "text", text: `q${i}` }],
+				})
+				addChatMessage({
+					conversationId: conv.id,
+					role: "assistant",
+					status: "complete",
+					content: [{ type: "text", text: `a${i}` }],
+				})
+			}
+			const orchestrator = new ChatOrchestrator(async () =>
+				jsonResponse({ choices: [{ message: { content: "ok" } }] })
+			)
+			const events: ChatServerEvent[] = []
+			await orchestrator.send({ conversationId: conv.id, model: "m", text: "newest" }, (event) => {
+				events.push(event)
+			})
+			const emitted = eventsOfType(events, "conversation")[0]?.conversation
+			assertExists(emitted)
+			// Every message was previously read, JSON-parsed and written to the socket
+			// on every single send, so the cost of one message grew with the age of the
+			// conversation in both memory and bandwidth.
+			assert(
+				emitted.messages.length <= 200,
+				`the resume snapshot must be bounded, got ${emitted.messages.length} messages`,
+			)
+			// A bound is only useful if it keeps the newest turns the client needs.
+			assertEquals(emitted.messages.at(-1)?.content, [{ type: "text", text: "a299" }])
+		} finally {
+			await cleanupStore(dir, kv)
+		}
+	},
+})
+
+Deno.test({
+	name: "sendChatMessage: a failure recording a finished run cannot destroy the completion",
+	permissions: { env: true, ffi: true, read: true, write: true },
+	fn: async () => {
+		const { ChatOrchestrator } = await import("./orchestrator.ts")
+		const { getChatConversationDetail } = await import("../store/chat.ts")
+		const { dir, kv } = await freshStore()
+		try {
+			// Run status and the event log are written after the assistant message is
+			// already durable. A full disk or a busy database there used to fall into
+			// the error branch and overwrite a delivered answer with an error.
+			const orchestrator = new ChatOrchestrator(async () => sseResponse(["hel", "lo"]), {
+				bookkeeping: {
+					finishRun: () => {
+						throw new Error("database is locked")
+					},
+					recordEvent: () => {
+						throw new Error("database is locked")
+					},
+				},
+			})
+			const events: ChatServerEvent[] = []
+			await orchestrator.send({ model: "m", text: "hi" }, (event) => {
+				events.push(event)
+			})
+
+			const done = eventsOfType(events, "done")
+			assertEquals(done.length, 1, "the completion must still be delivered")
+			assertEquals(eventsOfType(events, "error").length, 0, "bookkeeping must not fail the run")
+			assertEquals(done[0].message.content, [{ type: "text", text: "hello" }])
+			const conv = eventsOfType(events, "conversation")[0]?.conversation
+			assertExists(conv)
+			const assistant = getChatConversationDetail(conv.id)?.messages[1]
+			assertEquals(assistant?.status, "complete", "the generated text must survive")
+			assertEquals(assistant?.content, [{ type: "text", text: "hello" }])
+		} finally {
+			await cleanupStore(dir, kv)
+		}
+	},
+})
+
+Deno.test({
 	name: "forwardV1ChatMessage: rejects invalid lightweight messages payload",
 	permissions: { env: true, ffi: true, read: true },
 	fn: async () => {

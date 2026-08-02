@@ -117,6 +117,51 @@ Deno.test({
 			assertStringIncludes(clearedBody.error.message, "clear the log file")
 			assertEquals(JSON.stringify(clearedBody).includes(path), false)
 			assertEquals(JSON.stringify(clearedBody).includes("heimdall-log-dir"), false)
+
+			// The read path must report the same fault. `tailLog` swallows its own
+			// I/O error and returns [], so an unreadable log used to answer
+			// 200 {"lines":0} — indistinguishable from an empty log, which sends an
+			// operator looking for missing traffic in exactly the wrong direction.
+			const read = await app().request("/file?lines=10")
+			assertEquals(read.status, 503)
+			const readBody = await read.json()
+			assertEquals(readBody.error.type, "service_unavailable")
+			assertStringIncludes(readBody.error.message, "read the log file")
+			assertEquals(JSON.stringify(readBody).includes(path), false)
+			assertEquals(JSON.stringify(readBody).includes("heimdall-log-dir"), false)
+		} finally {
+			configureLogger({ path: "" })
+			clearRecentRequests()
+			await Deno.remove(dir, { recursive: true })
+		}
+	},
+})
+
+Deno.test({
+	name: "logs API distinguishes a readable empty log from an unreadable one",
+	permissions: { env: true, read: true, write: true },
+	fn: async () => {
+		const dir = await Deno.makeTempDir()
+		const path = `${dir}/heimdall.log`
+		try {
+			// A configured, readable, genuinely empty log is not a failure: it must
+			// stay a 200 so a quiet gateway does not look like a broken one.
+			configureLogger({ path })
+			clearRecentRequests()
+			const empty = await app().request("/file?lines=10")
+			assertEquals(empty.status, 200)
+			const emptyBody = await empty.json()
+			assertEquals(emptyBody.requested, 10)
+			assertEquals(emptyBody.lines, emptyBody.entries.length)
+
+			// With file logging switched off there is nothing to read and nothing
+			// broken, so this is also a 200 with an empty result.
+			configureLogger({ path: "" })
+			const disabled = await app().request("/file?lines=10")
+			assertEquals(disabled.status, 200)
+			const disabledBody = await disabled.json()
+			assertEquals(disabledBody.lines, 0)
+			assertEquals(disabledBody.entries, [])
 		} finally {
 			configureLogger({ path: "" })
 			clearRecentRequests()

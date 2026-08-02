@@ -179,6 +179,73 @@ Deno.test({
 })
 
 Deno.test({
+	name: "settings API rejects oversized values with 400 instead of failing in the store",
+	permissions: { env: true, read: true, write: true },
+	fn: async () => {
+		const kv = await Deno.openKv(":memory:")
+		setKvForTesting(kv)
+		try {
+			const app = createSettingsApp()
+			await updateSettings({ proxyApiKey: "sk-keep-me" })
+
+			// All settings share one KV record, which Deno KV refuses above 64 KiB:
+			// unbounded fields turned a malformed request into an opaque 500.
+			for (
+				const [label, patch] of [
+					["proxyApiKey", { proxyApiKey: "k".repeat(200_000) }],
+					["email.host", { email: { enabled: true, host: "h".repeat(200_000) } }],
+					["email.pass", { email: { enabled: true, pass: "p".repeat(200_000) } }],
+					[
+						"email.to count",
+						{
+							email: {
+								enabled: true,
+								to: Array.from({ length: 50_000 }, (_, i) => `a${i}@example.com`),
+							},
+						},
+					],
+					[
+						"email.to length",
+						{ email: { enabled: true, to: [`${"a".repeat(100_000)}@example.com`] } },
+					],
+				] as const
+			) {
+				const response = await app.request("/", {
+					method: "PUT",
+					headers: { "content-type": "application/json" },
+					body: JSON.stringify(patch),
+				})
+				assertEquals(response.status, 400, label)
+				assertEquals((await response.json()).error.type, "invalid_request_error", label)
+			}
+
+			// A rejected write left the stored record untouched.
+			assertEquals((await getSettings()).proxyApiKey, "sk-keep-me")
+
+			// Values at a realistic scale still save.
+			const ok = await app.request("/", {
+				method: "PUT",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({
+					email: {
+						enabled: true,
+						host: "smtp.example.com",
+						port: 587,
+						user: "ops@example.com",
+						pass: "smtp-secret",
+						to: Array.from({ length: 100 }, (_, i) => `ops${i}@example.com`),
+					},
+				}),
+			})
+			assertEquals(ok.status, 200)
+			assertEquals((await getSettings()).email?.to?.length, 100)
+		} finally {
+			closeKv()
+		}
+	},
+})
+
+Deno.test({
 	name: "the proxy key is readable without destroying it",
 	permissions: { env: true, read: true, write: true },
 	fn: async () => {

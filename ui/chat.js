@@ -1021,7 +1021,7 @@ function chat() {
 
 		handleServerEvent(event) {
 			if (event.type === "conversation") {
-				this.currentConv = normalizeConversation(event.conversation)
+				this.currentConv = mergeConversationPage(this.currentConv, event.conversation)
 				this.currentId = this.currentConv.id
 				this.upsertConversation(this.currentConv)
 			} else if (event.type === "message") {
@@ -1385,6 +1385,62 @@ function normalizeConversation(conv) {
 		imageModel: conv?.imageModel || "",
 		messages: Array.isArray(conv?.messages) ? conv.messages.map(normalizeMessage) : [],
 	}
+}
+
+/**
+ * Fold a server `conversation` payload into the copy already on screen.
+ *
+ * The socket sends a bounded tail of the history (the most recent page), not the
+ * whole thread. Assigning it over the current conversation therefore truncated
+ * the visible transcript the moment a thread grew past one page: everything
+ * older vanished on send and only came back when the conversation was reopened,
+ * which reads as data loss even though the messages were never gone from disk.
+ *
+ * Messages already held that the page does not mention are kept, in place, and
+ * the page's own entries are applied in the order the server sent them. The
+ * page wins on conflict — it is the authoritative copy of what it contains.
+ * Conversation-level fields (title, model, mode) come from the incoming payload
+ * for the same reason.
+ */
+function mergeConversationPage(current, incoming) {
+	const page = normalizeConversation(incoming)
+	// A different conversation is a switch, not a page of the current one.
+	if (!current || !current.id || current.id !== page.id) return page
+
+	const existing = Array.isArray(current.messages) ? current.messages : []
+	const pageById = new Map()
+	for (const msg of page.messages) {
+		if (msg && msg.id !== undefined && msg.id !== null) pageById.set(msg.id, msg)
+	}
+
+	const merged = []
+	const taken = new Set()
+	for (const msg of existing) {
+		const id = msg?.id
+		// An id-less local message cannot be matched, so it is preserved as-is
+		// rather than dropped.
+		if (id === undefined || id === null) {
+			merged.push(msg)
+			continue
+		}
+		if (pageById.has(id)) {
+			merged.push(pageById.get(id))
+			taken.add(id)
+		} else {
+			merged.push(msg)
+		}
+	}
+	// Anything in the page we had not seen yet is newer, so it goes after.
+	for (const msg of page.messages) {
+		const id = msg?.id
+		if (id === undefined || id === null) {
+			merged.push(msg)
+			continue
+		}
+		if (!taken.has(id)) merged.push(msg)
+	}
+
+	return { ...page, messages: merged }
 }
 
 function normalizeMessage(msg) {

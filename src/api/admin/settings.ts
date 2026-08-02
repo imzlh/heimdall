@@ -8,10 +8,41 @@ import { newProxyApiKey } from "../../util/id.ts"
  * read, and on write an omitted password is backfilled from the stored value so
  * the UI can save other email fields without ever having to re-display or
  * re-enter the password.
+ *
+ * All settings live in a single KV record, which Deno KV refuses to store above
+ * 64 KiB. Unbounded string and array fields therefore turned an oversized
+ * request into a 500 thrown from inside the store; every field is length-checked
+ * here so the caller gets a 400 that names what was too long.
  */
 
 const PASS_MASK = "••••••••"
 const KEY_MASK = "••••••••"
+
+/**
+ * Per-field bounds. Generous against real values — RFC 5321 caps an address at
+ * 320 characters and a DNS name at 253 — while keeping the whole record far
+ * inside the store's per-value limit.
+ */
+const MAX_PROXY_KEY_CHARS = 4_096
+const MAX_EMAIL_HOST_CHARS = 253
+const MAX_EMAIL_ADDRESS_CHARS = 320
+const MAX_EMAIL_PASS_CHARS = 1_024
+const MAX_EMAIL_RECIPIENTS = 100
+
+/**
+ * Ceiling on the whole persisted record, measured on the merged result rather
+ * than the patch. Mirrors the channel record cap: JSON bytes with headroom,
+ * because KV stores a V8-serialized form whose exact size is not worth
+ * predicting.
+ */
+const MAX_SETTINGS_RECORD_BYTES = 48 * 1024
+
+const EMAIL_STRING_LIMITS = {
+	host: MAX_EMAIL_HOST_CHARS,
+	user: MAX_EMAIL_ADDRESS_CHARS,
+	pass: MAX_EMAIL_PASS_CHARS,
+	from: MAX_EMAIL_ADDRESS_CHARS,
+} as const
 
 function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value)
@@ -19,12 +50,19 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function settingsInputError(value: unknown): string | null {
 	if (!isRecord(value)) return "body must be a JSON object"
+	if (
+		value.proxyApiKey !== undefined && typeof value.proxyApiKey === "string" &&
+		value.proxyApiKey.length > MAX_PROXY_KEY_CHARS
+	) return `proxyApiKey must be at most ${MAX_PROXY_KEY_CHARS} characters`
 	if (value.email !== undefined) {
 		if (!isRecord(value.email)) return "email must be an object"
 		if (typeof value.email.enabled !== "boolean") return "email.enabled must be a boolean"
 		for (const key of ["host", "user", "pass", "from"] as const) {
-			if (value.email[key] !== undefined && typeof value.email[key] !== "string") {
-				return `email.${key} must be a string`
+			const field = value.email[key]
+			if (field === undefined) continue
+			if (typeof field !== "string") return `email.${key} must be a string`
+			if (field.length > EMAIL_STRING_LIMITS[key]) {
+				return `email.${key} must be at most ${EMAIL_STRING_LIMITS[key]} characters`
 			}
 		}
 		if (
@@ -41,10 +79,18 @@ function settingsInputError(value: unknown): string | null {
 			value.email.allowSelfSigned !== undefined &&
 			typeof value.email.allowSelfSigned !== "boolean"
 		) return "email.allowSelfSigned must be a boolean"
-		if (
-			value.email.to !== undefined &&
-			(!Array.isArray(value.email.to) || value.email.to.some((entry) => typeof entry !== "string"))
-		) return "email.to must be an array of strings"
+		if (value.email.to !== undefined) {
+			if (
+				!Array.isArray(value.email.to) ||
+				value.email.to.some((entry) => typeof entry !== "string")
+			) return "email.to must be an array of strings"
+			if (value.email.to.length > MAX_EMAIL_RECIPIENTS) {
+				return `email.to must contain at most ${MAX_EMAIL_RECIPIENTS} addresses`
+			}
+			if (value.email.to.some((entry: string) => entry.length > MAX_EMAIL_ADDRESS_CHARS)) {
+				return `email.to addresses must be at most ${MAX_EMAIL_ADDRESS_CHARS} characters`
+			}
+		}
 	}
 	if (
 		value.defaultCooldownMs !== undefined &&
@@ -225,6 +271,19 @@ export function createSettingsApp(): Hono {
 			patch.proxyApiKey === undefined || patch.proxyApiKey === KEY_MASK || patch.proxyApiKey === ""
 		) {
 			delete patch.proxyApiKey
+		}
+
+		// Measured on the merged record, after the backfills above: what matters is
+		// the size of what would actually be written, not of the patch.
+		const merged = { ...current, ...patch }
+		const bytes = new TextEncoder().encode(JSON.stringify(merged) ?? "").byteLength
+		if (bytes > MAX_SETTINGS_RECORD_BYTES) {
+			return c.json({
+				error: {
+					message: `settings are too large (${bytes} bytes; limit ${MAX_SETTINGS_RECORD_BYTES})`,
+					type: "invalid_request_error",
+				},
+			}, 400)
 		}
 
 		const updated = await updateSettings(patch)

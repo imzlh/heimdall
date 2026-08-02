@@ -1,4 +1,4 @@
-import { assertEquals } from "@std/assert"
+import { assertEquals, assertNotEquals } from "@std/assert"
 import { createChannelsApp } from "./channels.ts"
 import { closeKv, getKv, KV_KEYS, setKvForTesting } from "../../store/kv.ts"
 import {
@@ -100,6 +100,7 @@ Deno.test({
 				method: "PUT",
 				headers: { "content-type": "application/json" },
 				body: JSON.stringify({
+					version: created.version,
 					notes: "updated note",
 					apiKey: SECRET_MASK,
 					compat: created.compat,
@@ -114,6 +115,7 @@ Deno.test({
 				method: "PUT",
 				headers: { "content-type": "application/json" },
 				body: JSON.stringify({
+					version: updated.version,
 					notes: "",
 					cooldownMs: null,
 					pluginId: "",
@@ -121,6 +123,7 @@ Deno.test({
 				}),
 			})
 			assertEquals(clearedResponse.status, 200)
+			const clearedChannel = (await clearedResponse.json()).channel
 			const cleared = await getChannel(created.id)
 			assertEquals(cleared?.notes, undefined)
 			assertEquals(cleared?.cooldownMs, undefined)
@@ -131,7 +134,7 @@ Deno.test({
 			const disabledResponse = await app.request(`/${created.id}`, {
 				method: "PUT",
 				headers: { "content-type": "application/json" },
-				body: JSON.stringify({ enabled: false }),
+				body: JSON.stringify({ version: clearedChannel.version, enabled: false }),
 			})
 			assertEquals(disabledResponse.status, 200)
 			assertEquals((await getChannel(created.id))?.enabled, false)
@@ -406,6 +409,8 @@ Deno.test({
 				updatedAt: "2026-01-01T00:00:00.000Z",
 			})
 			const app = createChannelsApp()
+			const currentVersion = async () =>
+				(await getChannelEntry("generic-origin-guard")).versionstamp!
 			for (
 				const [key, value] of [
 					["checkin_url", "https://checkin.new.example/daily"],
@@ -416,6 +421,7 @@ Deno.test({
 					method: "PUT",
 					headers: { "content-type": "application/json" },
 					body: JSON.stringify({
+						version: await currentVersion(),
 						pluginExtra: { ...pluginExtra, [key]: value, cookie: SECRET_MASK },
 					}),
 				})
@@ -448,6 +454,7 @@ Deno.test({
 				method: "PUT",
 				headers: { "content-type": "application/json" },
 				body: JSON.stringify({
+					version: await currentVersion(),
 					pluginExtra: {
 						...pluginExtra,
 						checkin_url: "https://checkin.old.example/another-path",
@@ -465,6 +472,7 @@ Deno.test({
 				method: "PUT",
 				headers: { "content-type": "application/json" },
 				body: JSON.stringify({
+					version: await currentVersion(),
 					pluginExtra: {
 						...pluginExtra,
 						checkin_url: "https://checkin.new.example/daily",
@@ -519,6 +527,7 @@ Deno.test({
 				method: "PUT",
 				headers: { "content-type": "application/json" },
 				body: JSON.stringify({
+					version: (await getChannelEntry("balance-origin-guard")).versionstamp,
 					compat: {
 						openai: {
 							baseUrl: "https://relay.new.example",
@@ -539,6 +548,342 @@ Deno.test({
 			)
 		} finally {
 			globalThis.fetch = originalFetch
+			closeKv()
+		}
+	},
+})
+
+Deno.test({
+	name: "oversized channel fields are refused with 400 before any upstream probe",
+	permissions: { env: true, read: true, write: true },
+	fn: async () => {
+		const originalFetch = globalThis.fetch
+		const kv = await Deno.openKv(":memory:")
+		setKvForTesting(kv)
+		let fetches = 0
+		globalThis.fetch = ((input: RequestInfo | URL) => {
+			fetches++
+			return mockProbeFetch(input)
+		}) as typeof fetch
+		try {
+			const app = createChannelsApp()
+			const base = {
+				name: "oversized",
+				apiKey: "key",
+				compat: { openai: { baseUrl: "https://example.com" } },
+			}
+			for (
+				const [label, patch] of [
+					["name", { name: "n".repeat(100_000) }],
+					["apiKey", { apiKey: "k".repeat(200_000) }],
+					["notes", { notes: "x".repeat(200_000) }],
+					// Each id is inside MAX_MODEL_ID_CHARS and the count is inside
+					// MAX_MODELS_PER_CHANNEL, yet the assembled record is far past the
+					// store's 64 KiB per-value cap.
+					[
+						"compat.openai.models",
+						{
+							compat: {
+								openai: {
+									baseUrl: "https://example.com",
+									models: Array.from({ length: 2_000 }, () => "m".repeat(512)),
+								},
+							},
+						},
+					],
+					[
+						"modelMap",
+						{
+							modelMap: Object.fromEntries(
+								Array.from({ length: 2_000 }, (_, i) => [`s${i}`, "t".repeat(512)]),
+							),
+						},
+					],
+					["pluginExtra value", { pluginExtra: { token: "t".repeat(100_000) } }],
+				] as const
+			) {
+				const response = await app.request("/", {
+					method: "POST",
+					headers: { "content-type": "application/json" },
+					body: JSON.stringify({ ...base, ...patch }),
+				})
+				assertEquals(response.status, 400, `${label} must be rejected, not stored`)
+				const payload = await response.json()
+				assertEquals(payload.error.type, "invalid_request_error", label)
+				// Nothing was persisted, and no upstream call was spent on a request
+				// that could never have committed.
+				assertEquals(await listChannels(), [], label)
+				assertEquals(fetches, 0, `${label} must not reach the upstream`)
+			}
+		} finally {
+			globalThis.fetch = originalFetch
+			closeKv()
+		}
+	},
+})
+
+Deno.test({
+	name: "an oversized channel id in the path is a client error, not a store failure",
+	permissions: { env: true, read: true, write: true },
+	fn: async () => {
+		const kv = await Deno.openKv(":memory:")
+		setKvForTesting(kv)
+		try {
+			const app = createChannelsApp()
+			// KV refuses a key over 2049 bytes from inside the read itself, so an
+			// unbounded path parameter failed as an opaque 500.
+			const huge = "i".repeat(100_000)
+			for (
+				const [method, path] of [
+					["GET", `/${huge}`],
+					["DELETE", `/${huge}?version=x`],
+					["POST", `/${huge}/probe`],
+				] as const
+			) {
+				const response = await app.request(path, { method })
+				assertEquals(response.status, 400, `${method} ${method === "GET" ? "read" : "write"}`)
+				assertEquals((await response.json()).error.type, "invalid_request_error")
+			}
+		} finally {
+			closeKv()
+		}
+	},
+})
+
+Deno.test({
+	name: "cooldownMs is bounded so a mistyped value cannot bench a channel forever",
+	permissions: { env: true, read: true, write: true },
+	fn: async () => {
+		const originalFetch = globalThis.fetch
+		const kv = await Deno.openKv(":memory:")
+		setKvForTesting(kv)
+		globalThis.fetch = mockProbeFetch as typeof fetch
+		try {
+			const app = createChannelsApp()
+			const create = (cooldownMs: unknown) =>
+				app.request("/", {
+					method: "POST",
+					headers: { "content-type": "application/json" },
+					body: JSON.stringify({
+						name: "cooldown",
+						apiKey: "key",
+						compat: { openai: { baseUrl: "https://example.com" } },
+						cooldownMs,
+					}),
+				})
+
+			// A fixed cooldown is applied verbatim, so 1e300 ms removes the channel
+			// from rotation permanently with no operator-visible recovery.
+			for (const value of [1e300, Number.MAX_VALUE, 25 * 60 * 60_000]) {
+				const response = await create(value)
+				assertEquals(response.status, 400, `cooldownMs=${value}`)
+				const payload = await response.json()
+				assertEquals(payload.error.type, "invalid_request_error")
+				assertEquals(payload.error.message.includes("cooldownMs"), true)
+			}
+
+			// The documented ceiling itself is still accepted.
+			const accepted = await create(24 * 60 * 60_000)
+			assertEquals(accepted.status, 201)
+			assertEquals((await accepted.json()).channel.cooldownMs, 24 * 60 * 60_000)
+
+			// And priority stays bounded to a range the UI can render.
+			const badPriority = await app.request("/", {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({
+					name: "priority",
+					apiKey: "key",
+					compat: { openai: { baseUrl: "https://example.com" } },
+					priority: 1e300,
+				}),
+			})
+			assertEquals(badPriority.status, 400)
+			assertEquals((await badPriority.json()).error.message.includes("priority"), true)
+		} finally {
+			globalThis.fetch = originalFetch
+			closeKv()
+		}
+	},
+})
+
+Deno.test({
+	name: "a second admin's stale form cannot silently revert a newer channel update",
+	permissions: { env: true, read: true, write: true },
+	fn: async () => {
+		const originalFetch = globalThis.fetch
+		const kv = await Deno.openKv(":memory:")
+		setKvForTesting(kv)
+		globalThis.fetch = mockProbeFetch as typeof fetch
+		try {
+			await upsertChannel({
+				id: "lost-update",
+				name: "original",
+				enabled: true,
+				priority: 1,
+				apiKey: "stored-secret",
+				notes: "original note",
+				compat: {
+					openai: {
+						baseUrl: "https://provider.example",
+						models: ["m"],
+						transport: { auth: { mode: "none" } },
+					},
+				},
+				createdAt: "2026-01-01T00:00:00.000Z",
+				updatedAt: "2026-01-01T00:00:00.000Z",
+			})
+			const app = createChannelsApp()
+
+			// Admin A opens the edit form and holds it.
+			const aRead = await (await app.request("/lost-update")).json()
+			const aVersion = aRead.channel.version
+			assertEquals(typeof aVersion, "string")
+			assertEquals(aRead.channel.priority, 1)
+
+			// Admin B saves first, from the same starting version.
+			const bSave = await app.request("/lost-update", {
+				method: "PUT",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({
+					version: aVersion,
+					priority: 99,
+					notes: "B's note",
+				}),
+			})
+			assertEquals(bSave.status, 200)
+			const bVersion = (await bSave.json()).channel.version
+			assertEquals(typeof bVersion, "string")
+			assertNotEquals(bVersion, aVersion)
+
+			// Admin A now submits the form they loaded before B's write. Both take the
+			// metadata-only fast path, so nothing about the request itself signals a
+			// conflict — only the version does.
+			const aSave = await app.request("/lost-update", {
+				method: "PUT",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({
+					version: aVersion,
+					priority: 1,
+					notes: "original note",
+				}),
+			})
+			assertEquals(aSave.status, 409)
+			assertEquals((await aSave.json()).error.type, "conflict_error")
+
+			// B's write survived intact.
+			const stored = await getChannel("lost-update")
+			assertEquals(stored?.priority, 99)
+			assertEquals(stored?.notes, "B's note")
+
+			// Re-reading gives A a version that works.
+			const retry = await app.request("/lost-update", {
+				method: "PUT",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ version: bVersion, priority: 5 }),
+			})
+			assertEquals(retry.status, 200)
+			assertEquals((await getChannel("lost-update"))?.priority, 5)
+
+			// A write with no version at all is refused rather than treated as
+			// "whatever is current" — defaulting would restore the silent overwrite.
+			const noVersion = await app.request("/lost-update", {
+				method: "PUT",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ priority: 7 }),
+			})
+			assertEquals(noVersion.status, 400)
+			assertEquals((await noVersion.json()).error.type, "invalid_request_error")
+			assertEquals((await getChannel("lost-update"))?.priority, 5)
+		} finally {
+			globalThis.fetch = originalFetch
+			closeKv()
+		}
+	},
+})
+
+Deno.test({
+	name: "a stale delete cannot discard a channel someone else just reconfigured",
+	permissions: { env: true, read: true, write: true },
+	fn: async () => {
+		const kv = await Deno.openKv(":memory:")
+		setKvForTesting(kv)
+		try {
+			await upsertChannel({
+				id: "stale-route-delete",
+				name: "original",
+				enabled: true,
+				priority: 1,
+				apiKey: "key",
+				compat: { openai: { baseUrl: "https://example.com", models: ["m"] } },
+				createdAt: "2026-01-01T00:00:00.000Z",
+				updatedAt: "2026-01-01T00:00:00.000Z",
+			})
+			const app = createChannelsApp()
+			const staleVersion = (await getChannelEntry("stale-route-delete")).versionstamp!
+			await upsertChannel({
+				id: "stale-route-delete",
+				name: "reconfigured by someone else",
+				enabled: true,
+				priority: 1,
+				apiKey: "key",
+				compat: { openai: { baseUrl: "https://example.com", models: ["m"] } },
+				createdAt: "2026-01-01T00:00:00.000Z",
+				updatedAt: "2026-01-02T00:00:00.000Z",
+			})
+
+			const stale = await app.request(
+				`/stale-route-delete?version=${encodeURIComponent(staleVersion)}`,
+				{ method: "DELETE" },
+			)
+			assertEquals(stale.status, 409)
+			assertEquals((await stale.json()).error.type, "conflict_error")
+			assertEquals((await getChannel("stale-route-delete"))?.name, "reconfigured by someone else")
+
+			const missingVersion = await app.request("/stale-route-delete", { method: "DELETE" })
+			assertEquals(missingVersion.status, 400)
+			assertEquals(await getChannel("stale-route-delete") !== null, true)
+
+			const current = (await getChannelEntry("stale-route-delete")).versionstamp!
+			const deleted = await app.request(
+				`/stale-route-delete?version=${encodeURIComponent(current)}`,
+				{ method: "DELETE" },
+			)
+			assertEquals(deleted.status, 200)
+			assertEquals(await getChannel("stale-route-delete"), null)
+		} finally {
+			closeKv()
+		}
+	},
+})
+
+Deno.test({
+	name: "channel reads expose the version the UI must send back on write",
+	permissions: { env: true, read: true, write: true },
+	fn: async () => {
+		const kv = await Deno.openKv(":memory:")
+		setKvForTesting(kv)
+		try {
+			await upsertChannel({
+				id: "version-exposed",
+				name: "version exposed",
+				enabled: true,
+				priority: 1,
+				apiKey: "key",
+				compat: { openai: { baseUrl: "https://example.com", models: ["m"] } },
+				createdAt: "2026-01-01T00:00:00.000Z",
+				updatedAt: "2026-01-01T00:00:00.000Z",
+			})
+			const app = createChannelsApp()
+			const expected = (await getChannelEntry("version-exposed")).versionstamp
+
+			// The list is what the admin UI builds its edit form from, so the version
+			// has to be present there too — not only on the detail read.
+			const listed = await (await app.request("/")).json()
+			assertEquals(listed.channels[0].version, expected)
+			const detail = await (await app.request("/version-exposed")).json()
+			assertEquals(detail.channel.version, expected)
+		} finally {
 			closeKv()
 		}
 	},
@@ -580,11 +925,16 @@ Deno.test({
 				updatedAt: "2026-01-01T00:00:00.000Z",
 			})
 			const app = createChannelsApp()
+			// Both requests are built from the SAME version, which is what makes this
+			// a probe race rather than a stale-form submission: each is current when
+			// it is issued, and only the commit order decides the loser.
+			const startVersion = (await getChannelEntry("concurrent-update")).versionstamp!
 			const update = (name: string, baseUrl: string) =>
 				app.request("/concurrent-update", {
 					method: "PUT",
 					headers: { "content-type": "application/json" },
 					body: JSON.stringify({
+						version: startVersion,
 						name,
 						apiKey: "stored-secret",
 						compat: { openai: { baseUrl } },
@@ -691,7 +1041,11 @@ Deno.test({
 			const saved = await app.request("/mask-roundtrip", {
 				method: "PUT",
 				headers: { "content-type": "application/json" },
-				body: JSON.stringify({ name: "renamed", pluginExtra: shownExtra }),
+				body: JSON.stringify({
+					version: shown.channel.version,
+					name: "renamed",
+					pluginExtra: shownExtra,
+				}),
 			})
 			assertEquals(saved.status, 200)
 			const stored = await getChannel("mask-roundtrip")
@@ -709,6 +1063,7 @@ Deno.test({
 				method: "PUT",
 				headers: { "content-type": "application/json" },
 				body: JSON.stringify({
+					version: (await getChannelEntry("mask-roundtrip")).versionstamp,
 					pluginExtra: {
 						...shownExtra,
 						checkin_url: `https://provider.example/other?token=${SECRET_MASK}`,

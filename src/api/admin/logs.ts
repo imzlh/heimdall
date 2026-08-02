@@ -1,5 +1,11 @@
 import { type Context, Hono } from "hono"
-import { clearLogs, listRecentRequests, tailLog } from "../../services/logger.ts"
+import {
+	clearLogs,
+	fileLog,
+	listRecentRequests,
+	logQueueSnapshot,
+	tailLog,
+} from "../../services/logger.ts"
 import { log, summarizeError } from "../../util/log.ts"
 
 /**
@@ -56,6 +62,39 @@ function logStoreUnavailable(c: Context, action: string) {
 	}, 503)
 }
 
+/**
+ * Whether an empty tail read means "the log is empty" or "the log could not be
+ * read".
+ *
+ * `tailLog` swallows its own I/O error and returns `[]`, so an unreadable log
+ * file — wrong permissions, a directory where a file belongs, a vanished mount —
+ * was indistinguishable from a genuinely empty one and reported as a cheerful
+ * `200 {"lines":0}`. An operator chasing missing requests then sees "no log
+ * entries" and concludes the gateway is idle, while the real fault is that
+ * nothing has been readable for hours. Recovering the distinction inside
+ * `tailLog` is not available from here, so the route establishes it instead:
+ * enqueue one line and see whether it comes back.
+ *
+ * `tailLog` flushes pending entries before reading, so a healthy logger must
+ * return that line. Its absence means the write or the read failed, which is
+ * exactly the condition worth a 503. This runs only when the first read came
+ * back empty, so a log with any content at all pays nothing and the file gains
+ * at most one probe line while it is empty.
+ */
+type ReadCheck = { state: "queued" } | { state: "dropped" } | { state: "disabled" }
+
+function enqueueReadCheck(): ReadCheck {
+	const before = logQueueSnapshot()
+	fileLog({ kind: "log_read_check" })
+	const after = logQueueSnapshot()
+	if (after.dropped > before.dropped) return { state: "dropped" }
+	// `fileLog` is a no-op when no log path is configured, and it queues
+	// synchronously otherwise, so an unchanged queue means file logging is off —
+	// an empty result is then the truthful answer, not a failure.
+	if (after.pendingEntries === before.pendingEntries) return { state: "disabled" }
+	return { state: "queued" }
+}
+
 export function createLogsApp(): Hono {
 	const app = new Hono()
 
@@ -71,7 +110,19 @@ export function createLogsApp(): Hono {
 		if ("error" in parsed) return badRequest(c, parsed.error)
 		try {
 			const entries = await tailLog(parsed.value)
-			return c.json({ requested: parsed.value, lines: entries.length, entries })
+			if (entries.length > 0) {
+				return c.json({ requested: parsed.value, lines: entries.length, entries })
+			}
+			const check = enqueueReadCheck()
+			if (check.state === "disabled") {
+				return c.json({ requested: parsed.value, lines: 0, entries: [] })
+			}
+			const confirmed = check.state === "queued" ? await tailLog(parsed.value) : []
+			if (confirmed.length === 0) {
+				log.error("the file log is not readable", { requested: parsed.value })
+				return logStoreUnavailable(c, "read the log file")
+			}
+			return c.json({ requested: parsed.value, lines: confirmed.length, entries: confirmed })
 		} catch (err) {
 			log.error("failed to read the file log", { error: summarizeError(err) })
 			return logStoreUnavailable(c, "read the log file")

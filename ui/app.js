@@ -96,7 +96,10 @@ function buildChannelBody(data, mappingRows) {
     if (!ANT.includes(type)&&data.compat?.anthropic?.level==="none") compat.anthropic = data.compat.anthropic;
     const dur=String(data.cooldownDuration??"").trim(), dm=dur.match(/^(\d+)(ms|s|m|h|d)$/);
     const cooldownMs = dm ? Number(dm[1])*{ms:1,s:1e3,m:6e4,h:36e5,d:864e5}[dm[2]] : (dur==="0"?0:null);
-    return { name:(data.name??"").trim(), notes:(data.notes??"").trim(), enabled:data.enabled, priority:data.priority, apiKey:(data.apiKey??"").trim()||undefined, compat:Object.keys(compat).length?compat:undefined, modelMap:mappingRowsToObject(mappingRows), cooldownMs, treat401AsCooldown:data.treat401AsCooldown, pluginId:data.pluginId||"", pluginExtra:data.pluginExtra??{}, checkinEnabled:data.checkinEnabled };
+    // `version` is the KV version this form was populated from. The API refuses an
+    // update without it, so a save built from a stale read is rejected instead of
+    // silently reverting whatever another admin changed in the meantime.
+    return { version:data.version, name:(data.name??"").trim(), notes:(data.notes??"").trim(), enabled:data.enabled, priority:data.priority, apiKey:(data.apiKey??"").trim()||undefined, compat:Object.keys(compat).length?compat:undefined, modelMap:mappingRowsToObject(mappingRows), cooldownMs, treat401AsCooldown:data.treat401AsCooldown, pluginId:data.pluginId||"", pluginExtra:data.pluginExtra??{}, checkinEnabled:data.checkinEnabled };
 }
 async function runIndependentLoads(loads) {
     const results = await Promise.allSettled(loads.map((load) => load.run()));
@@ -665,6 +668,10 @@ function app() {
 
             const currentApiKey = this.modal.data.apiKey ?? "";
             const currentId = this.modal.data.id;
+            // The template's own KV version must not ride along: it identifies the
+            // template record, and submitting it would either be rejected or, worse,
+            // authorize a write against the wrong record's history.
+            const currentVersion = this.modal.data.version;
             const currentCreatedAt = this.modal.data.createdAt;
             const currentUpdatedAt = this.modal.data.updatedAt;
             const currentEnabled = this.modal.data.enabled;
@@ -683,6 +690,7 @@ function app() {
                     : "");
             data.apiKey = currentApiKey;
             data.id = currentId;
+            data.version = currentVersion;
             data.createdAt = currentCreatedAt;
             data.updatedAt = currentUpdatedAt;
             data.enabled = currentEnabled;
@@ -733,9 +741,41 @@ function app() {
                 const prefix = wasNew ? "已创建渠道并刷新状态" : "已保存并刷新状态";
                 this.showToast(label ? `${prefix} · 当前${label}` : prefix, "ok");
             } catch (e) {
+                // A rejected stale save must not leave the operator holding a form
+                // that can never succeed: reload the current record so the version
+                // (and the other admin's changes) are visible before they retry.
+                if (Number(e?.status) === 409) {
+                    await this.reloadChannelIntoForm(this.modal.data.id);
+                    return;
+                }
                 this.reportError(e, wasNew ? "创建渠道" : "保存渠道");
             } finally {
                 this.modal.saving = false;
+            }
+        },
+
+        /**
+         * Re-read one channel and re-point the open form at it after a conflict.
+         *
+         * The edits in the form are deliberately discarded rather than merged: the
+         * stored record now contains someone else's changes, and silently keeping
+         * local values on top of a fresh version would re-create the very
+         * lost-update the version check just prevented.
+         */
+        async reloadChannelIntoForm(id) {
+            try {
+                const data = await api(`/channels/${id}`);
+                const fresh = adaptChannel(data.channel ?? data);
+                this.channels = this.channels.map((channel) =>
+                    channel.id === fresh.id ? fresh : channel
+                );
+                if (this.modal.open && this.modal.data?.id === fresh.id) {
+                    this.modal.open = false;
+                    this.editChannel(fresh);
+                }
+                this.showToast("该渠道已被其他操作修改，已载入最新配置，请确认后重新保存", "warn");
+            } catch (e) {
+                this.reportError(e, "重新载入渠道");
             }
         },
 
@@ -744,11 +784,18 @@ function app() {
             if (!confirm(`确认删除「${ch.name}」？此操作不可撤销。`)) return;
 			this.channelActionLoading = { ...this.channelActionLoading, [ch.id]: true };
 			try {
-				await api(`/channels/${ch.id}`, { method: "DELETE" });
+				// Deleting from a stale row would discard changes made since this list
+				// was loaded, so the version goes with the request.
+				await api(`/channels/${ch.id}?version=${encodeURIComponent(ch.version ?? "")}`, { method: "DELETE" });
 				this.channels = this.channels.filter((channel) => channel.id !== ch.id);
 				this.showToast(`已删除「${ch.name}」`, "ok");
 				await this.loadChannels().catch(() => {});
 			} catch (e) {
+				if (Number(e?.status) === 409) {
+					await this.loadChannels().catch(() => {});
+					this.showToast(`「${ch.name}」已被其他操作修改，已刷新列表，请确认后重试`, "warn");
+					return;
+				}
 				this.reportError(e, `删除「${ch.name}」`);
 			} finally {
 				this.channelActionLoading = { ...this.channelActionLoading, [ch.id]: false };
@@ -762,7 +809,7 @@ function app() {
 			try {
 				await api(`/channels/${ch.id}`, {
 					method: "PUT",
-					body: { enabled: turningOn },
+					body: { version: ch.version, enabled: turningOn },
 				});
 				await this.loadChannels().catch(() => {});
 				this.showToast(
@@ -770,6 +817,13 @@ function app() {
 					"ok",
 				);
 			} catch (e) {
+				// The row this toggle was built from is out of date; a reload gives
+				// the operator the real current state instead of a failed toggle.
+				if (Number(e?.status) === 409) {
+					await this.loadChannels().catch(() => {});
+					this.showToast(`「${ch.name}」已被其他操作修改，已刷新列表，请确认后重试`, "warn");
+					return;
+				}
 				this.reportError(e, turningOn ? "启用渠道" : "停用渠道");
 			} finally {
 				this.channelActionLoading = { ...this.channelActionLoading, [ch.id]: false };

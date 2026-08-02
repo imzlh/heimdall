@@ -126,6 +126,15 @@ export function redactPluginExtra(
 
 export interface SerializedChannel {
 	id: string
+	/**
+	 * KV version of the record this view was built from, echoed back on write so
+	 * the store can reject a stale read-modify-write.
+	 *
+	 * Optional because a version is only meaningful for a persisted record: it is
+	 * absent when a channel is serialized outside a committed read (and a write
+	 * that omits it is refused rather than silently applied).
+	 */
+	version?: string
 	name: string
 	notes?: string
 	enabled: boolean
@@ -154,6 +163,7 @@ export function serializeChannel(
 		capabilities?: ChannelCapabilities
 		lastCheckinAt?: number
 		balance?: BalanceSnapshot
+		version?: string
 	} = {},
 ): SerializedChannel {
 	const plugin = getPlugin(channel.pluginId)
@@ -162,6 +172,7 @@ export function serializeChannel(
 		: undefined
 	return {
 		id: channel.id,
+		version: extras.version,
 		name: channel.name,
 		notes: channel.notes,
 		enabled: channel.enabled,

@@ -45,10 +45,72 @@ import { MAX_MODEL_ID_CHARS, MAX_MODELS_PER_CHANNEL } from "../../config/constan
  * is probed and validated before it is persisted; a rejected channel (打回)
  * returns HTTP 400 with the exact reasons and never enters the store. Reads are
  * always redacted via `serializeChannel`.
+ *
+ * Every mutating route bounds its input BEFORE it touches the store or the
+ * network. Deno KV refuses a value over 64 KiB and a key over 2049 bytes by
+ * throwing from inside the write, which surfaced as an opaque 500 ("Value too
+ * large") for what is really a malformed request — and, because the probe runs
+ * ahead of the commit, each such request also spent a live upstream fetch before
+ * failing. Bounds are therefore checked at the edge: the caller gets an
+ * actionable 400 naming the field, and no probe is issued.
  */
+
+/**
+ * Per-field input bounds.
+ *
+ * Chosen to be far above any legitimate value — a provider name, a relay URL, an
+ * API key, an operator note — while leaving the assembled record comfortably
+ * inside the store's per-value limit. They are validation limits, not storage
+ * accounting; MAX_CHANNEL_RECORD_BYTES below is what actually guarantees the
+ * record fits.
+ */
+const MAX_CHANNEL_ID_CHARS = 128
+const MAX_CHANNEL_NAME_CHARS = 200
+const MAX_CHANNEL_NOTES_CHARS = 4_000
+const MAX_API_KEY_CHARS = 8_192
+const MAX_PLUGIN_ID_CHARS = 128
+const MAX_BASE_URL_CHARS = 2_048
+const MAX_PLUGIN_EXTRA_KEYS = 64
+const MAX_PLUGIN_EXTRA_KEY_CHARS = 128
+const MAX_PLUGIN_EXTRA_VALUE_CHARS = 4_096
+/** KV versionstamps are 20 bytes hex-encoded; this only rejects absurd input. */
+const MAX_VERSION_CHARS = 128
+
+/**
+ * Ceiling on one cooldown override.
+ *
+ * A fixed `cooldownMs` is applied verbatim — not jittered, not capped by the
+ * backoff ladder — so the value an admin types is exactly how long the channel
+ * leaves the rotation. Without an upper bound a mistyped `1e300` (or a stray
+ * exponent in a pasted config) benched a working channel until the heat death of
+ * the universe, with nothing in the UI to suggest the number was unreasonable.
+ * One day is already far longer than any recovery this gateway models and still
+ * covers a provider whose quota resets daily.
+ */
+const MAX_COOLDOWN_MS = 24 * 60 * 60_000
+
+/**
+ * Bound on `priority`. Only affects sort order, so this is hygiene rather than a
+ * storage or availability concern: it keeps the stored value inside a range the
+ * UI can render and a human can reason about.
+ */
+const MAX_PRIORITY = 1_000_000
+
+/**
+ * Ceiling on one assembled channel record.
+ *
+ * Deno KV rejects a value over 64 KiB. The stored form is V8-serialized rather
+ * than JSON, so this measures JSON bytes and keeps ~16 KiB of headroom instead
+ * of trying to predict the exact encoded size. The per-field caps above cannot
+ * substitute for this: `modelMap` and `compat.*.models` are each bounded by
+ * count and by per-id length, and the product of those bounds is far larger than
+ * any single KV value may be.
+ */
+const MAX_CHANNEL_RECORD_BYTES = 48 * 1024
 
 interface ChannelInput {
 	id?: string
+	version?: string
 	name?: string
 	notes?: string
 	enabled?: boolean
@@ -67,11 +129,48 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value)
 }
 
+const STRING_FIELD_LIMITS = {
+	id: MAX_CHANNEL_ID_CHARS,
+	version: MAX_VERSION_CHARS,
+	name: MAX_CHANNEL_NAME_CHARS,
+	notes: MAX_CHANNEL_NOTES_CHARS,
+	apiKey: MAX_API_KEY_CHARS,
+	pluginId: MAX_PLUGIN_ID_CHARS,
+} as const
+
+/** Byte length of a value's JSON form, used for store-limit checks. */
+function jsonByteLength(value: unknown): number {
+	return new TextEncoder().encode(JSON.stringify(value) ?? "").byteLength
+}
+
+function pluginExtraError(extra: Record<string, unknown>): string | null {
+	const keys = Object.keys(extra)
+	if (keys.length > MAX_PLUGIN_EXTRA_KEYS) {
+		return `pluginExtra must contain at most ${MAX_PLUGIN_EXTRA_KEYS} keys`
+	}
+	for (const key of keys) {
+		if (key.length > MAX_PLUGIN_EXTRA_KEY_CHARS) {
+			return `pluginExtra key names must be at most ${MAX_PLUGIN_EXTRA_KEY_CHARS} characters`
+		}
+		const value = extra[key]
+		// Non-string values (numbers, booleans, nested config) are measured in
+		// their serialized form so no shape escapes the per-value bound.
+		const length = typeof value === "string" ? value.length : jsonByteLength(value)
+		if (length > MAX_PLUGIN_EXTRA_VALUE_CHARS) {
+			return `pluginExtra.${key} must be at most ${MAX_PLUGIN_EXTRA_VALUE_CHARS} characters`
+		}
+	}
+	return null
+}
+
 function channelInputError(value: unknown): string | null {
 	if (!isRecord(value)) return "body must be a JSON object"
-	for (const key of ["id", "name", "notes", "apiKey", "pluginId"] as const) {
-		if (value[key] !== undefined && typeof value[key] !== "string") {
-			return `${key} must be a string`
+	for (const key of ["id", "version", "name", "notes", "apiKey", "pluginId"] as const) {
+		if (value[key] === undefined) continue
+		if (typeof value[key] !== "string") return `${key} must be a string`
+		const limit = STRING_FIELD_LIMITS[key]
+		if ((value[key] as string).length > limit) {
+			return `${key} must be at most ${limit} characters`
 		}
 	}
 	if (typeof value.name === "string" && !value.name.trim()) return "name must not be empty"
@@ -82,13 +181,14 @@ function channelInputError(value: unknown): string | null {
 	}
 	if (
 		value.priority !== undefined &&
-		(typeof value.priority !== "number" || !Number.isFinite(value.priority))
-	) return "priority must be a finite number"
+		(typeof value.priority !== "number" || !Number.isFinite(value.priority) ||
+			Math.abs(value.priority) > MAX_PRIORITY)
+	) return `priority must be a finite number between -${MAX_PRIORITY} and ${MAX_PRIORITY}`
 	if (
 		value.cooldownMs !== undefined && value.cooldownMs !== null &&
 		(typeof value.cooldownMs !== "number" || !Number.isFinite(value.cooldownMs) ||
-			value.cooldownMs < 0)
-	) return "cooldownMs must be a non-negative number or null"
+			value.cooldownMs < 0 || value.cooldownMs > MAX_COOLDOWN_MS)
+	) return `cooldownMs must be a number between 0 and ${MAX_COOLDOWN_MS}, or null`
 	if (value.modelMap !== undefined) {
 		if (!isRecord(value.modelMap)) return "modelMap must be an object"
 		const entries = Object.entries(value.modelMap)
@@ -104,8 +204,10 @@ function channelInputError(value: unknown): string | null {
 			return `modelMap ids must be non-empty strings of at most ${MAX_MODEL_ID_CHARS} characters`
 		}
 	}
-	if (value.pluginExtra !== undefined && !isRecord(value.pluginExtra)) {
-		return "pluginExtra must be an object"
+	if (value.pluginExtra !== undefined) {
+		if (!isRecord(value.pluginExtra)) return "pluginExtra must be an object"
+		const extraError = pluginExtraError(value.pluginExtra)
+		if (extraError) return extraError
 	}
 	if (value.compat !== undefined) {
 		if (!isRecord(value.compat)) return "compat must be an object"
@@ -113,8 +215,13 @@ function channelInputError(value: unknown): string | null {
 			const config = value.compat[protocol]
 			if (config === undefined) continue
 			if (!isRecord(config)) return `compat.${protocol} must be an object`
-			if (config.baseUrl !== undefined && typeof config.baseUrl !== "string") {
-				return `compat.${protocol}.baseUrl must be a string`
+			if (config.baseUrl !== undefined) {
+				if (typeof config.baseUrl !== "string") {
+					return `compat.${protocol}.baseUrl must be a string`
+				}
+				if (config.baseUrl.length > MAX_BASE_URL_CHARS) {
+					return `compat.${protocol}.baseUrl must be at most ${MAX_BASE_URL_CHARS} characters`
+				}
 			}
 			if (
 				config.level !== undefined &&
@@ -144,6 +251,32 @@ function channelInputError(value: unknown): string | null {
 		}
 	}
 	return null
+}
+
+/**
+ * Reject an assembled record the store could not hold.
+ *
+ * Runs on the merged channel rather than the request body: an update carries
+ * only the fields being changed, so the size that matters is the size of what
+ * would actually be written.
+ */
+function channelRecordError(channel: Channel): string | null {
+	const bytes = jsonByteLength(channel)
+	if (bytes <= MAX_CHANNEL_RECORD_BYTES) return null
+	return `channel configuration is too large (${bytes} bytes; limit ${MAX_CHANNEL_RECORD_BYTES})`
+}
+
+/**
+ * Bound an id taken from the URL path.
+ *
+ * KV refuses a key over 2049 bytes by throwing from inside the read, so an
+ * oversized id in `GET`/`PUT`/`DELETE /channels/:id` failed as a 500 before it
+ * could ever be reported as "not found".
+ */
+function idParamError(id: string): string | null {
+	return id.length > MAX_CHANNEL_ID_CHARS
+		? `channel id must be at most ${MAX_CHANNEL_ID_CHARS} characters`
+		: null
 }
 
 function baseUrlError(compat: ChannelCompat | undefined): string | null {
@@ -474,6 +607,42 @@ function validationError(c: Context, err: unknown) {
 	throw err
 }
 
+/**
+ * Refuse a write built from a view of the channel that is no longer current.
+ *
+ * The CAS inside `saveChannelWithProbe` only ever guarded the probe window,
+ * because the version it checked was read during the same request. That leaves
+ * the admin's own read-modify-write unprotected: two admins who open the edit
+ * form together both submit against whatever is stored at commit time, so the
+ * slower save silently reinstates every field the other one changed — the
+ * classic lost update, and invisible from both browsers since both get a 200.
+ *
+ * Requiring the version the client was actually shown closes that window. A
+ * write with no version is refused outright rather than treated as "latest":
+ * defaulting would hand back exactly the silent-overwrite behaviour this exists
+ * to prevent.
+ */
+function staleWriteError(c: Context, supplied: string | undefined, current: string | undefined) {
+	if (!supplied) {
+		return c.json({
+			error: {
+				message: "version is required; re-read the channel and submit its current version",
+				type: "invalid_request_error",
+			},
+		}, 400)
+	}
+	if (supplied !== current) {
+		return c.json({
+			error: {
+				message:
+					"channel was modified by someone else since it was loaded; reload and reapply your changes",
+				type: "conflict_error",
+			},
+		}, 409)
+	}
+	return null
+}
+
 export function createChannelsApp(): Hono {
 	const app = new Hono()
 
@@ -485,13 +654,18 @@ export function createChannelsApp(): Hono {
 			listCheckinStates(),
 			listBalanceSnapshots(),
 		])
+		// The list view is what the UI edits from, so each row has to carry the
+		// version its form will be submitted with. `listChannels` returns values
+		// only, hence the second pass for versionstamps.
+		const versions = await Promise.all(channels.map((ch) => getChannelEntry(ch.id)))
 		return c.json({
-			channels: channels.map((ch) =>
+			channels: channels.map((ch, index) =>
 				serializeChannel(ch, {
 					health: healthMap.get(ch.id),
 					capabilities: capsMap.get(ch.id),
 					lastCheckinAt: checkinMap.get(ch.id)?.lastCheckinAt,
 					balance: balanceMap.get(ch.id),
+					version: versions[index].versionstamp ?? undefined,
 				})
 			),
 		})
@@ -568,7 +742,12 @@ export function createChannelsApp(): Hono {
 
 	app.get("/:id", async (c) => {
 		const id = c.req.param("id")
-		const channel = await getChannel(id)
+		const idError = idParamError(id)
+		if (idError) {
+			return c.json({ error: { message: idError, type: "invalid_request_error" } }, 400)
+		}
+		const entry = await getChannelEntry(id)
+		const channel = entry.value
 		if (!channel) return c.json({ error: { message: "channel not found", type: "not_found" } }, 404)
 		const [health, capabilities, checkin, balance] = await Promise.all([
 			getHealth(id),
@@ -582,6 +761,7 @@ export function createChannelsApp(): Hono {
 				capabilities: capabilities ?? undefined,
 				lastCheckinAt: checkin?.lastCheckinAt,
 				balance: balance ?? undefined,
+				version: entry.versionstamp ?? undefined,
 			}),
 		})
 	})
@@ -608,6 +788,10 @@ export function createChannelsApp(): Hono {
 			return c.json({ error: { message: maskedError, type: "invalid_request_error" } }, 400)
 		}
 		const channel = buildChannel(input, null)
+		const recordError = channelRecordError(channel)
+		if (recordError) {
+			return c.json({ error: { message: recordError, type: "invalid_request_error" } }, 400)
+		}
 		const transportError = channelTransportConfigError(channel)
 		if (transportError) {
 			return c.json({ error: { message: transportError, type: "invalid_request_error" } }, 400)
@@ -632,7 +816,15 @@ export function createChannelsApp(): Hono {
 				signal: c.req.raw.signal,
 				expectedVersionstamp: null,
 			})
-			return c.json({ channel: serializeChannel(saved, { capabilities }) }, 201)
+			// Read back the committed version so the client can immediately save
+			// again without a separate refresh.
+			const committed = await getChannelEntry(saved.id)
+			return c.json({
+				channel: serializeChannel(saved, {
+					capabilities,
+					version: committed.versionstamp ?? undefined,
+				}),
+			}, 201)
 		} catch (err) {
 			return validationError(c, err)
 		}
@@ -640,6 +832,10 @@ export function createChannelsApp(): Hono {
 
 	app.put("/:id", async (c) => {
 		const id = c.req.param("id")
+		const idError = idParamError(id)
+		if (idError) {
+			return c.json({ error: { message: idError, type: "invalid_request_error" } }, 400)
+		}
 		const existingEntry = await getChannelEntry(id)
 		const existing = existingEntry.value
 		if (!existing) {
@@ -651,6 +847,9 @@ export function createChannelsApp(): Hono {
 			return c.json({ error: { message: inputError, type: "invalid_request_error" } }, 400)
 		}
 		const input = raw as ChannelInput
+		// Checked before any probe or upstream call: a stale form must cost nothing.
+		const stale = staleWriteError(c, input.version, existingEntry.versionstamp ?? undefined)
+		if (stale) return stale
 		const urlError = baseUrlError(input.compat)
 		if (urlError) {
 			return c.json({ error: { message: urlError, type: "invalid_request_error" } }, 400)
@@ -667,6 +866,10 @@ export function createChannelsApp(): Hono {
 			}, 400)
 		}
 		const channel = buildChannel(input, existing)
+		const recordError = channelRecordError(channel)
+		if (recordError) {
+			return c.json({ error: { message: recordError, type: "invalid_request_error" } }, 400)
+		}
 		const maskedError = maskedPluginValueError(input, existing)
 		if (maskedError) {
 			return c.json({ error: { message: maskedError, type: "invalid_request_error" } }, 400)
@@ -702,11 +905,12 @@ export function createChannelsApp(): Hono {
 			const updated = await updateChannelIfCurrent(channel, existingEntry.versionstamp!)
 			if (!updated) return validationError(c, new ChannelWriteConflictError(id))
 			invalidateModelCatalog()
-			const [health, capabilities, checkin, balance] = await Promise.all([
+			const [health, capabilities, checkin, balance, committed] = await Promise.all([
 				getHealth(id),
 				getCapabilities(id),
 				getCheckinState(id),
 				getBalanceSnapshot(id),
+				getChannelEntry(id),
 			])
 			log.info("channel metadata updated", { channelId: id })
 			return c.json({
@@ -715,6 +919,7 @@ export function createChannelsApp(): Hono {
 					capabilities: capabilities ?? undefined,
 					lastCheckinAt: checkin?.lastCheckinAt,
 					balance: balance ?? undefined,
+					version: committed.versionstamp ?? undefined,
 				}),
 			})
 		}
@@ -723,7 +928,13 @@ export function createChannelsApp(): Hono {
 				signal: c.req.raw.signal,
 				expectedVersionstamp: existingEntry.versionstamp,
 			})
-			return c.json({ channel: serializeChannel(saved, { capabilities }) })
+			const committed = await getChannelEntry(saved.id)
+			return c.json({
+				channel: serializeChannel(saved, {
+					capabilities,
+					version: committed.versionstamp ?? undefined,
+				}),
+			})
 		} catch (err) {
 			return validationError(c, err)
 		}
@@ -731,10 +942,19 @@ export function createChannelsApp(): Hono {
 
 	app.delete("/:id", async (c) => {
 		const id = c.req.param("id")
+		const idError = idParamError(id)
+		if (idError) {
+			return c.json({ error: { message: idError, type: "invalid_request_error" } }, 400)
+		}
 		const existingEntry = await getChannelEntry(id)
 		if (!existingEntry.value) {
 			return c.json({ error: { message: "channel not found", type: "not_found" } }, 404)
 		}
+		// Deleting is a write like any other: doing it from a stale view discards
+		// whatever another admin changed in the meantime, with no way to recover it.
+		const supplied = c.req.query("version")
+		const stale = staleWriteError(c, supplied, existingEntry.versionstamp ?? undefined)
+		if (stale) return stale
 		const deleted = await deleteChannelIfCurrent(id, existingEntry.versionstamp!)
 		if (!deleted) return validationError(c, new ChannelWriteConflictError(id))
 		invalidateModelCatalog()
@@ -745,28 +965,33 @@ export function createChannelsApp(): Hono {
 	// Manual re-probe (recovery / capability refresh) without changing config.
 	app.post("/:id/probe", async (c) => {
 		const id = c.req.param("id")
+		const idError = idParamError(id)
+		if (idError) {
+			return c.json({ error: { message: idError, type: "invalid_request_error" } }, 400)
+		}
 		const channel = await getChannel(id)
 		if (!channel) return c.json({ error: { message: "channel not found", type: "not_found" } }, 404)
 		await probeOne(channel, probeChannel, { signal: c.req.raw.signal })
 		const [current, health, capabilities, checkin, balance] = await Promise.all([
-			getChannel(id),
+			getChannelEntry(id),
 			getHealth(id),
 			getCapabilities(id),
 			getCheckinState(id),
 			getBalanceSnapshot(id),
 		])
-		if (!current) {
+		if (!current.value) {
 			return c.json(
 				{ error: { message: "channel was deleted during probe", type: "not_found" } },
 				404,
 			)
 		}
 		return c.json({
-			channel: serializeChannel(current, {
+			channel: serializeChannel(current.value, {
 				health: health ?? undefined,
 				capabilities: capabilities ?? undefined,
 				lastCheckinAt: checkin?.lastCheckinAt,
 				balance: balance ?? undefined,
+				version: current.versionstamp ?? undefined,
 			}),
 		})
 	})

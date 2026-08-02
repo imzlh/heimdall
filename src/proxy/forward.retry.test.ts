@@ -43,6 +43,110 @@ function inbound(model: string, idempotencyKey = false, stream = false) {
 }
 
 Deno.test({
+	name: "a single 429 does not bench the only channel for the whole cooldown",
+	permissions: { env: true, read: true, write: true },
+	fn: async () => {
+		const kv = await Deno.openKv(":memory:")
+		setKvForTesting(kv)
+		const model = "sole-channel-model"
+		await upsertChannel(channel("sole", model, 1))
+
+		const originalFetch = globalThis.fetch
+		let calls = 0
+		globalThis.fetch = (() => {
+			calls++
+			// Throttled once, then healthy again — the shape of a per-minute upstream
+			// quota rather than a persistent fault.
+			if (calls === 1) {
+				return Promise.resolve(new Response("busy", { status: 429 }))
+			}
+			return Promise.resolve(
+				new Response(
+					JSON.stringify({
+						id: "c",
+						object: "chat.completion",
+						choices: [{
+							index: 0,
+							message: { role: "assistant", content: "hi" },
+							finish_reason: "stop",
+						}],
+						usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+					}),
+					{ status: 200, headers: { "content-type": "application/json" } },
+				),
+			)
+		}) as typeof fetch
+		try {
+			assertEquals((await forwardInference(inbound(model))).status, 429)
+			await drainHealthSinkForTesting()
+			// On a single-channel deployment a cooldown has nowhere to divert load,
+			// so refusing locally would turn one throttled request into minutes of
+			// total outage. The next request must still reach the upstream.
+			const second = await forwardInference(inbound(model))
+			assertEquals(second.status, 200)
+			assertEquals(calls, 2)
+		} finally {
+			globalThis.fetch = originalFetch
+			kv.close()
+		}
+	},
+})
+
+function inboundFor(path: string, model: string) {
+	const value = parseInbound({
+		method: "POST",
+		path,
+		headers: new Headers({ "content-type": "application/json" }),
+		bodyBytes: new TextEncoder().encode(JSON.stringify({
+			model,
+			max_tokens: 16,
+			messages: [{ role: "user", content: "hello" }],
+		})),
+	})
+	assertExists(value)
+	return value
+}
+
+Deno.test({
+	name: "gateway-generated failures carry an SDK-readable error envelope",
+	permissions: { env: true, read: true, write: true },
+	fn: async () => {
+		const kv = await Deno.openKv(":memory:")
+		setKvForTesting(kv)
+		// No channel serves this model, so the gateway answers on its own.
+		const openai = await forwardInference(inbound("nonexistent-model"))
+		assertEquals(openai.status, 503)
+		const openaiBody = await openai.json() as {
+			error: { message: string; type: string }
+			model: string
+		}
+		// Every OpenAI SDK surfaces `err.error.message`; a bare string leaves the
+		// caller with `undefined` and no way to see why the request failed.
+		assertEquals(typeof openaiBody.error.message, "string")
+		assertEquals(openaiBody.error.message, "no available upstream")
+		// A retryable class must be named as such or the SDK's backoff never engages.
+		assertEquals(openaiBody.error.type, "service_unavailable")
+		// Operator diagnostics ride alongside, where SDKs ignore them.
+		assertEquals(openaiBody.model, "nonexistent-model")
+
+		const anthropic = await forwardInference(
+			inboundFor("/v1/messages", "nonexistent-model"),
+		)
+		assertEquals(anthropic.status, 503)
+		const antBody = await anthropic.json() as {
+			type: string
+			error: { message: string; type: string }
+		}
+		// Anthropic clients match on the top-level discriminator before reading the
+		// error, so its absence makes the body unparseable to them.
+		assertEquals(antBody.type, "error")
+		assertEquals(antBody.error.message, "no available upstream")
+		assertEquals(antBody.error.type, "overloaded_error")
+		kv.close()
+	},
+})
+
+Deno.test({
 	name: "all rate-limited upstreams return 429 with the earliest Retry-After",
 	permissions: { env: true, read: true, write: true },
 	fn: async () => {
@@ -203,7 +307,7 @@ Deno.test({
 		try {
 			const response = await forwardInference(inbound(model))
 			assertEquals(response.status, 502)
-			assertEquals((await response.json()).error, "upstream returned an empty response")
+			assertEquals((await response.json()).error.message, "upstream returned an empty response")
 		} finally {
 			globalThis.fetch = originalFetch
 			kv.close()
@@ -302,7 +406,7 @@ Deno.test({
 			setTimeout(() => controller.abort(), 5)
 			const response = await pending
 			assertEquals(response.status, 499)
-			assertEquals((await response.json()).error, "client cancelled request")
+			assertEquals((await response.json()).error.message, "client cancelled request")
 		} finally {
 			globalThis.fetch = originalFetch
 			kv.close()

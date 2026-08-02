@@ -37,7 +37,14 @@ export interface ForwardOutcome {
 	channelId: string
 	channelName: string
 	requestedModel: string
-	upstreamProtocol: "openai" | "anthropic"
+	/**
+	 * The wire protocol actually spoken to the upstream, or undefined when no
+	 * channel was ever selected (missing model, selection failure, cancellation
+	 * before routing). Reporting a concrete protocol on those paths puts a
+	 * `PROXY:openai` marker on requests that never left the gateway, which
+	 * misdirects incident triage toward an upstream that was never contacted.
+	 */
+	upstreamProtocol?: "openai" | "anthropic"
 	stream: boolean
 	status: number
 	/**
@@ -134,24 +141,68 @@ function safeProviderMessage(message: string, secret: string, fallback: string):
 	return redacted.trim().slice(0, MAX_PROVIDER_MESSAGE_CHARS) || fallback
 }
 
+/**
+ * Classify a gateway-generated failure using the vocabulary each protocol's SDK
+ * understands.
+ *
+ * Both SDK families branch on `error.type` to decide whether a failure is worth
+ * retrying: a `rate_limit_error` or `overloaded_error` triggers their built-in
+ * backoff, while an `invalid_request_error` correctly ends the attempt. Labelling
+ * an exhausted pool as a generic error defeats that logic and turns a recoverable
+ * blip into a surfaced failure.
+ */
+function gatewayErrorType(status: number, protocol: "openai" | "anthropic"): string {
+	if (status === 429) return "rate_limit_error"
+	if (status === 503) return protocol === "anthropic" ? "overloaded_error" : "service_unavailable"
+	if (status === 408) return "timeout_error"
+	// A cancelled request has no counterpart in either published vocabulary; the
+	// caller has already gone away, so the value only ever reaches a log.
+	if (status === 499) return "request_canceled"
+	if (status >= 400 && status < 500) return "invalid_request_error"
+	return protocol === "anthropic" ? "api_error" : "upstream_error"
+}
+
+/**
+ * Build the protocol-correct error envelope for a failure the gateway itself
+ * generated (no upstream body to relay).
+ *
+ * Every OpenAI SDK reads `err.error.message` and every Anthropic SDK expects a
+ * top-level `{"type":"error"}` wrapper. A bare `{"error":"…"}` string parses as
+ * neither, so clients surface `undefined` instead of the reason their request
+ * failed — the diagnostic text is present on the wire but unreachable through
+ * the library every caller actually uses.
+ *
+ * `extra` carries operator-facing diagnostics (which model, which channels were
+ * tried) as siblings of `error`, where SDKs ignore them but a human reading the
+ * raw body still sees them.
+ */
+function gatewayErrorBody(
+	inbound: Pick<InboundRequest, "endpoint">,
+	status: number,
+	message: string,
+	extra?: Record<string, unknown>,
+): Record<string, unknown> {
+	const protocol = ENDPOINT_PROTOCOL[inbound.endpoint] === "anthropic" ? "anthropic" : "openai"
+	const error = { message, type: gatewayErrorType(status, protocol) }
+	return protocol === "anthropic" ? { type: "error", error, ...extra } : { error, ...extra }
+}
+
+/** Gateway-generated failure as a complete JSON response. */
+function gatewayErrorResponse(
+	inbound: Pick<InboundRequest, "endpoint">,
+	status: number,
+	message: string,
+	extra?: Record<string, unknown>,
+): Response {
+	return jsonResponse(status, gatewayErrorBody(inbound, status, message, extra))
+}
+
 function providerEnvelopeResponse(
 	inbound: InboundRequest,
 	status: number,
 	message: string,
 ): Response {
-	const errorType = status >= 400 && status < 500 ? "invalid_request_error" : "upstream_error"
-	if (ENDPOINT_PROTOCOL[inbound.endpoint] === "anthropic") {
-		return jsonResponse(status, {
-			type: "error",
-			error: {
-				type: errorType === "upstream_error" ? "api_error" : errorType,
-				message,
-			},
-		})
-	}
-	return jsonResponse(status, {
-		error: { message, type: errorType },
-	})
+	return gatewayErrorResponse(inbound, status, message)
 }
 
 function unavailableResponse(
@@ -535,10 +586,24 @@ async function clientErrorResponse(
 		// A caller disappearing while we are copying an upstream 4xx is still a
 		// client cancellation. The caller reports the terminal outcome only after
 		// this copy completes, so response status and accounting stay aligned.
-		if (signal?.aborted) return jsonResponse(499, { error: "client cancelled request" })
+		if (signal?.aborted) return gatewayErrorResponse(inbound, 499, "client cancelled request")
 		log.warn("failed to read upstream client-error response", { error: String(err) })
 		return providerEnvelopeResponse(inbound, 502, "invalid upstream error response")
 	}
+}
+
+/**
+ * A candidate answered HTTP 200 with a body that is not a completion at all.
+ *
+ * Held as a fallback rather than returned immediately: a retired relay that
+ * replies `{"code":0,"msg":"该接口未接入…"}` to every request would otherwise fail
+ * the whole request even when a healthy sibling was ranked right behind it.
+ * Returned only if no other candidate serves the request.
+ */
+interface IncompatibleResponse {
+	response: Response
+	route: ResolvedRoute
+	base: ForwardOutcome
 }
 
 async function buildSuccess(
@@ -547,7 +612,7 @@ async function buildSuccess(
 	outcome: Extract<AttemptOutcome, { kind: "success" }>,
 	hooks: ForwardHooks,
 	options: ForwardOptions,
-): Promise<Response> {
+): Promise<Response | IncompatibleResponse> {
 	const base: ForwardOutcome = {
 		channelId: route.channel.id,
 		channelName: route.channel.name,
@@ -574,7 +639,7 @@ async function buildSuccess(
 				status: 502,
 				terminal: "upstream_error",
 			})
-			return jsonResponse(502, { error: "upstream returned empty stream" })
+			return gatewayErrorResponse(inbound, 502, "upstream returned empty stream")
 		}
 		const callbacks = {
 			onComplete: async (usage: Usage | undefined, reason: RelayEndReason) => {
@@ -653,7 +718,7 @@ async function buildSuccess(
 				status: 499,
 				terminal: "client_cancel",
 			})
-			return jsonResponse(499, { error: "client cancelled request" })
+			return gatewayErrorResponse(inbound, 499, "client cancelled request")
 		}
 		await bestEffortHealthUpdate(
 			() =>
@@ -671,9 +736,9 @@ async function buildSuccess(
 			terminal: "upstream_error",
 		})
 		if (err instanceof BodyTooLargeError) {
-			return jsonResponse(502, { error: "upstream response exceeded gateway limit" })
+			return gatewayErrorResponse(inbound, 502, "upstream response exceeded gateway limit")
 		}
-		return jsonResponse(502, { error: "failed to read upstream response" })
+		return gatewayErrorResponse(inbound, 502, "failed to read upstream response")
 	}
 	if (bytes.byteLength === 0) {
 		await bestEffortHealthUpdate(
@@ -690,7 +755,7 @@ async function buildSuccess(
 			status: 502,
 			terminal: "upstream_error",
 		})
-		return jsonResponse(502, { error: "upstream returned an empty response" })
+		return gatewayErrorResponse(inbound, 502, "upstream returned an empty response")
 	}
 	const text = new TextDecoder().decode(bytes)
 	const data = safeJson(text)
@@ -736,7 +801,7 @@ async function buildSuccess(
 			status: 502,
 			terminal: "upstream_error",
 		})
-		return jsonResponse(502, { error: "upstream returned an invalid JSON response" })
+		return gatewayErrorResponse(inbound, 502, "upstream returned an invalid JSON response")
 	}
 	const requiredArray = expectedArrayField(outcome.target)
 	if (requiredArray !== undefined && !Array.isArray(data[requiredArray])) {
@@ -745,20 +810,28 @@ async function buildSuccess(
 		// that body — one returned `{"code":0,"msg":"该接口未接入…"}` — and without it
 		// the operator sees only "incompatible response" and has nothing to act on.
 		// Bounded and redacted, because this is an untrusted body.
+		const shapeReason = loggableUpstreamReason(data)
 		log.warn("upstream response had no result array", {
 			channel: route.channel.id,
 			endpoint: outcome.target,
 			expected: requiredArray,
 			keys: Object.keys(data).slice(0, 12).join(","),
-			upstreamMessage: loggableUpstreamReason(data),
+			upstreamMessage: shapeReason,
 			upstreamCode: loggableUpstreamCode(data),
 		})
+		// Carry the upstream's own words onto the channel record too. The health
+		// entry is what an operator reads in the admin plane, and a generic
+		// "missing choices array" gives them nothing to act on when the real
+		// explanation ("this endpoint has been retired") was in the body.
+		const shapeError = shapeReason
+			? `upstream response is missing a valid ${requiredArray} array: ${shapeReason}`
+			: `upstream response is missing a valid ${requiredArray} array`
 		await bestEffortHealthUpdate(
 			() =>
 				recordFailure(
 					route.channel,
 					{
-						error: `upstream response is missing a valid ${requiredArray} array`,
+						error: shapeError,
 						rateLimit: outcome.rateLimit,
 					},
 					{ protocol: route.upstreamProtocol },
@@ -769,12 +842,24 @@ async function buildSuccess(
 				reason: "invalid_response_shape",
 			},
 		)
+		// An upstream that answered 200 with no result array and no usage figures
+		// demonstrably produced no generation, so there is nothing billed to
+		// duplicate and a sibling channel is free to try. Reporting the terminal
+		// outcome is deferred to the caller, which knows whether any sibling
+		// actually served the request.
+		if (extractUsageFromPayload(data) === undefined) {
+			return {
+				response: gatewayErrorResponse(inbound, 502, "upstream returned an incompatible response"),
+				route,
+				base: { ...base, status: 502, terminal: "upstream_error" },
+			}
+		}
 		await notifyResult(hooks, {
 			...base,
 			status: 502,
 			terminal: "upstream_error",
 		})
-		return jsonResponse(502, { error: "upstream returned an incompatible response" })
+		return gatewayErrorResponse(inbound, 502, "upstream returned an incompatible response")
 	}
 	let outText = text
 	if (route.requiresConversion) {
@@ -800,13 +885,9 @@ async function buildSuccess(
 				status: 502,
 				terminal: "upstream_error",
 			})
-			return jsonResponse(502, { error: "upstream returned an incompatible response" })
+			return gatewayErrorResponse(inbound, 502, "upstream returned an incompatible response")
 		}
 	}
-	// The response is complete and authoritative. Recording the success is
-	// control-plane bookkeeping, so it must not add a KV round trip (up to
-	// HEALTH_UPDATE_TIMEOUT_MS during a slow control plane) to this client's
-	// latency tail.
 	// The response is complete and authoritative. Recording the success is
 	// control-plane bookkeeping, so it must not add a KV round trip (up to
 	// HEALTH_UPDATE_TIMEOUT_MS during a slow control plane) to this client's
@@ -837,12 +918,11 @@ export async function forwardInference(
 			channelId: "",
 			channelName: "",
 			requestedModel: "",
-			upstreamProtocol: "openai",
 			stream: inbound.stream,
 			status: 400,
 			terminal: "no_upstream",
 		})
-		return jsonResponse(400, { error: "missing or invalid 'model' in request body" })
+		return gatewayErrorResponse(inbound, 400, "missing or invalid 'model' in request body")
 	}
 
 	const notes: string[] = []
@@ -868,12 +948,11 @@ export async function forwardInference(
 				channelId: "",
 				channelName: "",
 				requestedModel: inbound.model,
-				upstreamProtocol: "openai",
 				stream: inbound.stream,
 				status: 499,
 				terminal: "client_cancel",
 			})
-			return jsonResponse(499, { error: "client cancelled request" })
+			return gatewayErrorResponse(inbound, 499, "client cancelled request")
 		}
 		// A control-plane read failure should surface as a retriable gateway
 		// response, not an uncaught 500 or an indefinitely stalled request.
@@ -882,15 +961,17 @@ export async function forwardInference(
 			channelId: "",
 			channelName: "",
 			requestedModel: inbound.model,
-			upstreamProtocol: "openai",
 			stream: inbound.stream,
 			status: 503,
 			terminal: "no_upstream",
 		})
-		return unavailableResponse(503, {
-			error: "upstream selection unavailable",
-			model: inbound.model,
-		}, UNAVAILABLE_RETRY_AFTER_MS)
+		return unavailableResponse(
+			503,
+			gatewayErrorBody(inbound, 503, "upstream selection unavailable", {
+				model: inbound.model,
+			}),
+			UNAVAILABLE_RETRY_AFTER_MS,
+		)
 	}
 
 	let candidateIndex = 0
@@ -902,6 +983,8 @@ export async function forwardInference(
 	 * and that 4xx is a far better answer to the client than a generic 503.
 	 */
 	let missingEndpoint: { response: Response; route: ResolvedRoute } | undefined
+	/** A candidate that answered 200 with a body carrying no completion at all. */
+	let incompatible: IncompatibleResponse | undefined
 	while (total < MAX_TOTAL_ATTEMPTS) {
 		const next = candidates[candidateIndex]
 		if (!next) break
@@ -943,7 +1026,7 @@ export async function forwardInference(
 					status: 499,
 					terminal: "client_cancel",
 				})
-				return jsonResponse(499, { error: "client cancelled request" })
+				return gatewayErrorResponse(inbound, 499, "client cancelled request")
 			}
 			throw err
 		}
@@ -988,7 +1071,7 @@ export async function forwardInference(
 				status: 400,
 				terminal: "client_error",
 			})
-			return jsonResponse(400, { error: outcome.message })
+			return gatewayErrorResponse(inbound, 400, outcome.message)
 		}
 		if (outcome.kind === "client_error") {
 			// A regular 4xx belongs to the client and is returned immediately: another
@@ -1044,19 +1127,25 @@ export async function forwardInference(
 			})
 			return response
 		}
-		return buildSuccess(inbound, next.route, outcome, hooks, options)
+		const served = await buildSuccess(inbound, next.route, outcome, hooks, options)
+		if (served instanceof Response) return served
+		// The upstream answered but produced nothing usable. Keep its envelope and
+		// try the next candidate; a healthy sibling ranked behind a retired relay
+		// should still serve the request.
+		if (!incompatible) incompatible = served
+		notes.push(`${next.route.channel.id}:incompatible`)
+		continue
 	}
 	if (options.signal?.aborted) {
 		await notifyResult(hooks, {
 			channelId: "",
 			channelName: "",
 			requestedModel: inbound.model,
-			upstreamProtocol: "openai",
 			stream: inbound.stream,
 			status: 499,
 			terminal: "client_cancel",
 		})
-		return jsonResponse(499, { error: "client cancelled request" })
+		return gatewayErrorResponse(inbound, 499, "client cancelled request")
 	}
 
 	// Every candidate that answered reported the endpoint as absent, and none
@@ -1082,6 +1171,15 @@ export async function forwardInference(
 		return missingEndpoint.response
 	}
 
+	// No candidate produced a completion, and at least one answered 200 with a
+	// body that was not one. Its 502 is more accurate than a generic 503: the pool
+	// is not exhausted, an upstream is answering with something unusable. A
+	// transient sibling failure still wins, for the same reason as above.
+	if (incompatible && !transientFailure) {
+		await notifyResult(hooks, incompatible.base)
+		return incompatible.response
+	}
+
 	const status: 429 | 503 = failureStatuses.length > 0 &&
 			failureStatuses.every((value) => value === 429)
 		? 429
@@ -1098,14 +1196,16 @@ export async function forwardInference(
 		channelId: "",
 		channelName: "",
 		requestedModel: inbound.model ?? "",
-		upstreamProtocol: "openai",
 		stream: inbound.stream,
 		status,
 		terminal: "no_upstream",
 	})
 	return unavailableResponse(
 		status,
-		{ error: "no available upstream", model: inbound.model, tried: notes },
+		gatewayErrorBody(inbound, status, "no available upstream", {
+			model: inbound.model,
+			tried: notes,
+		}),
 		retryAfterMs,
 	)
 }

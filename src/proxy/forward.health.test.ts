@@ -104,7 +104,7 @@ Deno.test({
 		try {
 			const response = await forwardInference(inbound("store-outage-model"))
 			assertEquals(response.status, 503)
-			assertEquals((await response.json()).error, "upstream selection unavailable")
+			assertEquals((await response.json()).error.message, "upstream selection unavailable")
 		} finally {
 			kv.close()
 		}
@@ -378,7 +378,7 @@ Deno.test({
 					}),
 			)
 			assertEquals(result.status, 502)
-			assertEquals((await result.json()).error, "failed to read upstream response")
+			assertEquals((await result.json()).error.message, "failed to read upstream response")
 			assertEquals(outcomes[0]?.terminal, "upstream_error")
 		} finally {
 			globalThis.fetch = originalFetch
@@ -434,7 +434,7 @@ Deno.test({
 				async () => forwardInference(inbound(model, true)),
 			)
 			assertEquals(emptyResult.status, 502)
-			assertEquals((await emptyResult.json()).error, "upstream returned empty stream")
+			assertEquals((await emptyResult.json()).error.message, "upstream returned empty stream")
 		} finally {
 			globalThis.fetch = originalFetch
 		}
@@ -593,7 +593,10 @@ Deno.test({
 						},
 					})
 					assertEquals(result.status, 502)
-					assertEquals((await result.json()).error, "upstream returned an invalid JSON response")
+					assertEquals(
+						(await result.json()).error.message,
+						"upstream returned an invalid JSON response",
+					)
 					assertEquals(outcomes[0]?.terminal, "upstream_error")
 					assertEquals((await getHealth("health-0"))?.status, "cooldown")
 				} finally {
@@ -679,7 +682,10 @@ Deno.test({
 				},
 			})
 			assertEquals(result.status, 502)
-			assertEquals((await result.json()).error, "upstream returned an incompatible response")
+			assertEquals(
+				(await result.json()).error.message,
+				"upstream returned an incompatible response",
+			)
 			assertEquals(outcomes.map(({ status, terminal }) => ({ status, terminal })), [{
 				status: 502,
 				terminal: "upstream_error",

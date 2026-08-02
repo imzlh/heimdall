@@ -581,7 +581,7 @@ Deno.test({
 			try {
 				const response = await forwardInference(inbound("selection-outage-model"))
 				assertEquals(response.status, 503)
-				assertEquals((await response.json()).error, "upstream selection unavailable")
+				assertEquals((await response.json()).error.message, "upstream selection unavailable")
 				assertEquals(response.headers.get("retry-after"), "1")
 			} finally {
 				kv.close()

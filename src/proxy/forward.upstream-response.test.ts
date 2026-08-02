@@ -113,6 +113,109 @@ async function recordsFor(msg: string, run: () => Promise<void>): Promise<LogSin
 }
 
 Deno.test({
+	name: "a 200 carrying no completion fails over to a healthy sibling",
+	permissions: { env: true, read: true, write: true },
+	fn: async () => {
+		const kv = await Deno.openKv(":memory:")
+		setKvForTesting(kv)
+		const model = "retired-relay-model"
+		// The retired relay outranks the working channel, so it is tried first.
+		const broken = makeChannel("retired-relay", model, "openai", 100)
+		const working = makeChannel("healthy-sibling", model, "openai", 10)
+		await seedEndpoint(kv, broken, "openai.chat")
+		await seedEndpoint(kv, working, "openai.chat")
+
+		const originalFetch = globalThis.fetch
+		const hits: string[] = []
+		globalThis.fetch = ((input: string | URL | Request) => {
+			const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url
+			hits.push(url)
+			// The shape a retired relay actually returns: HTTP 200, no `choices`,
+			// no usage, and its own status envelope in place of a completion.
+			if (url.includes("retired-relay")) {
+				return Promise.resolve(
+					Response.json({
+						code: 0,
+						msg: "该接口未接入公益站独立网关，旧转发链路已关闭",
+						data: null,
+					}),
+				)
+			}
+			return Promise.resolve(Response.json({
+				id: "ok",
+				object: "chat.completion",
+				choices: [{
+					index: 0,
+					message: { role: "assistant", content: "hi" },
+					finish_reason: "stop",
+				}],
+				usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+			}))
+		}) as typeof fetch
+		try {
+			const outcomes: ForwardOutcome[] = []
+			const response = await forwardInference(inbound("openai.chat", model), {
+				onResult: (outcome) => {
+					outcomes.push(outcome)
+				},
+			})
+			// A relay answering 200-with-garbage must not fail the request while a
+			// healthy channel sits behind it in the ranking.
+			assertEquals(response.status, 200)
+			assertEquals((await response.json()).choices[0].message.content, "hi")
+			assertEquals(hits.length, 2)
+			assertEquals(hits[0].includes("retired-relay"), true)
+			assertEquals(hits[1].includes("healthy-sibling"), true)
+			// The client sees one successful outcome, attributed to the channel that
+			// actually served it.
+			assertEquals(outcomes.length, 1)
+			assertEquals(outcomes[0]?.terminal, "success")
+			assertEquals(outcomes[0]?.channelId, "healthy-sibling")
+			// The relay is still penalized, and its record carries the upstream's own
+			// words so an operator can see why it was skipped.
+			const health = await getHealth(broken.id)
+			assertEquals(health?.status, "cooldown")
+			assertStringIncludes(health?.lastError ?? "", "该接口未接入公益站独立网关")
+		} finally {
+			globalThis.fetch = originalFetch
+			kv.close()
+		}
+	},
+})
+
+Deno.test({
+	name: "a 200 carrying no completion is still a 502 when it is the only channel",
+	permissions: { env: true, read: true, write: true },
+	fn: async () => {
+		const kv = await Deno.openKv(":memory:")
+		setKvForTesting(kv)
+		const model = "lone-relay-model"
+		const broken = makeChannel("lone-relay", model, "openai")
+		await seedEndpoint(kv, broken, "openai.chat")
+		const originalFetch = globalThis.fetch
+		globalThis.fetch = (() =>
+			Promise.resolve(Response.json({ code: 0, msg: "closed", data: null }))) as typeof fetch
+		try {
+			const outcomes: ForwardOutcome[] = []
+			const response = await forwardInference(inbound("openai.chat", model), {
+				onResult: (outcome) => {
+					outcomes.push(outcome)
+				},
+			})
+			// With nothing to fail over to, the upstream's uselessness is the most
+			// accurate answer available — a 503 would imply an exhausted pool.
+			assertEquals(response.status, 502)
+			assertEquals(outcomes.length, 1)
+			assertEquals(outcomes[0]?.terminal, "upstream_error")
+			assertEquals(outcomes[0]?.channelId, "lone-relay")
+		} finally {
+			globalThis.fetch = originalFetch
+			kv.close()
+		}
+	},
+})
+
+Deno.test({
 	name: "HTTP 200 negative wrappers are terminal upstream failures and are not replayed",
 	permissions: { env: true, read: true, write: true },
 	fn: async (t) => {
@@ -209,9 +312,26 @@ Deno.test({
 						},
 					})
 					assertEquals(response.status, 502)
-					assertEquals(await response.json(), {
-						error: "upstream returned an incompatible response",
-					})
+					// The envelope has to match the protocol the client spoke: an
+					// Anthropic SDK looks for the top-level `type: "error"` wrapper and
+					// reads nothing from an OpenAI-shaped body.
+					assertEquals(
+						await response.json(),
+						protocol === "anthropic"
+							? {
+								type: "error",
+								error: {
+									message: "upstream returned an incompatible response",
+									type: "api_error",
+								},
+							}
+							: {
+								error: {
+									message: "upstream returned an incompatible response",
+									type: "upstream_error",
+								},
+							},
+					)
 					assertEquals(calls, 1)
 					assertEquals(outcomes[0]?.terminal, "upstream_error")
 					const health = await getHealth(channel.id)
@@ -236,7 +356,10 @@ Deno.test({
 				const response = await forwardInference(inbound("openai.chat", model))
 				assertEquals(response.status, 502)
 				assertEquals(await response.json(), {
-					error: "upstream returned an incompatible response",
+					error: {
+						message: "upstream returned an incompatible response",
+						type: "upstream_error",
+					},
 				})
 				assertEquals((await getHealth(channel.id))?.status, "cooldown")
 			} finally {
@@ -464,7 +587,9 @@ Deno.test({
 			// The upstream's envelope is not the gateway's error contract.
 			assertEquals(body.includes(reason), false)
 			assertEquals(body.includes('"msg"'), false)
-			assertEquals(JSON.parse(body), { error: "upstream returned an incompatible response" })
+			assertEquals(JSON.parse(body), {
+				error: { message: "upstream returned an incompatible response", type: "upstream_error" },
+			})
 		} finally {
 			globalThis.fetch = originalFetch
 			kv.close()

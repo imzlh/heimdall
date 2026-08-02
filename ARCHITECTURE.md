@@ -79,6 +79,50 @@ cooldown/dead，selector 会保留同渠道的另一协议；原生请求现场�
 route。只有其能力和健康都满足时才选择该路由并挂载双向转换， 同渠道两种协议不会重复消耗
 distinct-channel attempt 预算。
 
+### 2.1 推理内容（thinking / reasoning）双向透传
+
+推理模型把思维链放在 `content` **之外**：OpenAI 兼容侧用 `reasoning_content`（DeepSeek、GLM） 或
+`reasoning`（SenseNova），Anthropic 侧则是 `thinking` 内容块。两种拼写都要认，因为只认一种
+就会在另一批上游上静默丢内容。转换层必须双向映射这个字段——对推理模型来说，思维链往往就是
+用户付费得到的大部分产出，转换时丢掉它等于把响应削掉一半。
+
+- **非流式**：`to-anthropic.ts` 把 `reasoning_content` / `reasoning` 变成 `{type:"thinking"}`
+  块，并**排在文本块之前**（Anthropic 自己就是这个顺序）；`to-openai.ts` 反向把 thinking 块 汇聚回
+  `message.reasoning_content`。
+- **流式**（`convert/stream.ts`）：`reasoning_content` / `reasoning` 增量映射为
+  `thinking_delta`；反向 `thinking_delta` 映射回 `reasoning_content` 增量，而**不是**折进
+  `content`（折进去会污染正文答案）。thinking 块在首个推理增量到达时才分配 index 并
+  `content_block_start`，因此它**先于**文本块打开；`closeBlocks()` 也**先关 thinking 再关
+  文本**，让客户端看到的块顺序与 Anthropic 原生流一致。
+
+流式与非流式走同一套语义是硬要求：否则同一个请求会**仅因为 `stream` 取值不同**而决定有没有
+推理内容，客户端无法解释这种差异。
+
+### 2.2 用量与缓存 token 的跨协议换算
+
+两个协议对「缓存输入是否已被计入」的约定**相反**，这是 `convert/shared.ts` 里
+`anthropicUsageFromOpenAI` / `openAIUsageFromAnthropic` 存在的全部理由：
+
+| 协议      | 输入字段        | 缓存是否已包含在内                                                                           |
+| --------- | --------------- | -------------------------------------------------------------------------------------------- |
+| OpenAI    | `prompt_tokens` | **含**缓存；`prompt_tokens_details.cached_tokens` 只是再单独列出以供参考                     |
+| Anthropic | `input_tokens`  | **不含**缓存；`cache_read_input_tokens` / `cache_creation_input_tokens` 与之相加才是计费输入 |
+
+因此两个方向都要做**相反**的调整，直接搬字段两边都错：
+
+- **OpenAI → Anthropic**：`input_tokens = prompt_tokens - cached_tokens`，缓存部分单独放进
+  `cache_read_input_tokens`。若原样搬 `prompt_tokens`，任何按 Anthropic 规范求和的客户端都会
+  **虚高**——100 token 里 80 命中缓存会被读成 180。上游报出的 cached 超过自身总数时钳到 0，
+  不产生负值。
+- **Anthropic → OpenAI**：`prompt_tokens = input_tokens + cache_read + cache_creation`，缓存
+  部分再通过 `prompt_tokens_details.cached_tokens` 暴露一次（OpenAI 客户端在这里找它）。丢掉 两个
+  cache 字段会把输入**少算整个缓存量**。
+
+流式路径按同一规则累计：Anthropic 流的 `message_start` / `message_delta` 都可能重述用量，
+`anthropicInputTokens()` 把三个字段求和作为 cache-inclusive 的 `prompt_tokens`，仅当三者
+全缺时才返回 undefined、以保留先前观测值。这两个换算同时决定计费展示与 `store/stats`
+记录，算错的后果是账目长期系统性偏差，而不是一次请求出错。
+
 ---
 
 ## 3. 请求生命周期
@@ -135,10 +179,6 @@ load 可以完成自己的 caller，却不能覆盖新缓存； channel/capabili
 jitter**：健康冷却在 backoff 之上叠加 `COOLDOWN_JITTER_RATIO` 的
 随机偏移，避免一次共同故障后所有渠道在同一毫秒同时恢复、再一起被打挂 （thundering herd）。
 
-**限流维度**是 (凭据, 真实传输层 peer IP)，peer 取自 `getConnInfo(c).remote.address`
-而非可伪造的转发头；否则任何客户端都能靠伪造 `X-Forwarded-For` 绕过配额，或者 反过来用一个共享 IP
-拖垮其它调用方。
-
 health 与 stats 都是 best-effort 控制面数据。health sink 固定 4 个 worker、总 pending 上限
 64，单个调用最多等待 `HEALTH_UPDATE_TIMEOUT_MS`；stats sink 固定 4 个 worker、 总 pending 上限
 256，调用路径 fire-and-forget。KV 永久卡住或队列满时丢弃后续观测
@@ -151,7 +191,57 @@ request/token 配额快照随协议 health 保存，管理面可观察， 但 re
 worker，manual/scheduled 共享 channel singleflight；整批 settings+ 签到 sweep 有 2min
 deadline，失败按 5min backoff 重试，只有所有 due channel 成功才写入 当日完成标记。
 
-### 3.1 Web Chat 请求生命周期
+### 3.1 健康状态机：配额耗尽不等于凭据失效
+
+`classifyFailure`（`router/health.ts`）把失败归类成 cooldown 种类，并额外给出「这类失败是否
+属于持久性故障证据」。其中最容易出错的是 **401/403**：
+
+有些网关（尤其是共享免费池）用 **403 而不是 429** 表达「配额暂时用尽」，并在 body 里明说
+——`error.type` 为 `rate_limit_error`、`code` 含 `quota`/`exhaust`，同时带一个指明重置时刻的
+`Retry-After`。若只看状态码就 drain 掉 body，一个一小时后自动回满的共享池会被判成**永久坏
+凭据**：渠道因一个自愈条件被长期下架，上游主动给出的「何时重试」也被丢弃。
+
+因此 `proxy/attempt.ts` 在 401/403 上**读取 body**（上限
+`MAX_AUTH_ERROR_BODY_BYTES = 8 KiB`——足够装一个错误信封，绝不至于读进一个 payload），交给
+`declaresRateLimit()` 判定，并把结论作为 `FailureInfo.quotaExhausted` 上报。`classifyFailure` 见到
+`quotaExhausted` 就返回 `{ kind: "rate_limit", dead: false }`——**冷却渠道，而不是标记 其 key
+死亡**。
+
+判定只认**显式、机器可读**的声明（`error.type` / `code` 上的
+`rate[_-]?limit|quota|exhaust`），**不做散文匹配**：靠文案猜测等于替上游的措辞打赌，一旦猜错就
+会把一个**真正被吊销**的 key 悄悄降级成临时冷却——那正是这段逻辑最不能造成的后果。
+
+**`dead` 是会衰减的状态，不是永久陷阱。** 没有面向运维的 health 重置入口，所以渠道能在无人干预
+下进入的状态，也必须能在无人干预下离开：
+
+- `promoteExpired()` 把已过期 cooldown 提升为 `uncertain`，同样把已在 bench 上待满
+  `DEAD_RECOVERY_MS`（30min）的 `dead` 衰减回 `uncertain`；锚点是 `lastFailureAt`，所以持续失败
+  的渠道会被重新 bench 满一个完整窗口，而不是每个周期抖回来一次。没有 `lastFailureAt` 的记录
+  无法度量 bench 时长，保持 `dead`。
+- 这个衰减是 `dead` 可恢复的**唯一**原因：`consecutiveFailures` 只在成功时清零，而 `dead` 渠道
+  被排除在实时选择之外、拿不到能产生成功的流量，于是探测成功成为唯一出口。当探测本就无法成功
+  （上游停摆、对探测不友好，或探测预算比上游真实延迟更紧）时这个出口并不存在，渠道就会一直死到
+  有人删掉重建。衰减到 `uncertain` 只是把它放回选择序列末尾，让**一次真实请求**用真实流量的证据
+  决定是恢复还是重新 bench。
+- 升级到 `dead` 的阈值分两档：一般失败需 `DEAD_ESCALATION_THRESHOLD`（8）次连续失败，而 auth
+  类持久证据只需 `AUTH_DEAD_THRESHOLD`（**2**）次。坏 key 确实是持久的，快速失败是刻意 设计——等满 8
+  次只是持续把注定失败的流量喂给一个答不了的渠道。但**单次 401 不构成坏 key 的
+  证据**：飞行中观测到的一次 key 轮换、只对某种异常请求形状回 401 的中继、短暂用 401 顶替 429
+  的上游，都恰好只产生一次。要求第二次连续 auth 失败，既保住了两击而非八击的快速失败，也让
+  一次抖动只值一个 cooldown、而不是渠道在池中的席位。
+- **探测失败本身绝不定罪**：`escalate` 要求 `!opts.probe`。探测是廉价的合成活性检查，其请求形状
+  与真实请求不同（拒绝空 probe body 的 401、走另一条鉴权路径的探测，都不能证明线上凭据是坏的）；
+  且没有成功就没有东西清零 `consecutiveFailures`，历史上约 8 轮纯空闲扫描就能永久移除一个从未被
+  真实请求打失败过的渠道。探测失败仍然参与放大 backoff——上游看起来不可达时延长 bench 是对的
+  ——但**把渠道整体移出选择的裁决要等真实流量**。
+
+任何失败转换产生的 cooldown 都不低于 `MIN_COOLDOWN_MS`：写下即已过期的 cooldown 会被
+`promoteExpired` 立刻提升，刚失败的渠道在下一次选择就回到轮转，把硬失败上游变成热重试循环。
+`Retry-After: 0` 与 `cooldownMs: 0` 同理按「未设置」处理，回落到计算出的 backoff。
+
+**限流维度**是**真实传输层 peer IP**，见 §3.3。
+
+### 3.2 Web Chat 请求生命周期
 
 Web 产品主入口不是 `/v1`，而是 `/api/chat/*`。部署时由 nginx basic auth 保护
 `/ui`、`/api`，后端不做多用户权限隔离。
@@ -171,6 +261,106 @@ ui/chat.html
 `/v1/chat/message` 仍保留，但定位是轻量兼容入口：proxy key 鉴权， 接受 `messages`
 风格请求，复用同一底层 forwarding；不承诺 OpenAI Threads/Assistants 语义，也不承接 Web
 会话和资产模型。
+
+**运行中的 chat run 有三重上界。** WS 连接关闭时**刻意不中止**已接受的工作，好让掉线的浏览器
+重连后不丢失一次生成；但这份宽容同时是本服务里最便宜的一种 DoS——开 socket、发一帧、关掉，对
+客户端零成本，而每个存活下来的 run 都占着一次已付费的上游生成和一串数据库写入。
+
+- `MAX_DETACHED_CHAT_RUNS = 8`（`api/chat-ws-session.ts`）：只有这么多**失去 socket 的** run 可以
+  同时等待重连，超出的那个在 `close()` 时直接 abort，而不是留着替谁都不是的人烧一次生成。正常 使用下
+  detach 罕见且短暂（重连窗口以秒计），小上限足以覆盖所有诚实重连。**活着的 socket 上的 run
+  不计入**——它们由连接本身约束。被重连的浏览器用 `stop` 认领一个 detached run 时，责任随之 转移，该
+  run 也就不再占用这份预算。
+- `RUN_DEADLINE_MS = 15min`（`chat/orchestrator.ts`）：单个 run 自被接受起的墙钟上限。
+  `STREAM_IDLE_TIMEOUT_MS` 只约束**帧间间隔**且被每一帧重置，所以一个恰好在窗口内吐出单个 token
+  的上游可以无限期地流下去、并且全程每个 delta 写一行数据库。这个 deadline 是**外部无法重置**的
+  那道界：15 分钟远长于任何交互式补全（长推理答案落在个位数分钟），同时保证 run 一定会释放它的
+  上游连接、它的 assistant 行，以及它在该会话单 run 排序中的位置。
+- `MAX_COMPLETION_TOKENS = 8192`（`chat/orchestrator.ts`）：每次文本补全的生成 token 上限。不带
+  `max_tokens` 时唯一的限制是上游自己的，一个打转或配置错误的模型可以计费一次无界生成、并无限
+  往同一个 assistant 行上追加。8k 输出远超正常聊天答案（约 6000 英文词），诚实回复不受影响，而
+  失控生成的代价变成一个固定且已知的上限。
+
+**服务端创建的会话 id 会写回注册表。** 省略 `conversationId` 的 send（也就是每一条首条消息）由
+orchestrator 创建会话，`#emitFor()` 在 `conversation` 事件宣告该 id 的同时把它注册进
+`activeConversationRuns`。否则 socket 一关，这个 run 就再没有任何东西能定址它：重连的客户端无法
+停止它，shutdown 也触不到它，因为唯一能标识它的 id 从未离开过 orchestrator。
+
+**未知的 `conversationId` 是错误，不是静默分叉。** 入站 id 先 trim 归一，并把**同一个**归一后的
+值同时用于注册表 key 和交给 orchestrator——曾经带首尾空白的 id 会让注册表按 trim 后的值建键、而
+orchestrator 按原始串查找、查不到便**静默新建了第二个会话**，既分叉了历史，也绕过了注册表存在的
+理由（每会话单 run 排序）。orchestrator 侧对一个查不到的 `conversationId` 直接
+`throw new Error("conversation not found")`。
+
+`stop` 只能触及**本 socket 自己发起过**的会话，或一个**已无 owner** 的 detached run。
+`activeConversationRuns` 是进程级、只按会话 id 索引的，而 id 由 `GET /api/chat/conversations`
+以明文发出：若直接从其中 abort，任何已连接的客户端只要报出一个会话 id 就能取消**别人**的生成。
+
+`sniffImageMime()` / `verifiedUploadMime()`）。校验的是**字节**：PNG、JPEG、GIF87a/89a、WebP
+（容器格式，`WEBP` tag 在 RIFF chunk length 之后，故签名带 `offset`）。客户端声明的 `Content-Type`
+只经 `MIME_ALIASES`（`image/jpg` → `image/jpeg` 等）归一后用于报错措辞，**不作为
+判定依据**。非图片一律拒收而非留存：orchestrator 在开一轮对话前就会拒绝任何非 `image/` 附件，
+所以存下来的 PDF 永远无法被挂到消息上，只是让用户以为可用、并占着磁盘直到 unlinked-asset 清理。
+被伪装的文件不是渲染风险——资产路由对 `INLINE_IMAGE_TYPES` 之外的一切强制
+`application/octet-stream` + `attachment` + `nosniff`——真正的代价是：把不是图片的东西当图片发给
+上游要按 token 付费，且可能让上游拒掉整轮对话。
+
+落盘扩展名同样取自**已验证的类型**而非客户端文件名（`store/chat.ts` 的 `extensionFor()`）：mime
+决定候选集（`ASSET_EXTENSIONS`），名字里的后缀只有在**命中该 mime 的候选集**时才被采用。名字派生的
+候选先被白名单为 `[a-z0-9]` 再比较，因此分隔符与穿越段永远到不了存储路径（`a.b/c` 曾产出 `.b/c` 并在
+filesRoot 下静默建出嵌套目录）。无法识别的 mime 不给扩展名，也绝不采用调用方提供的那个——
+否则资产目录会被 `.exe`/`.html`/`.php` 填满。
+
+### 3.3 限流：以 peer IP 为唯一维度
+
+限流作用域是**真实传输层 peer 地址**（`getConnInfo(c).remote.address`）**且仅此**。转发头
+（`X-Forwarded-For`、`X-Real-IP`）被刻意忽略：它们由客户端设置，轮换它们就是同一种绕过换了件外衣；
+要信任它们必须知道哪一跳可信，而这一层无法判断。
+
+作用域里**不能含任何可轮换的凭据**，这是关键约束：
+
+- 未配置 proxy key 时没有任何东西校验凭据，它就只是一段攻击者提供的字符串。把它混进 key，调用方
+  只要每次请求换一个 `Authorization` / `x-api-key` 就能凭空铸出新配额——那不是放宽限制，而是
+  **彻底取消**限制。
+- 配置了 proxy key 时所有合法调用方提交同一个值，它是常量，区分不了任何人。
+
+`proxyApiKey` 是单一共享密钥，所以此处不存在「一组互不相同的合法 key」可供切分。若将来引入
+按租户凭据，正确做法是把**已校验**的 key 身份加入作用域——绝不是提交上来的原始字节——这样租户
+各自独立计数，而未鉴权的调用方仍无法制造作用域。
+
+取不到 peer 地址时作用域**收敛成一个共享桶**（`ip:unknown`）而非回退到凭据：这是刻意的
+fail-closed，一次降级的查询不能变成绕过路径。已知并接受的代价是：共享出口地址（NAT、企业代理）
+后面的调用方共用一个桶，吵闹的邻居会吃掉配额；反过来做（按客户端可控值细分）意味着任何人都能
+选择退出限流，那样谁都得不到保护。此类部署应相应提高 `rateLimitPerMin`。
+
+两个桶互相隔离：
+
+- `served|<scope>`：已服务（或至少已通过鉴权）的请求。
+- `auth|<scope>`：被拒绝的凭据。**鉴权失败单独计量**，否则一个 401 不花任何成本，调用方就能以
+  服务器的满速率试探候选 key，暴露的网关与其凭据之间只剩 keyspace 这一道屏障。分桶同时保证一个
+  地址上的猜测风暴吃不掉同地址合法调用方所需的预算。
+
+计量点**只有一处**，位于鉴权之后、所有公共路由之前：任何在此之前返回的路径都是不计量的、可以
+循环白刷的——`/v1/models`（走缓存但并非免费的目录读取）与未知端点的 404（免费的端点扫描）正是
+这样漏出去过，现在都被计入。存储的 `rateLimitPerMin` 若不是有限非负数则回落到默认值，因为限流器
+把非有限值当作「无限制」，一个畸形写入会在看起来仍已配置的同时关掉全部公共路由的计量；显式的 `0`
+仍是运维的真实选择，保持关闭。
+
+限流器本身（`util/ratelimit.ts`）有三条比外观更重要的性质：
+
+1. **有界内存**。桶的 key 空间由调用方从入站请求派生，不封顶的 map 就是一个受远端控制的分配器：
+   它随请求量而非真实客户端数增长。`RATE_LIMIT_MAX_KEYS`（10k）是硬上限；单桶内存自限（达到 limit
+   后不再追加时间戳），所以 key 数是唯一无界维度。满上限时先回收**已无法再拒绝任何请求**的死桶，
+   只有全都活着才淘汰 LRU——因为淘汰等于发给该 key 一份全新预算，优先回收死桶才能阻止「靠 key churn
+   重置活跃客户端计数」。被拒绝的调用也会重新插入到 MRU，否则卡在上限的客户端会漂到 map 前端、
+   被淘汰进一份新预算。
+2. **只会前进的时钟**。过期是时间比较，直接读墙钟意味着一次 NTP 校正就能改变限流行为：向后跳会
+   把已记录的命中留在未来、永不出窗，所有到达上限的客户端会一直被拒到墙钟追上——一次与跳变时长
+   等长的故障。`forwardOnlyClock` 只累加正增量，向后跳最多损失观测到的那一步且绝不回退历史；
+   注意它不是「冻结在最后读数」，那会复现同一个锁死。
+3. **每轮有界的工作量**。进程单线程服务请求，一次走完整个 map 的 sweep 会把请求处理阻塞同样长的
+   时间。sweep 每轮最多检查 `DEFAULT_SWEEP_BUDGET`（2000）个桶，按 LRU 序从前往后走——空闲桶正好
+   堆在前端，所以有界的一轮同时也是有产出的一轮。sweep 只为提前归还内存，**上限才是执行约束**。
 
 ---
 
@@ -203,6 +393,7 @@ heimdall-next/
     ├── chat/      orchestrator.ts
     ├── api/
     │   ├── proxy-routes.ts static.ts
+    │   ├── chat.ts chat-ws-session.ts
     │   └── admin/  index.ts auth.ts channels.ts stats.ts settings.ts plugins.ts logs.ts serialize.ts
     ├── plugins/   base.ts registry.ts context.ts builtin/*
     ├── services/  notify.ts scheduler.ts logger.ts readiness.ts
@@ -284,20 +475,53 @@ capability/health/check-in/balance，避免旧控制面结论套到新配置。
 ### 6.1 后台维护（有界回收）
 
 没有回收的存储只会单调增长，最终由运维在磁盘写满时发现。`services/scheduler.ts` 的
-`runMaintenance()` 每 `MAINTENANCE_INTERVAL_MS`（6h）执行三步回收，**每步独立
-try/catch**：任何一步失败都只记日志，不影响其余两步，因为它们回收的是互不相关的 资源。
+`runMaintenance()` 每 `MAINTENANCE_INTERVAL_MS`（6h）执行四步回收，**每步独立
+try/catch**：任何一步失败都只记日志，不影响其余三步，因为它们回收的是互不相关的 资源。
 
 1. **统计回收**：`pruneOldStats()` 删除超过 `STATS_RETENTION_DAYS`（90 天）的按日与
    按模型统计。单轮最多删 `STATS_PRUNE_MAX_DELETES`（1000）个 key、最多
    `STATS_PRUNE_MAX_ROUNDS`（20）轮，避免一次维护长时间占住 KV。
-2. **僵尸流清理**：`sweepStaleStreamingMessages()` 把 `updated_at` 超过
+2. **run/event 回收**：`pruneOldChatRuns()` 删除 `CHAT_RUN_RETENTION_MS`（14 天）之前**已结束**的
+   run 及其 event。run 与 event 是诊断数据——耐久的对话正文在 `messages` 里，而**每条 event payload
+   都是一份完整的消息副本**，所以这一对没有过期策略就会让全部对话历史的磁盘占用大致翻倍
+   且只增不减；窗口因此刻意比统计保留期短得多。状态仍为 `running` 的 run 及其 event 永不入选：删
+   任何一边都会把正在流式生成的历史从它脚下抽走。没有 `finished_at` 的 run（结束前被中断）按
+   `started_at` 计龄，因此拿不到结束时间戳的行也会过期而不是永生。单轮最多删
+   `CHAT_RUN_PRUNE_MAX_DELETES`（500）个 run，避免一轮长时间占住写锁；调用方在 `done` 为 false
+   时继续循环，并同样受轮数上限约束。
+3. **僵尸流清理**：`sweepStaleStreamingMessages()` 把 `updated_at` 超过
    `STALE_STREAMING_MS`（60s）仍处于 streaming 状态的消息落定。进程在流式生成中途
    被杀会留下永远「正在输入」的消息，读路径**只做展示层修正而不写库**
    （`presentStaleStreamingMessages`），真正的收敛交给这里。
-3. **孤儿资产回收**：`reconcileOrphanAssetFiles()` 删除 `DATA_DIR/files` 中已无 DB
+4. **孤儿资产回收**：`reconcileOrphanAssetFiles()` 删除 `DATA_DIR/files` 中已无 DB
    记录引用的文件（带最小存留期，避免与正在进行的上传竞态）。
 
-### 6.2 管理面信任边界
+### 6.2 删除会话必须真的删掉内容
+
+`deleteChatConversation()` 通过 `deleteRunHistoryForConversation()` 显式删除该会话的 run 与
+event，且**必须在删除 conversation 行之前**执行——那一行正是找到这些 run 的依据。schema 上的 cascade
+也覆盖这一点，但显式删除让这条保证不依赖于「连接启用了 `pragma foreign_keys`」以及
+「重建迁移已经跑过」。
+
+原始 schema 在 `runs.conversation_id` 上声明的是 `on delete set null`，这让「删除会话」从一次
+泄漏升级成一次**隐私事故**：会话与消息确实消失了，但每个 run 带着 null conversation 存活下来、
+连同它的 event 一起——而 event 里装着完整序列化的用户与助手消息。用户明确要求移除的对话，其全文
+永久留在数据库中可读，且没有任何东西指向它，使它既不可发现也不可回收。
+
+SQLite 无法原地修改外键，故 `ensureRunsCascadeOnConversationDelete()` 在启动时**重建 `runs` 表**为
+`on delete cascade`（幂等：已是 CASCADE 则直接返回）。重建会 drop 旧 `runs`，而这会 cascade 进
+`events` 并摧毁正要保全的历史，所以复制期间关闭外键约束、之后立刻恢复 （`pragma foreign_keys`
+在事务内是 no-op，必须在事务外切换）。既有库同时被修复：旧规则已经遗留下 来的孤儿 run 会被删除——在
+`set null` 下，一个没有 conversation 的**已结束** run 只可能是某次删除 的残渣（每个 chat turn 都带着
+conversation 创建）。仍标记 `running` 的 run 无论如何保留，因为这一步 先于中断 run
+的收尾执行，一次生成中途的崩溃不能被误认成孤儿。
+
+重建会连带 drop 掉该表的索引，所以 `idx_runs_expiry` 在重建之后才创建，且其谓词与保留期 sweep
+完全一致，扫描得以直接 seek 到过期行而不是走遍所有 run。`events` 上的 `idx_events_run` 同理：
+保留期回收与会话删除都按 run 移除 event，没有这个索引每次移除都要扫 schema 里最大的表，积压时的
+prune 会退化成二次复杂度。
+
+### 6.3 管理面信任边界
 
 `ADMIN_TOKEN` 未配置时并不代表管理 API 对外开放：判定依据是**真实传输层 peer
 地址**（`getConnInfo(c).remote.address`）必须是 `127.0.0.0/8` 或 `::1`（含 IPv4-mapped）。
@@ -345,7 +569,8 @@ try/catch**：任何一步失败都只记日志，不影响其余两步，因为
     pending microtask，异步 flush 在那条 路径上必然丢数据）。`internalError()` 带防递归标记，避免
     sink 自身的失败再次进 sink。
 17. 对话历史无上限，长会话会把整个 transcript 发给上游 → `MAX_HISTORY_MESSAGES = 40`。
-18. 统计与资产只增不减 → 见 6.1 后台维护。
+18. 统计与资产只增不减 → 见 6.1 后台维护；run/event 亦然，且删除会话曾把 event 里的消息全文 留在库中
+    → 见 6.2。
 
 ---
 
@@ -358,11 +583,35 @@ try/catch**：任何一步失败都只记日志，不影响其余两步，因为
   谁可用、是否支持画图（images）；若是 OpenAI 兼容源，连带探测
   `responses`/`embeddings`/`models`。Anthropic 侧探测 `messages` 与 `models`。`/v1/models`
   命中即拉取模型列表。
-- **成本**：端点“是否存在”用空 body 请求区分
-  `404`(missing)、`401/403`(unauthorized)、`400/409/415/422`(请求校验但端点存在) 与
-  `429/5xx`(暂时不可用) — 空/畸形 body 会在产生任何生成前被拒绝，**几乎 0 token**；`/v1/models`
-  是免费 GET。Azure 的每个 deployment 都会检查，预算仍控制在用户许可的 ≤100 token
-  内（当前实现实际不触发真实推理）。
+- **成本**：端点“是否存在”用空 body 请求区分 `404`(missing)、`401/403`(unauthorized /
+  exhausted)、`400/409/415/422`(请求校验但端点存在) 与 `429/5xx`(暂时不可用) — 空/畸形 body
+  会在产生任何生成前被拒绝，**几乎 0 token**；`/v1/models` 是免费 GET。Azure 的每个 deployment
+  都会检查，预算仍控制在用户许可的 ≤100 token 内（当前实现实际不触发真实推理）。
+- **200 不等于可用：校验响应 shape**。探测 POST 的是 `{}`，既无 model 也无 messages，所以一个真正
+  的推理端点**必须**拒绝它——那次拒绝（400/422）才是「端点存在且会校验输入」的证据。反过来 200
+  是可疑的：stub、captive portal、已下线的路由返回的正是 200。`isPlausibleEndpointBody()` 因此要求
+  200 的 body 里带有该端点**本应返回的那个数组**（`ENDPOINT_RESULT_ARRAY`：chat/completions →
+  `choices`，responses → `output`，embeddings/images → `data`，messages → `content`），这份映射与
+  `proxy/forward.ts` 的 `expectedArrayField` 保持一致——两者一旦不一致，渠道就会探测通过、然后每个
+  请求都失败。宽松到接受空 body **但形状像真回复**的上游仍算通过；返回散文或状态信封的不算。
+  错误信封（`error` 字段）视为有效答复：端点在那里，并且拒绝了非法输入，这正是探测想看到的。
+  真实案例：某上游对每个请求都回 HTTP 200 与
+  `{"code":0,"msg":"该接口未接入…","data":null}`，因为状态码是 200，探测记下 `chat: true`、渠道被
+  当作健康纳入池中，而每个真实请求随后都因缺少 `choices` 被转发器拒绝——渠道就坐在池子里，宣告着
+  它根本服务不了的模型。
+- **配额耗尽与凭据失败分开**：`classifyPost` 对 401/403 也读 body，交由 `declaresProbeRateLimit()`
+  判定；显式声明的配额问题归为 `exhausted` 而非 `unauthorized`——端点在 那里、key
+  也被接受，只是池子暂时空了。与数据面同理，判定只认机器可读的 `type`/`code`，不做散文
+  匹配，否则会替一个**真正被吊销**的 key 开脱。
+- **不可达原因要说清是哪一种**（`unreachableReason()`）。理由必须反映**多数端点实际遭遇了什么**，
+  而不是哪个判定被最先检查到：按 `exhausted` / `unauthorized` / `unavailable` / `error` 各自解释了
+  多少个端点来排序取胜者。一个端点们以状态信封回 200、其中某个报配额用尽的源，是**配置错误而非被
+  限流**，报出少数派原因会把运维派去修错的地方。原因串上还会拼接**上游自己的原话**
+  （`upstreamProbeMessage()`：依次取 `error.message`、`error`、`msg`、`message`、`detail`，经
+  `redactText` 脱敏并截断到 `MAX_PROBE_MESSAGE_CHARS = 300`）——这是运维唯一能据此行动的部分。
+  之所以必须在此刻就把话记下：**保存时被打回的渠道永远不会服务任何请求**，此后不会有任何日志说明
+  原因，运维只会看到「不可达」，然后在「base URL 写错 / key 不对 / 配额用尽 / 端点回 200 但内容是
+  散文」这四件完全不同的事之间猜。
 - **时间与取消**：一个渠道的 OpenAI/Anthropic、Azure deployment wave、模型发现和健康插件共享
   `CHANNEL_PROBE_TIMEOUT_MS = 5s` 总墙钟 deadline；调用方的 `AbortSignal`
   会联动取消上游请求。手动/后台 `probeOne` 在返回后再次检查 caller abort，取消结果不写入
@@ -385,6 +634,39 @@ try/catch**：任何一步失败都只记日志，不影响其余两步，因为
   versionstamp 做 CAS；并发 PUT 已改变配置时返回 409，不删除新记录。校验失败抛
   `ChannelValidationError`（admin 映射为 400 + 原因）。
 - **代码**：`core/probe/capability.ts`（探测器）、`store/capabilities.ts`（持久化）、`types/capability.ts`（`EndpointSupport`/`ProbedProtocol`/`ChannelCapabilities`）。
+
+### 8.1 管理面乐观并发与输入边界
+
+**`PUT /channels/:id` 必须携带 `version`**（管理员被展示的那个 KV versionstamp）：缺失返回
+**400**，与当前存储值不匹配返回 **409**。`saveChannelWithProbe` 内部的 CAS 只守住了探测窗口，因为
+它检查的 version 是**同一请求内**读到的；管理员自己的 read-modify-write 因此毫无保护：两个同时打开
+编辑表单的管理员都会按提交时刻的存储状态落库，较慢的那次保存会**静默地把对方改过的每个字段又写
+回去**——经典的 lost update，而且从两个浏览器看都不可见，因为两边都拿到 200。要求客户端提交它**实际
+被展示过**的 version 才能关上这个窗口。缺失 version 被**直接拒绝而不是当作「最新」**：默认成最新
+等于把这段逻辑要防的静默覆盖行为原样还给调用方。`GET /channels` 因此额外做一遍 versionstamp
+回读（`listChannels` 只返回值），让列表里每一行都带上其表单将要提交的 version；
+每次写入成功后也会回读已提交的 version，使客户端可以立即再次保存。DELETE 走同样的 CAS （version 由
+query 提交）。
+
+**字段边界在任何探测之前校验。** Deno KV 对超过 64 KiB 的 value 与超过 2049 字节的 key 会在写入
+内部抛错，表现为一个不透明的 500（"Value too large"）——而真正的问题是请求畸形；更糟的是探测跑在
+提交之前，每个这样的请求还会先花掉一次真实的上游 fetch。因此边界在边缘就检查：调用方得到一个指名
+字段的可行动 400，**且不发出任何探测**。
+
+- 逐字段上限：`id`/`pluginId` 128、`name` 200、`notes` 4000、`apiKey` 8192、`version` 128、
+  `compat.*.baseUrl` 2048 字符；`pluginExtra` 最多 64 个 key，key 名 ≤128、值 ≤4096
+  （字符串按长度，其余按 JSON 字节数）；`modelMap` 与 `compat.*.models` 各受
+  `MAX_MODELS_PER_CHANNEL` 与 `MAX_MODEL_ID_CHARS` 约束。这些是**校验限制而非存储核算**，取值远高
+  于任何合法输入。
+- **聚合上限**：`MAX_CHANNEL_RECORD_BYTES = 48 KiB`，度量组装后整条记录的 JSON 字节数。逐字段上限
+  无法替代它：`modelMap` 与 `compat.*.models` 各自只受「条数 × 单个 id 长度」约束，两者之积远大于
+  单个 KV value 的容许尺寸。存储形态是 V8 序列化而非 JSON，故此处量 JSON 字节并留出约 16 KiB
+  余量，而不是去预测精确编码尺寸。
+- **`cooldownMs` 的 24h 上限**（`MAX_COOLDOWN_MS`）：固定 `cooldownMs` 是**逐字采用**的——不加
+  jitter、不受 backoff 阶梯封顶——所以管理员键入的值就是渠道离开轮转的确切时长。没有上界时，一个
+  手滑的 `1e300`（或粘贴配置时多出来的指数）会把一个正常渠道 bench 到宇宙热寂，而 UI 里没有任何
+  东西提示这个数字不合理。一天已远长于本网关建模的任何恢复过程，同时仍覆盖按日重置配额的上游。
+  `priority` 同样受 `MAX_PRIORITY`（1e6）约束，纯属卫生：它只影响排序。
 
 ## 9. 验证
 

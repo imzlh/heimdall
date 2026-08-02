@@ -5,7 +5,7 @@ import type { InboundRequest } from "./request.ts"
 import type { StreamFraming } from "../streaming/sse.ts"
 import { ENDPOINT_PROTOCOL } from "../types/protocol.ts"
 import { getConverter } from "../core/convert/index.ts"
-import { drain, fetchWithTimeout } from "../util/http.ts"
+import { drain, FetchTimeoutError, fetchWithTimeout } from "../util/http.ts"
 import { NONSTREAM_RESPONSE_TIMEOUT_MS, SAME_CHANNEL_5XX_RETRIES } from "../config/constants.ts"
 import type { RateLimitSnapshot } from "../types/stats.ts"
 import { mapModel } from "./request.ts"
@@ -31,8 +31,15 @@ export type AttemptOutcome =
 		framing: StreamFraming
 		rateLimit?: RateLimitSnapshot
 	}
-	/** Penalize the channel (per `failure`) and try another. */
-	| { kind: "switch"; failure: FailureInfo }
+	/**
+	 * Penalize the channel (per `failure`) and try another.
+	 *
+	 * `mayHaveGenerated` marks the case where the upstream plausibly started — or
+	 * finished — a billable generation that we simply never saw. Failing over then
+	 * risks paying twice for one client request, so the caller suppresses it for a
+	 * request that carries no idempotency key.
+	 */
+	| { kind: "switch"; failure: FailureInfo; mayHaveGenerated?: boolean }
 	/** The inbound body cannot be represented by the selected protocol. */
 	| { kind: "request_error"; message: string }
 	/**
@@ -44,6 +51,19 @@ export type AttemptOutcome =
 	 * The caller still returns this response if no other candidate succeeds.
 	 */
 	| { kind: "client_error"; response: Response; status: number; failoverSafe?: boolean }
+
+/**
+ * Whether this request can be sent twice without risking a duplicate charge.
+ *
+ * GET/HEAD carry no generation. An idempotency key makes deduplication the
+ * provider's responsibility, which is the only way a POST becomes replayable.
+ * Shared with `forward.ts` so same-channel retry and cross-channel failover
+ * cannot drift apart on what "safe to repeat" means.
+ */
+export function isReplaySafe(inbound: InboundRequest): boolean {
+	return inbound.method === "GET" || inbound.method === "HEAD" ||
+		usableIdempotencyKey(inbound) !== undefined
+}
 
 function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
 	const copy = new Uint8Array(bytes.byteLength)
@@ -238,9 +258,7 @@ export async function runAttempt(
 		}
 	}
 	const bodyInit = body ? toArrayBuffer(body) : body
-	const replaySafe = inbound.method === "GET" || inbound.method === "HEAD" ||
-		usableIdempotencyKey(inbound) !== undefined
-	const retries = replaySafe ? SAME_CHANNEL_5XX_RETRIES : 0
+	const retries = isReplaySafe(inbound) ? SAME_CHANNEL_5XX_RETRIES : 0
 
 	for (let i = 0; i <= retries; i++) {
 		let res: Response
@@ -252,7 +270,16 @@ export async function runAttempt(
 			)
 		} catch (err) {
 			if (options.signal?.aborted) throw err
-			return { kind: "switch", failure: { error: String(err) } }
+			// A timeout is the one network failure where the upstream is probably
+			// still working: it accepted the request and simply has not answered
+			// inside our budget. Failing over would bill a second generation for the
+			// same client request, and would make the client wait the whole budget
+			// again on top of what it already spent.
+			return {
+				kind: "switch",
+				failure: { error: String(err) },
+				mayHaveGenerated: err instanceof FetchTimeoutError,
+			}
 		}
 
 		if (isRetryableUpstreamStatus(res.status)) {
@@ -268,7 +295,14 @@ export async function runAttempt(
 			// cooldown honor that delay. Without it, replay-safe requests may use the
 			// existing small same-channel retry budget.
 			if (i < retries && retryAfterMs === undefined) continue
-			return { kind: "switch", failure: { status: res.status, retryAfterMs, rateLimit } }
+			// 408 means the provider received the request and gave up waiting on
+			// itself, so a generation may already be underway and billable. 429 and
+			// 5xx are rejections issued before any work started.
+			return {
+				kind: "switch",
+				failure: { status: res.status, retryAfterMs, rateLimit },
+				mayHaveGenerated: res.status === 408,
+			}
 		}
 		if (res.status === 401 || res.status === 403) {
 			await drain(res)

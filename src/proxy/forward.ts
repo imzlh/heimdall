@@ -19,8 +19,8 @@ import { providerErrorFromSseEvent } from "../streaming/sse.ts"
 import { extractUsageFromPayload } from "../streaming/usage.ts"
 import { recordFailure, recordSuccess } from "../router/health.ts"
 import { selectCandidates } from "../router/selector.ts"
-import { runAttempt } from "./attempt.ts"
-import { log } from "../util/log.ts"
+import { isReplaySafe, runAttempt } from "./attempt.ts"
+import { boundText, log, redactText } from "../util/log.ts"
 import { BodyTooLargeError, readResponseBody } from "../util/http.ts"
 
 /**
@@ -223,6 +223,30 @@ function isNegativeProviderWrapper(data: Record<string, unknown>): boolean {
 	if (data.success === false || data.ok === false || isFailureCode(data.code)) return true
 	return typeof data.status === "string" &&
 		["failed", "error", "cancelled", "canceled"].includes(data.status.trim().toLowerCase())
+}
+
+/**
+ * Pull a human explanation out of a reply that is not a valid completion.
+ *
+ * Upstreams that wrap failures in HTTP 200 normally say why, under whichever key
+ * their framework favours. Surfacing it turns "incompatible response" into
+ * something an operator can act on. The value is untrusted, so it is redacted
+ * and length-bounded like any other logged upstream text.
+ */
+function upstreamExplanation(data: Record<string, unknown>): string | undefined {
+	for (const key of ["msg", "message", "detail", "reason", "description", "error_msg"]) {
+		const value = data[key]
+		if (typeof value === "string" && value.trim()) return boundText(redactText(value), 200)
+	}
+	const error = data.error
+	if (typeof error === "string" && error.trim()) return boundText(redactText(error), 200)
+	if (error && typeof error === "object") {
+		const message = (error as Record<string, unknown>).message
+		if (typeof message === "string" && message.trim()) {
+			return boundText(redactText(message), 200)
+		}
+	}
+	return undefined
 }
 
 function expectedArrayField(endpoint: EndpointKind): string | undefined {
@@ -656,6 +680,18 @@ async function buildSuccess(
 	}
 	const requiredArray = expectedArrayField(outcome.target)
 	if (requiredArray !== undefined && !Array.isArray(data[requiredArray])) {
+		// Log what the upstream actually said. An upstream that answers HTTP 200
+		// with a status envelope instead of a completion usually explains itself in
+		// that body — one returned `{"code":0,"msg":"该接口未接入…"}` — and without it
+		// the operator sees only "incompatible response" and has nothing to act on.
+		// Bounded and redacted, because this is an untrusted body.
+		log.warn("upstream response had no result array", {
+			channel: route.channel.id,
+			endpoint: outcome.target,
+			expected: requiredArray,
+			keys: Object.keys(data).slice(0, 12).join(","),
+			upstreamMessage: upstreamExplanation(data),
+		})
 		await bestEffortHealthUpdate(
 			() =>
 				recordFailure(
@@ -864,6 +900,21 @@ export async function forwardInference(
 			if (outcome.failure.retryAfterMs !== undefined) {
 				retryAfterValues.push(outcome.failure.retryAfterMs)
 			}
+			// Stop when the upstream may already be generating and the request cannot
+			// be safely replayed. A timeout or a 408 means it accepted the work; a
+			// second channel would bill a second generation for one client request,
+			// and on a timeout would also make the client wait the full budget twice.
+			// An idempotency key makes replay the provider's problem to deduplicate,
+			// so a keyed request still fails over.
+			if (outcome.mayHaveGenerated && !isReplaySafe(inbound)) {
+				log.warn("stopping failover: upstream may have started a billable generation", {
+					channel: next.route.channel.id,
+					status: outcome.failure.status,
+					model: inbound.model,
+					hint: "send an Idempotency-Key to allow failover on this class of failure",
+				})
+				break
+			}
 			continue
 		}
 		if (outcome.kind === "request_error") {
@@ -879,8 +930,9 @@ export async function forwardInference(
 			return jsonResponse(400, { error: outcome.message })
 		}
 		if (outcome.kind === "client_error") {
-			// Replaying a non-idempotent request on another provider can duplicate cost.
-			// A regular 4xx belongs to the client and is returned immediately.
+			// A regular 4xx belongs to the client and is returned immediately: another
+			// provider would reject the same request, and replaying a non-idempotent
+			// body risks duplicating cost for no benefit.
 			// Copy its bounded body before reporting the terminal outcome: the client
 			// may cancel during that read, or a broken body may turn this into an
 			// upstream protocol failure.

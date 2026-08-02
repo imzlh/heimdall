@@ -396,3 +396,90 @@ Deno.test({
 		}
 	},
 })
+
+Deno.test({
+	name: "a 408 does not fail over a request that cannot be replayed",
+	permissions: { env: true, read: true, write: true },
+	fn: async () => {
+		const kv = await Deno.openKv(":memory:")
+		setKvForTesting(kv)
+		const originalFetch = globalThis.fetch
+		const hosts: string[] = []
+		try {
+			const first = channel("timeout-a", "m-timeout", 1)
+			const second = channel("timeout-b", "m-timeout", 2)
+			for (const candidate of [first, second]) {
+				await upsertChannel(candidate)
+				await setCapabilities(candidate.id, {
+					probedAt: Date.now(),
+					openai: { reachable: true, endpoints: { chat: true }, models: ["m-timeout"] },
+				})
+			}
+			globalThis.fetch = ((input: string | URL | Request) => {
+				hosts.push(new URL(String(input instanceof Request ? input.url : input)).hostname)
+				return Promise.resolve(new Response("timed out", { status: 408 }))
+			}) as typeof fetch
+
+			const res = await forwardInference(inbound("m-timeout"), {})
+			await res.body?.cancel()
+
+			// A 408 means the provider received the request and gave up waiting on
+			// itself, so a generation may already be underway and billable. Replaying
+			// the same keyless body on a second provider would bill two generations
+			// for one client request. A client-side timeout is treated identically.
+			assertEquals(hosts.length, 1)
+			assertLess(499, res.status)
+		} finally {
+			globalThis.fetch = originalFetch
+			await drainHealthSinkForTesting()
+			kv.close()
+		}
+	},
+})
+Deno.test({
+	name: "an idempotency key restores failover after a 408",
+	permissions: { env: true, read: true, write: true },
+	fn: async () => {
+		const kv = await Deno.openKv(":memory:")
+		setKvForTesting(kv)
+		const originalFetch = globalThis.fetch
+		const hosts: string[] = []
+		try {
+			// Higher priority number sorts first, so the 408 channel is chosen ahead
+			// of the healthy one and failover is actually exercised.
+			const first = channel("idem-a", "m-idem", 2)
+			const second = channel("idem-b", "m-idem", 1)
+			for (const candidate of [first, second]) {
+				await upsertChannel(candidate)
+				await setCapabilities(candidate.id, {
+					probedAt: Date.now(),
+					openai: { reachable: true, endpoints: { chat: true }, models: ["m-idem"] },
+				})
+			}
+			globalThis.fetch = ((input: string | URL | Request) => {
+				const host = new URL(String(input instanceof Request ? input.url : input)).hostname
+				hosts.push(host)
+				if (host.startsWith("idem-a")) {
+					return Promise.resolve(new Response("timed out", { status: 408 }))
+				}
+				return Promise.resolve(
+					Response.json({
+						object: "chat.completion",
+						choices: [{ index: 0, message: { role: "assistant", content: "ok" } }],
+					}),
+				)
+			}) as typeof fetch
+
+			// With a key, deduplication becomes the provider's contract, so
+			// availability wins and failover is allowed again.
+			const res = await forwardInference(inbound("m-idem", true), {})
+			await res.body?.cancel()
+			assertEquals(res.status, 200)
+			assertLess(1, hosts.length)
+		} finally {
+			globalThis.fetch = originalFetch
+			await drainHealthSinkForTesting()
+			kv.close()
+		}
+	},
+})

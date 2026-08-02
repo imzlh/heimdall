@@ -879,6 +879,49 @@ Deno.test({
 })
 
 Deno.test({
+	name: "chat store: stored extension follows the mime, not the upload name",
+	permissions: { env: true, ffi: true, read: true, write: true },
+	fn: async () => {
+		const { createChatAsset, resetChatStoreForTesting } = await import("./chat.ts")
+		const dir = await freshStore()
+		try {
+			// The upload name is attacker-controlled; the mime reaching the store has
+			// been verified against the bytes. An `.exe`/`.html`/`.php` name must not
+			// be able to choose the extension the file is written under.
+			const hostile = ["payload.exe", "page.html", "shell.php", "script.js"]
+			for (const name of hostile) {
+				const asset = await createChatAsset({
+					bytes: new Uint8Array([1, 2, 3]),
+					mime: "image/png",
+					name,
+				})
+				assertEquals(asset.path.endsWith(".png"), true, `${name} stored as ${asset.path}`)
+			}
+
+			// A name whose extension is a legitimate alias of the mime is honoured.
+			const jpeg = await createChatAsset({
+				bytes: new Uint8Array([1]),
+				mime: "image/jpeg",
+				name: "photo.jpeg",
+			})
+			assertEquals(jpeg.path.endsWith(".jpeg"), true, jpeg.path)
+
+			// A mime the chat product does not serve inline gets no extension at all
+			// rather than one taken from the name.
+			const opaque = await createChatAsset({
+				bytes: new Uint8Array([1]),
+				mime: "application/pdf",
+				name: "report.pdf",
+			})
+			assertEquals(/\.[a-z0-9]+$/.test(opaque.path.split("/")[1]), false, opaque.path)
+		} finally {
+			resetChatStoreForTesting()
+			await Deno.remove(dir, { recursive: true })
+		}
+	},
+})
+
+Deno.test({
 	name: "chat store: nested transaction rollback leaves the store usable",
 	permissions: { env: true, ffi: true, read: true, write: true },
 	fn: async () => {

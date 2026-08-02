@@ -889,29 +889,45 @@ function touchConversation(id: string): void {
 }
 
 /**
- * Derive a safe on-disk extension. The candidate taken from the upload name is
- * whitelisted to `[a-z0-9]` so separators (`/`, `\`) and traversal segments can
- * never leak into the stored path: `a.b/c` used to yield `.b/c` and silently
- * created a nested directory under filesRoot.
+ * Extensions permitted for each type the chat product stores, canonical first.
+ *
+ * Only these types ever reach the store: the upload route verifies bytes against
+ * their declared type before calling in, and generated images are downloaded
+ * under an equally narrow allowlist.
+ */
+const ASSET_EXTENSIONS = new Map<string, readonly string[]>([
+	["image/png", ["png"]],
+	["image/jpeg", ["jpg", "jpeg"]],
+	["image/webp", ["webp"]],
+	["image/gif", ["gif"]],
+])
+
+/**
+ * Derive the on-disk extension from the asset's verified type.
+ *
+ * The mime is authoritative and the upload name may only select among the
+ * spellings that type already allows. Taking the extension from the name instead
+ * let a caller choose it outright, so the asset directory filled with
+ * `.exe`/`.html`/`.php` files that the product cannot serve or send — junk that
+ * is merely misleading to anyone inspecting the directory, since the asset route
+ * serves everything outside its inline image set as a `nosniff` attachment.
+ *
+ * A name-derived candidate is still whitelisted to `[a-z0-9]` before comparison
+ * so separators (`/`, `\`) and traversal segments can never reach the stored
+ * path: `a.b/c` used to yield `.b/c` and silently created a nested directory
+ * under filesRoot. An unrecognized mime gets no extension at all rather than one
+ * the caller supplied.
  */
 function extensionFor(mime: string, name: string): string {
+	const allowed = ASSET_EXTENSIONS.get(mime.split(";", 1)[0].trim().toLowerCase())
+	if (!allowed) return ""
 	const lower = name.toLowerCase()
 	const dot = lower.lastIndexOf(".")
 	if (dot >= 0 && lower.length - dot <= 8) {
 		const candidate = lower.slice(dot + 1)
-		if (candidate.length > 0 && /^[a-z0-9]+$/.test(candidate)) return `.${candidate}`
+		if (/^[a-z0-9]+$/.test(candidate) && allowed.includes(candidate)) return `.${candidate}`
 	}
-	if (mime === "image/png") return ".png"
-	if (mime === "image/jpeg") return ".jpg"
-	if (mime === "image/webp") return ".webp"
-	if (mime === "image/gif") return ".gif"
-	return ""
-}
-
-function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
-	const copy = new Uint8Array(bytes.byteLength)
-	copy.set(bytes)
-	return copy.buffer
+	return `.${allowed[0]}`
 }
 
 export async function createChatAsset(input: {
@@ -923,7 +939,12 @@ export async function createChatAsset(input: {
 	if (input.bytes.byteLength > MAX_CHAT_ASSET_BYTES) {
 		throw new Error(`asset exceeds ${MAX_CHAT_ASSET_BYTES} bytes`)
 	}
-	const hash = await crypto.subtle.digest("SHA-256", toArrayBuffer(input.bytes))
+	// Digested in place. Copying the bytes into a standalone ArrayBuffer first
+	// duplicated the whole asset (up to MAX_CHAT_ASSET_BYTES) purely in order to
+	// hash it. `digest` reads any byte view; the annotation only narrows
+	// `Uint8Array`'s backing-buffer type parameter, which `BufferSource` pins to
+	// `ArrayBuffer`.
+	const hash = await crypto.subtle.digest("SHA-256", input.bytes as Uint8Array<ArrayBuffer>)
 	const sha256 = [...new Uint8Array(hash)].map((b) => b.toString(16).padStart(2, "0")).join("")
 	const id = newId("asset")
 	const name = input.name?.trim() || id

@@ -33,6 +33,124 @@ interface ForkChatRequest {
 
 const INLINE_IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"])
 
+/**
+ * Byte signatures for the image formats the chat product can actually use.
+ *
+ * The upload route is the only place untrusted bytes enter the asset store, and
+ * a declared content type is just a string the client chose. Two things go wrong
+ * downstream when it is believed:
+ *
+ *  - the orchestrator admits an attachment on the strength of its `image/` mime
+ *    prefix alone and base64-inlines it into the provider request, so a file
+ *    that is not an image is paid for in tokens and can make the provider
+ *    reject the entire turn;
+ *  - anything at all, under any extension, accumulates in the asset directory,
+ *    which the product then has no way to serve or send.
+ *
+ * Serving is not the exposure here: the asset route already forces
+ * `application/octet-stream`, `attachment` and `nosniff` for everything outside
+ * `INLINE_IMAGE_TYPES`, so a file lying about being a PNG is not rendered as
+ * markup by a browser.
+ *
+ * `offset` exists for container formats such as WebP, whose `WEBP` tag sits
+ * after the RIFF chunk length.
+ */
+const IMAGE_SIGNATURES: ReadonlyArray<{
+	mime: string
+	prefix: readonly number[]
+	offset?: number
+	also?: { bytes: readonly number[]; offset: number }
+}> = [
+	{ mime: "image/png", prefix: [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a] },
+	// JPEG has several third SOI-marker bytes in the wild (JFIF, Exif, raw).
+	{ mime: "image/jpeg", prefix: [0xff, 0xd8, 0xff] },
+	{ mime: "image/gif", prefix: [0x47, 0x49, 0x46, 0x38, 0x37, 0x61] },
+	{ mime: "image/gif", prefix: [0x47, 0x49, 0x46, 0x38, 0x39, 0x61] },
+	{
+		mime: "image/webp",
+		prefix: [0x52, 0x49, 0x46, 0x46],
+		also: { bytes: [0x57, 0x45, 0x42, 0x50], offset: 8 },
+	},
+]
+
+/**
+ * Client-declared spellings that mean one of the supported types. Normalizing
+ * them keeps a legitimate upload from being refused for naming its format the
+ * other common way; anything not listed still has to match its own signature.
+ */
+const MIME_ALIASES = new Map([
+	["image/jpg", "image/jpeg"],
+	["image/pjpeg", "image/jpeg"],
+	["image/x-png", "image/png"],
+])
+
+function normalizeUploadMime(raw: string): string {
+	const base = raw.split(";", 1)[0].trim().toLowerCase()
+	return MIME_ALIASES.get(base) ?? base
+}
+
+function matchesSignature(
+	bytes: Uint8Array,
+	signature: (typeof IMAGE_SIGNATURES)[number],
+): boolean {
+	const at = signature.offset ?? 0
+	if (bytes.byteLength < at + signature.prefix.length) return false
+	for (let i = 0; i < signature.prefix.length; i++) {
+		if (bytes[at + i] !== signature.prefix[i]) return false
+	}
+	const also = signature.also
+	if (!also) return true
+	if (bytes.byteLength < also.offset + also.bytes.length) return false
+	for (let i = 0; i < also.bytes.length; i++) {
+		if (bytes[also.offset + i] !== also.bytes[i]) return false
+	}
+	return true
+}
+
+/** The supported image type these bytes actually are, or undefined. */
+function sniffImageMime(bytes: Uint8Array): string | undefined {
+	for (const signature of IMAGE_SIGNATURES) {
+		if (matchesSignature(bytes, signature)) return signature.mime
+	}
+	return undefined
+}
+
+/**
+ * Resolve the type an upload is stored under, from its bytes.
+ *
+ * Non-image uploads are refused rather than kept. Nothing in the chat product
+ * consumes them: the orchestrator rejects any attachment whose mime is not
+ * `image/` before a turn is even started, so a stored PDF can never be attached
+ * to a message. Accepting one would only mean a file the user believes is
+ * usable, occupying disk until the unlinked-asset sweep reclaims it.
+ *
+ * The verified type also decides the stored extension, so an upload name cannot
+ * choose what lands in the asset directory.
+ */
+function verifiedUploadMime(bytes: Uint8Array, declared: string): string {
+	if (bytes.byteLength === 0) throw new ChatRequestError("file is empty")
+	const actual = sniffImageMime(bytes)
+	const claimed = normalizeUploadMime(declared)
+	if (!actual) {
+		// Phrased around the bytes on purpose: the declared type may well be one of
+		// the supported ones, and saying it is unsupported would send the caller
+		// looking in the wrong place.
+		throw new ChatRequestError(
+			`file is not a supported image${claimed ? ` (declared ${claimed})` : ""}; ` +
+				`attachments must be one of ${[...INLINE_IMAGE_TYPES].sort().join(", ")}`,
+		)
+	}
+	// An explicit claim that disagrees with the bytes is refused rather than
+	// silently corrected: the two disagreeing is not something an honest client
+	// does, and guessing which one the user meant is not the route's business.
+	if (claimed && claimed !== actual) {
+		throw new ChatRequestError(
+			`file contents do not match the declared type ${claimed} (detected ${actual})`,
+		)
+	}
+	return actual
+}
+
 class ChatRequestError extends Error {
 	constructor(message: string) {
 		super(message)
@@ -141,11 +259,17 @@ function sameOrigin(req: Request): boolean {
 
 async function uploadAsset(req: Request) {
 	await pruneUnlinkedChatAssets()
-	const body = await readRequestBody(req, MAX_CHAT_UPLOAD_REQUEST_BYTES)
+	// `readRequestBody` resolves to a freshly allocated, exactly-sized buffer, so
+	// it becomes the bounded request's body as-is. Copying it into a separate
+	// ArrayBuffer first duplicated the whole upload (25 MB at the configured
+	// ceiling) for no benefit. The annotation only restates what that helper
+	// already returns: `Uint8Array` is generic over its backing buffer while
+	// `BodyInit` admits only `ArrayBuffer`-backed views.
+	const body = await readRequestBody(req, MAX_CHAT_UPLOAD_REQUEST_BYTES) as Uint8Array<ArrayBuffer>
 	const bounded = new Request(req.url, {
 		method: req.method,
 		headers: req.headers,
-		body: toArrayBuffer(body),
+		body,
 	})
 	const form = await bounded.formData()
 	const file = form.get("file")
@@ -156,7 +280,10 @@ async function uploadAsset(req: Request) {
 	const bytes = new Uint8Array(await file.arrayBuffer())
 	const asset = await createChatAsset({
 		bytes,
-		mime: file.type || "application/octet-stream",
+		// Derived from the bytes, never from `file.type`: this value is what the
+		// orchestrator later trusts when deciding to inline an attachment, and what
+		// the stored extension is taken from.
+		mime: verifiedUploadMime(bytes, file.type),
 		name: file.name,
 	})
 	return Response.json({ asset })

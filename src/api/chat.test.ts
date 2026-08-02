@@ -1,5 +1,27 @@
-import { assertEquals } from "@std/assert"
+import { assertEquals, assertNotEquals } from "@std/assert"
 import { createChatApi } from "./chat.ts"
+
+const PNG_BYTES = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0])
+const JPEG_BYTES = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0, 0, 0, 0])
+const GIF_BYTES = new TextEncoder().encode("GIF89a\u0000\u0000")
+const WEBP_BYTES = (() => {
+	const bytes = new Uint8Array(16)
+	bytes.set(new TextEncoder().encode("RIFF"), 0)
+	bytes.set(new TextEncoder().encode("WEBP"), 8)
+	return bytes
+})()
+
+/** Post one file to the upload route exactly as a browser multipart form would. */
+async function upload(
+	app: ReturnType<typeof createChatApi>,
+	name: string,
+	type: string,
+	bytes: Uint8Array<ArrayBuffer>,
+): Promise<Response> {
+	const form = new FormData()
+	form.set("file", new File([bytes], name, { type }), name)
+	return await app.request("/assets", { method: "POST", body: form })
+}
 
 async function withChatStore(fn: (app: ReturnType<typeof createChatApi>) => Promise<void>) {
 	const { initChatStore, resetChatStoreForTesting } = await import("../store/chat.ts")
@@ -90,5 +112,103 @@ Deno.test({
 			})
 			assertEquals((await app.request(`/assets/${asset.id}`, { method: "DELETE" })).status, 200)
 			assertEquals((await app.request(`/assets/${asset.id}`)).status, 404)
+		}),
+})
+
+Deno.test({
+	name: "chat API accepts only real image bytes for the four supported formats",
+	permissions: { env: true, ffi: true, read: true, write: true },
+	fn: () =>
+		withChatStore(async (app) => {
+			const cases: Array<[string, string, Uint8Array<ArrayBuffer>, string]> = [
+				["a.png", "image/png", PNG_BYTES, ".png"],
+				["a.jpg", "image/jpeg", JPEG_BYTES, ".jpg"],
+				["a.gif", "image/gif", GIF_BYTES, ".gif"],
+				["a.webp", "image/webp", WEBP_BYTES, ".webp"],
+			]
+			for (const [name, type, bytes, ext] of cases) {
+				const res = await upload(app, name, type, bytes)
+				assertEquals(res.status, 200, `${name} was rejected`)
+				const { asset } = await res.json()
+				assertEquals(asset.mime, type)
+				assertEquals(asset.kind, "image")
+				assertEquals(asset.path.endsWith(ext), true, `${name} stored as ${asset.path}`)
+			}
+
+			// A jpeg announced as image/jpg is the same format under a common alias,
+			// so it is normalized rather than refused.
+			const alias = await upload(app, "alias.jpg", "image/jpg", JPEG_BYTES)
+			assertEquals(alias.status, 200)
+			assertEquals((await alias.json()).asset.mime, "image/jpeg")
+		}),
+})
+
+Deno.test({
+	name: "chat API rejects declared image types whose bytes are not that image",
+	permissions: { env: true, ffi: true, read: true, write: true },
+	fn: () =>
+		withChatStore(async (app) => {
+			// Bytes that are no supported image at all, however they are declared.
+			const html = new TextEncoder().encode("<html>not a png</html>")
+			const lying = await upload(app, "x.png", "image/png", html)
+			assertEquals(lying.status, 400)
+			assertEquals(
+				(await lying.json()).error.message.includes("not a supported image"),
+				true,
+			)
+
+			// Cross-format lies reach the mismatch check: real PNG bytes, declared gif.
+			const crossed = await upload(app, "x.gif", "image/gif", PNG_BYTES)
+			assertEquals(crossed.status, 400)
+			assertEquals((await crossed.json()).error.message.includes("do not match"), true)
+
+			// Truncated headers cannot pass as a valid image either.
+			const stub = await upload(app, "x.png", "image/png", PNG_BYTES.subarray(0, 3))
+			assertEquals(stub.status, 400)
+
+			const empty = await upload(app, "x.png", "image/png", new Uint8Array())
+			assertEquals(empty.status, 400)
+
+			// Nothing was stored for any rejected upload.
+			const { listChatConversations } = await import("../store/chat.ts")
+			assertEquals(listChatConversations().length, 0)
+		}),
+})
+
+Deno.test({
+	name: "chat API refuses upload types the chat product cannot send to a provider",
+	permissions: { env: true, ffi: true, read: true, write: true },
+	fn: () =>
+		withChatStore(async (app) => {
+			const text = new TextEncoder().encode("plain")
+			const refused: Array<[string, string]> = [
+				["x.html", "text/html"],
+				["x.svg", "image/svg+xml"],
+				["x.exe", "application/octet-stream"],
+				["x.php", "application/x-httpd-php"],
+				["x.js", "text/javascript"],
+				["x.pdf", "application/pdf"],
+			]
+			for (const [name, type] of refused) {
+				const res = await upload(app, name, type, text)
+				assertEquals(res.status, 400, `${name} (${type}) was accepted`)
+				const message = (await res.json()).error.message
+				assertNotEquals(message, "")
+			}
+		}),
+})
+
+Deno.test({
+	name: "chat API stores the extension of the verified type, not of the upload name",
+	permissions: { env: true, ffi: true, read: true, write: true },
+	fn: () =>
+		withChatStore(async (app) => {
+			// Real PNG bytes under an executable name: the name must not decide what
+			// lands on disk, or filesDir accumulates attacker-chosen extensions.
+			const res = await upload(app, "payload.exe", "image/png", PNG_BYTES)
+			assertEquals(res.status, 200)
+			const { asset } = await res.json()
+			assertEquals(asset.path.endsWith(".png"), true, `stored as ${asset.path}`)
+			assertEquals(asset.path.includes(".exe"), false)
 		}),
 })

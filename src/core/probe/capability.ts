@@ -101,12 +101,66 @@ async function mapWithConcurrency<T, R>(
 	return results
 }
 
+/**
+ * Response array a working endpoint must produce, mirroring the check the
+ * forwarder applies at request time. Kept in step with `expectedArrayField` in
+ * `proxy/forward.ts`: if the two disagree, a channel can pass probing and then
+ * fail every request.
+ */
+const ENDPOINT_RESULT_ARRAY: Partial<Record<string, string>> = {
+	chat: "choices",
+	completions: "choices",
+	responses: "output",
+	embeddings: "data",
+	images: "data",
+	messages: "content",
+}
+
+/**
+ * Decide whether a 200 to a deliberately invalid probe really means "this
+ * endpoint works".
+ *
+ * The probe POSTs `{}`, which has no model and no messages, so a genuine
+ * inference endpoint must reject it — that rejection (400/422) is what proves
+ * the endpoint exists and validates input. A 200 is therefore suspicious: it is
+ * what a stub, a captive portal, or a decommissioned route returns.
+ *
+ * One such upstream answered every request with HTTP 200 and
+ * `{"code":0,"msg":"该接口未接入…","data":null}`. Because the status was 200 the
+ * probe recorded `chat: true` and the channel was enrolled as healthy, while
+ * every real request was then rejected by the forwarder for lacking `choices`.
+ * The channel sat in the pool advertising models it could not serve.
+ *
+ * So a 200 only counts when the body carries the array that endpoint is supposed
+ * to return. An upstream lax enough to accept an empty body AND shaped like a
+ * real reply still passes; one that returns prose or a status envelope does not.
+ */
+function isPlausibleEndpointBody(bytes: Uint8Array | undefined, endpoint: string): boolean {
+	const field = ENDPOINT_RESULT_ARRAY[endpoint]
+	// No known result shape (e.g. a models listing) — nothing to verify here.
+	if (!field) return true
+	if (!bytes || bytes.length === 0) return false
+	let payload: unknown
+	try {
+		payload = JSON.parse(new TextDecoder().decode(bytes))
+	} catch {
+		return false
+	}
+	if (!payload || typeof payload !== "object") return false
+	const record = payload as Record<string, unknown>
+	// An error envelope is a valid answer to an invalid body: the endpoint is
+	// there and rejected the input, which is exactly what the probe wants to see.
+	if (record.error !== undefined) return true
+	return Array.isArray(record[field])
+}
+
 /** POST an empty body and classify whether the endpoint exists. */
 async function classifyPost(
 	url: string,
 	headers: HeadersInit,
 	azure = false,
 	signal?: AbortSignal,
+	endpoint = "",
 ): Promise<Existence> {
 	try {
 		const res = await fetchWithTimeout(
@@ -115,7 +169,8 @@ async function classifyPost(
 			PROBE_TIMEOUT_MS,
 		)
 		let errorBody: Uint8Array | undefined
-		if (azure && PROBE_VALIDATION_STATUSES.has(res.status)) {
+		// A 2xx has to be inspected, not trusted: see isPlausibleEndpointBody.
+		if ((azure && PROBE_VALIDATION_STATUSES.has(res.status)) || res.ok) {
 			errorBody = await readResponseBody(res, MAX_PROBE_ERROR_BYTES, PROBE_TIMEOUT_MS, signal)
 		} else {
 			await drain(res)
@@ -123,7 +178,8 @@ async function classifyPost(
 		if (res.status === 404) return "missing"
 		if (res.status === 401 || res.status === 403) return "unauthorized"
 		if (azure && errorBody && isAzureUnsupportedError(errorBody)) return "missing"
-		if (res.ok || PROBE_VALIDATION_STATUSES.has(res.status)) return "exists"
+		if (res.ok) return isPlausibleEndpointBody(errorBody, endpoint) ? "exists" : "unavailable"
+		if (PROBE_VALIDATION_STATUSES.has(res.status)) return "exists"
 		return "unavailable"
 	} catch {
 		return "error"
@@ -214,11 +270,17 @@ async function probeOpenAI(
 			const embeddingsTarget = target("embeddings", requestedModel)
 			const imagesTarget = target("images/generations", requestedModel)
 			const [chat, completions, responses, embeddings, images] = await Promise.all([
-				classifyPost(chatTarget.url, chatTarget.headers, azure, signal),
-				classifyPost(completionsTarget.url, completionsTarget.headers, azure, signal),
-				classifyPost(responsesTarget.url, responsesTarget.headers, azure, signal),
-				classifyPost(embeddingsTarget.url, embeddingsTarget.headers, azure, signal),
-				classifyPost(imagesTarget.url, imagesTarget.headers, azure, signal),
+				classifyPost(chatTarget.url, chatTarget.headers, azure, signal, "chat"),
+				classifyPost(
+					completionsTarget.url,
+					completionsTarget.headers,
+					azure,
+					signal,
+					"completions",
+				),
+				classifyPost(responsesTarget.url, responsesTarget.headers, azure, signal, "responses"),
+				classifyPost(embeddingsTarget.url, embeddingsTarget.headers, azure, signal, "embeddings"),
+				classifyPost(imagesTarget.url, imagesTarget.headers, azure, signal, "images"),
 			])
 			return { chat, completions, responses, embeddings, images }
 		}),
@@ -278,7 +340,7 @@ async function probeAnthropic(
 		headers: initialHeaders,
 	})
 	const [messages, models] = await Promise.all([
-		classifyPost(messagesTarget.url, messagesTarget.headers, false, signal),
+		classifyPost(messagesTarget.url, messagesTarget.headers, false, signal, "messages"),
 		fetchModels(modelsTarget.url, modelsTarget.headers, signal),
 	])
 	const endpoints: EndpointSupport = {

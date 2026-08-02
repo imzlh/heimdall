@@ -536,3 +536,98 @@ Deno.test({
 		}
 	},
 })
+
+Deno.test({
+	name: "capability probe rejects a 200 that is not shaped like a completion",
+	permissions: { env: true, read: true },
+	fn: async () => {
+		const originalFetch = globalThis.fetch
+		// A decommissioned route that answers every POST with HTTP 200 and a status
+		// envelope. Observed in the wild:
+		// {"code":0,"msg":"该接口未接入公益站独立网关，旧转发链路已关闭","data":null}
+		//
+		// Trusting the status code here enrolled the channel with chat:true, and
+		// every real request was then rejected for lacking `choices`. The channel
+		// advertised models it could not serve and took its share of traffic.
+		globalThis.fetch = ((input: string | URL | Request) => {
+			const url = String(input instanceof Request ? input.url : input)
+			if (url.includes("/models")) {
+				return Promise.resolve(
+					Response.json({ object: "list", data: [{ id: "ghost-model" }] }),
+				)
+			}
+			return Promise.resolve(
+				Response.json({ code: 0, msg: "该接口未接入公益站独立网关，旧转发链路已关闭", data: null }),
+			)
+		}) as typeof fetch
+		try {
+			const caps = await probeChannel(testChannel())
+			assertEquals(caps.openai?.endpoints.chat, false)
+			assertEquals(caps.openai?.endpoints.completions, false)
+			// A models listing has no result-array contract, so discovery still works;
+			// what must not happen is concluding that inference works.
+			assertEquals(caps.openai?.endpoints.models, true)
+		} finally {
+			globalThis.fetch = originalFetch
+		}
+	},
+})
+
+Deno.test({
+	name: "capability probe accepts a 200 that does carry the result array",
+	permissions: { env: true, read: true },
+	fn: async () => {
+		const originalFetch = globalThis.fetch
+		// Some upstreams are lax and answer an empty body with a real (if useless)
+		// completion. That endpoint genuinely works, so it must still pass.
+		globalThis.fetch = ((input: string | URL | Request) => {
+			const url = String(input instanceof Request ? input.url : input)
+			if (url.includes("/models")) {
+				return Promise.resolve(Response.json({ object: "list", data: [{ id: "m1" }] }))
+			}
+			if (url.includes("/chat/completions")) {
+				return Promise.resolve(
+					Response.json({ object: "chat.completion", choices: [{ index: 0, message: {} }] }),
+				)
+			}
+			return Promise.resolve(new Response("nope", { status: 404 }))
+		}) as typeof fetch
+		try {
+			const caps = await probeChannel(testChannel())
+			assertEquals(caps.openai?.endpoints.chat, true)
+		} finally {
+			globalThis.fetch = originalFetch
+		}
+	},
+})
+
+Deno.test({
+	name: "capability probe treats an error envelope as proof the endpoint exists",
+	permissions: { env: true, read: true },
+	fn: async () => {
+		const originalFetch = globalThis.fetch
+		// Rejecting the probe's empty body is the *correct* upstream behaviour, and
+		// some return 200 with an error envelope rather than a 4xx. The endpoint is
+		// clearly present, so it must not be marked unavailable.
+		globalThis.fetch = ((input: string | URL | Request) => {
+			const url = String(input instanceof Request ? input.url : input)
+			if (url.includes("/models")) {
+				return Promise.resolve(Response.json({ object: "list", data: [{ id: "m1" }] }))
+			}
+			if (url.includes("/chat/completions")) {
+				return Promise.resolve(
+					Response.json({
+						error: { message: "messages is required", type: "invalid_request_error" },
+					}),
+				)
+			}
+			return Promise.resolve(new Response("nope", { status: 404 }))
+		}) as typeof fetch
+		try {
+			const caps = await probeChannel(testChannel())
+			assertEquals(caps.openai?.endpoints.chat, true)
+		} finally {
+			globalThis.fetch = originalFetch
+		}
+	},
+})

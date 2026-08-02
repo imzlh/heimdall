@@ -92,6 +92,23 @@ export function startFakeUpstream(
 			})
 		}
 
+		// Reject a request with no model, the way a real inference endpoint does.
+		// Capability probing POSTs an empty `{}` precisely to see that rejection: an
+		// endpoint that answers 200 to it is indistinguishable from a stub or a
+		// retired route, and is treated as unusable. Answering a probe with a
+		// pretend completion would make this fake more permissive than any real
+		// provider and hide that check from every test built on it.
+		let probeBody: Record<string, unknown> = {}
+		if (req.method === "POST") {
+			probeBody = await req.clone().json().catch(() => ({}))
+		}
+		if (req.method === "POST" && !probeBody.model) {
+			return Response.json(
+				{ error: { message: "you must provide a model parameter", type: "invalid_request_error" } },
+				{ status: 400 },
+			)
+		}
+
 		switch (mode) {
 			case "hang":
 				await new Promise((r) => setTimeout(r, 120_000))

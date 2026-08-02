@@ -189,7 +189,40 @@ function isJsonObject(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value)
 }
 
-function providerMessageFromPayload(value: unknown): string | undefined {
+/**
+ * Vendor keys that carry a failure explanation outside the standard envelope.
+ *
+ * OpenAI and Anthropic define `error.message` (and friends), but relays and
+ * self-hosted gateways routinely answer with their own framework's shape
+ * instead — one returned `{"code":0,"msg":"该接口未接入公益站独立网关…"}`.
+ *
+ * These are read for the operator log ONLY. A client-visible message stays
+ * confined to the standard keys: those are contractually an API error message,
+ * whereas an arbitrary vendor field is unbounded upstream prose that the gateway
+ * would then be presenting as its own answer.
+ */
+const VENDOR_MESSAGE_KEYS = ["msg", "error_msg", "reason", "description"] as const
+
+/** Bounds for untrusted upstream text copied into a log line. */
+const MAX_LOGGED_UPSTREAM_CHARS = 200
+const MAX_LOGGED_UPSTREAM_CODE_CHARS = 64
+
+/**
+ * Pull a provider's own explanation out of a failure body.
+ *
+ * `scope` selects the audience, and is the whole reason this is one function:
+ * the client envelope and the operator log previously had separate extractors
+ * reading overlapping-but-different key sets, so when one learned about `msg`
+ * the other did not. A provider answering 400 with
+ * `{"msg":"invalid api key","code":40001}` then lost that reason completely —
+ * generic envelope for the client, nothing in the log, and a 4xx records no
+ * health failure either, so the one detail that identified the failure existed
+ * nowhere. Both audiences now walk the same list; only its extent differs.
+ */
+function providerMessageFromPayload(
+	value: unknown,
+	scope: "client" | "operator" = "client",
+): string | undefined {
 	if (typeof value === "string" && value.trim()) return value
 	if (!isJsonObject(value)) return undefined
 
@@ -197,19 +230,56 @@ function providerMessageFromPayload(value: unknown): string | undefined {
 	const detail = isJsonObject(value.detail) ? value.detail : undefined
 	const response = isJsonObject(value.response) ? value.response : undefined
 	const responseError = isJsonObject(response?.error) ? response.error : undefined
-	for (
-		const candidate of [
-			error?.message,
-			typeof value.error === "string" ? value.error : undefined,
-			value.message,
-			detail?.message,
-			typeof value.detail === "string" ? value.detail : undefined,
-			value.error_description,
-			responseError?.message,
-			typeof response?.error === "string" ? response.error : undefined,
-		]
-	) {
+	const candidates: unknown[] = [
+		error?.message,
+		typeof value.error === "string" ? value.error : undefined,
+		value.message,
+		detail?.message,
+		typeof value.detail === "string" ? value.detail : undefined,
+		value.error_description,
+		responseError?.message,
+		typeof response?.error === "string" ? response.error : undefined,
+	]
+	if (scope === "operator") {
+		for (const key of VENDOR_MESSAGE_KEYS) candidates.push(value[key])
+	}
+	for (const candidate of candidates) {
 		if (typeof candidate === "string" && candidate.trim()) return candidate
+	}
+	return undefined
+}
+
+/**
+ * The upstream's own reason, ready for a log line: redacted and length-capped.
+ *
+ * Both failure paths log through this, so an operator sees the same field with
+ * the same bounds whether the provider rejected the request outright or wrapped
+ * its refusal in an HTTP 200. The body is untrusted, so it is masked before it
+ * is cut — never cut into a half-exposed credential.
+ */
+function loggableUpstreamReason(payload: unknown): string | undefined {
+	const message = providerMessageFromPayload(payload, "operator")
+	if (message === undefined) return undefined
+	return boundText(redactText(message), MAX_LOGGED_UPSTREAM_CHARS)
+}
+
+/**
+ * The provider's own failure code, when it sends one.
+ *
+ * Worth its own field: a vendor code such as `40001` identifies the failure as
+ * precisely as the message text, and survives translation or truncation of the
+ * prose. Always rendered as a string so the field has one type across providers
+ * that send `40001` and providers that send `"40001"`, and an operator's search
+ * matches either.
+ */
+function loggableUpstreamCode(payload: unknown): string | undefined {
+	if (!isJsonObject(payload)) return undefined
+	const error = isJsonObject(payload.error) ? payload.error : undefined
+	for (const candidate of [payload.code, payload.error_code, error?.code]) {
+		if (typeof candidate === "number" && Number.isFinite(candidate)) return String(candidate)
+		if (typeof candidate === "string" && candidate.trim()) {
+			return boundText(redactText(candidate), MAX_LOGGED_UPSTREAM_CODE_CHARS)
+		}
 	}
 	return undefined
 }
@@ -223,30 +293,6 @@ function isNegativeProviderWrapper(data: Record<string, unknown>): boolean {
 	if (data.success === false || data.ok === false || isFailureCode(data.code)) return true
 	return typeof data.status === "string" &&
 		["failed", "error", "cancelled", "canceled"].includes(data.status.trim().toLowerCase())
-}
-
-/**
- * Pull a human explanation out of a reply that is not a valid completion.
- *
- * Upstreams that wrap failures in HTTP 200 normally say why, under whichever key
- * their framework favours. Surfacing it turns "incompatible response" into
- * something an operator can act on. The value is untrusted, so it is redacted
- * and length-bounded like any other logged upstream text.
- */
-function upstreamExplanation(data: Record<string, unknown>): string | undefined {
-	for (const key of ["msg", "message", "detail", "reason", "description", "error_msg"]) {
-		const value = data[key]
-		if (typeof value === "string" && value.trim()) return boundText(redactText(value), 200)
-	}
-	const error = data.error
-	if (typeof error === "string" && error.trim()) return boundText(redactText(error), 200)
-	if (error && typeof error === "object") {
-		const message = (error as Record<string, unknown>).message
-		if (typeof message === "string" && message.trim()) {
-			return boundText(redactText(message), 200)
-		}
-	}
-	return undefined
 }
 
 function expectedArrayField(endpoint: EndpointKind): string | undefined {
@@ -465,6 +511,20 @@ async function clientErrorResponse(
 			signal,
 		)
 		const payload = safeJson(new TextDecoder().decode(body))
+		// A 4xx is the client's fault, so it records no health failure and returns a
+		// deliberately generic envelope — which leaves the provider's own reason with
+		// nowhere to go. Log it: when a provider starts rejecting a whole channel
+		// with `{"msg":"invalid api key","code":40001}`, that message and code are
+		// the only things that identify the failure, and an operator debugging it
+		// from a generic "upstream rejected the request (HTTP 400)" has nothing to
+		// act on. Bounded and redacted, because this is an untrusted body.
+		log.warn("upstream returned a client error", {
+			channel: route.channel.id,
+			endpoint: inbound.endpoint,
+			status: res.status,
+			upstreamMessage: loggableUpstreamReason(payload),
+			upstreamCode: loggableUpstreamCode(payload),
+		})
 		const message = safeProviderMessage(
 			providerMessageFromPayload(payload) ?? "",
 			route.channel.apiKey,
@@ -690,7 +750,8 @@ async function buildSuccess(
 			endpoint: outcome.target,
 			expected: requiredArray,
 			keys: Object.keys(data).slice(0, 12).join(","),
-			upstreamMessage: upstreamExplanation(data),
+			upstreamMessage: loggableUpstreamReason(data),
+			upstreamCode: loggableUpstreamCode(data),
 		})
 		await bestEffortHealthUpdate(
 			() =>

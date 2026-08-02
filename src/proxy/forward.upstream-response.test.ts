@@ -1,7 +1,8 @@
-import { assertEquals, assertExists } from "@std/assert"
+import { assertEquals, assertExists, assertStringIncludes } from "@std/assert"
 import { setCapabilities } from "../store/capabilities.ts"
 import { getHealth, upsertChannel } from "../store/channels.ts"
 import { KV_KEYS, setKvForTesting } from "../store/kv.ts"
+import { getLogSink, type LogSinkRecord, setLogSink } from "../util/log.ts"
 import type { ChannelHealth } from "../types/stats.ts"
 import type { Channel } from "../types/channel.ts"
 import type { EndpointKind, WireProtocol } from "../types/protocol.ts"
@@ -87,6 +88,28 @@ async function seedEndpoint(
 			models: channel.compat[protocol]?.models,
 		},
 	})
+}
+
+/**
+ * Collect the records a forward emits, keeping only the one message under test.
+ *
+ * Background work elsewhere in the suite (probe loops, health drop reporting)
+ * also logs, so filtering by message is what keeps these assertions stable. The
+ * previously registered sink is restored rather than cleared: the real file
+ * logger installs itself from `configureLogger` and may legitimately own it.
+ */
+async function recordsFor(msg: string, run: () => Promise<void>): Promise<LogSinkRecord[]> {
+	const records: LogSinkRecord[] = []
+	const previous = getLogSink()
+	setLogSink((record) => {
+		if (record.msg.includes(msg)) records.push(record)
+	})
+	try {
+		await run()
+	} finally {
+		setLogSink(previous)
+	}
+	return records
 }
 
 Deno.test({
@@ -304,6 +327,148 @@ Deno.test({
 				kv.close()
 			}
 		})
+	},
+})
+
+Deno.test({
+	name: "an upstream 4xx reason reaches the operator log while the client envelope stays generic",
+	permissions: { env: true, read: true, write: true },
+	fn: async (t) => {
+		await t.step("vendor msg/code keys the client envelope never shows", async () => {
+			const kv = await Deno.openKv(":memory:")
+			const model = "vendor-client-error"
+			const channel = makeChannel("vendor-client-error", model, "openai")
+			await seedEndpoint(kv, channel, "openai.chat")
+			const originalFetch = globalThis.fetch
+			globalThis.fetch = (() =>
+				Promise.resolve(
+					new Response(JSON.stringify({ msg: "invalid api key", code: 40001 }), {
+						status: 400,
+						headers: { "content-type": "application/json" },
+					}),
+				)) as typeof fetch
+			let body = ""
+			let status = 0
+			try {
+				const records = await recordsFor("upstream returned a client error", async () => {
+					const response = await forwardInference(inbound("openai.chat", model))
+					status = response.status
+					body = await response.text()
+				})
+
+				// The whole point: the one detail that identifies the failure must be
+				// somewhere an operator can read it.
+				assertEquals(records.length, 1)
+				assertEquals(records[0].level, "warn")
+				assertEquals(records[0].meta?.channel, channel.id)
+				assertEquals(records[0].meta?.status, 400)
+				assertEquals(records[0].meta?.upstreamMessage, "invalid api key")
+				assertEquals(records[0].meta?.upstreamCode, "40001")
+
+				// ...while the client still gets the bounded, generic envelope. Vendor
+				// keys are not promoted into a client-visible message.
+				assertEquals(status, 400)
+				assertEquals(JSON.parse(body), {
+					error: {
+						message: "upstream rejected the request (HTTP 400)",
+						type: "invalid_request_error",
+					},
+				})
+				assertEquals(await getHealth(channel.id), null)
+			} finally {
+				globalThis.fetch = originalFetch
+				kv.close()
+			}
+		})
+
+		await t.step("logged reason is redacted and length-bounded", async () => {
+			const kv = await Deno.openKv(":memory:")
+			const model = "vendor-client-error-bounded"
+			const channel = makeChannel("vendor-client-error-bounded", model, "openai")
+			await seedEndpoint(kv, channel, "openai.chat")
+			const originalFetch = globalThis.fetch
+			const leaked = "sk-upstream-secret-value"
+			const providerMessage = `credential ${leaked} rejected: ${"x".repeat(3_000)}`
+			globalThis.fetch = (() =>
+				Promise.resolve(
+					new Response(JSON.stringify({ msg: providerMessage, error_code: "E_AUTH_9001" }), {
+						status: 400,
+						headers: { "content-type": "application/json" },
+					}),
+				)) as typeof fetch
+			let body = ""
+			try {
+				const records = await recordsFor("upstream returned a client error", async () => {
+					const response = await forwardInference(inbound("openai.chat", model))
+					body = await response.text()
+				})
+
+				assertEquals(records.length, 1)
+				const logged = records[0].meta?.upstreamMessage
+				assertEquals(typeof logged, "string")
+				const reason = logged as string
+				// An untrusted body is masked and capped exactly like the HTTP 200 path.
+				assertEquals(reason.includes(leaked), false)
+				assertStringIncludes(reason, "[redacted]")
+				assertStringIncludes(reason, "...(+")
+				assertEquals(reason.slice(0, reason.indexOf("...(+")).length, 200)
+				assertEquals(records[0].meta?.upstreamCode, "E_AUTH_9001")
+
+				// The client envelope neither grows nor leaks with the body.
+				assertEquals(body.includes(leaked), false)
+				assertEquals(JSON.parse(body), {
+					error: {
+						message: "upstream rejected the request (HTTP 400)",
+						type: "invalid_request_error",
+					},
+				})
+			} finally {
+				globalThis.fetch = originalFetch
+				kv.close()
+			}
+		})
+	},
+})
+
+Deno.test({
+	name: "the HTTP 200 status-envelope reason still reaches the operator log",
+	permissions: { env: true, read: true, write: true },
+	fn: async () => {
+		const kv = await Deno.openKv(":memory:")
+		const model = "status-envelope-reason"
+		const channel = makeChannel("status-envelope-reason", model, "openai")
+		await seedEndpoint(kv, channel, "openai.chat")
+		const originalFetch = globalThis.fetch
+		// The exact production body: an upstream that retired a forwarding route and
+		// says so under `msg`, with HTTP 200 and no completion in sight.
+		const reason = "该接口未接入公益站独立网关，旧转发链路已关闭"
+		globalThis.fetch = (() =>
+			Promise.resolve(
+				new Response(JSON.stringify({ code: 0, msg: reason, data: null }), {
+					status: 200,
+					headers: { "content-type": "application/json" },
+				}),
+			)) as typeof fetch
+		let body = ""
+		try {
+			const records = await recordsFor("upstream response had no result array", async () => {
+				const response = await forwardInference(inbound("openai.chat", model))
+				assertEquals(response.status, 502)
+				body = await response.text()
+			})
+
+			assertEquals(records.length, 1)
+			assertEquals(records[0].meta?.upstreamMessage, reason)
+			assertEquals(records[0].meta?.upstreamCode, "0")
+
+			// The upstream's envelope is not the gateway's error contract.
+			assertEquals(body.includes(reason), false)
+			assertEquals(body.includes('"msg"'), false)
+			assertEquals(JSON.parse(body), { error: "upstream returned an incompatible response" })
+		} finally {
+			globalThis.fetch = originalFetch
+			kv.close()
+		}
 	},
 })
 

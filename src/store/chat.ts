@@ -126,7 +126,7 @@ export async function initChatStore(opts: InitChatStoreOptions): Promise<void> {
 		);
 		create table if not exists runs (
 			id text primary key,
-			conversation_id text references conversations(id) on delete set null,
+			conversation_id text references conversations(id) on delete cascade,
 			status text not null,
 			model text,
 			started_at integer not null,
@@ -140,13 +140,25 @@ export async function initChatStore(opts: InitChatStoreOptions): Promise<void> {
 			payload_json text not null,
 			created_at integer not null
 		);
+		-- Both retention and conversation delete remove events by run. Without
+		-- this index each removal scans the largest table in the schema, so a
+		-- prune pass over a backlog would degrade quadratically.
+		create index if not exists idx_events_run on events(run_id);
 	`)
 	ensureConversationColumn("mode", "text not null default 'text'")
 	ensureConversationColumn("image_model", "text not null default ''")
+	ensureRunsCascadeOnConversationDelete()
 	recoverInterruptedChatState()
 	db.exec(`
 		create unique index if not exists idx_runs_one_active_per_conversation
 		on runs(conversation_id) where status = 'running' and conversation_id is not null
+	`)
+	// Created here, after the cascade rebuild, because rebuilding drops the
+	// table's indexes with it. Matches the retention sweep's predicate exactly so
+	// the scan seeks straight to expired rows instead of walking every run.
+	db.exec(`
+		create index if not exists idx_runs_expiry
+		on runs(coalesce(finished_at, started_at)) where status <> 'running'
 	`)
 	await pruneUnlinkedChatAssets()
 	// Reclaim files whose metadata row never landed (or was deleted while the
@@ -162,6 +174,80 @@ function ensureConversationColumn(name: string, definition: string): void {
 	if (!columns.some((column) => column.name === name)) {
 		database().exec(`alter table conversations add column ${name} ${definition}`)
 	}
+}
+
+/**
+ * Rebuild `runs` so deleting a conversation deletes its runs, and with them
+ * (via the existing cascade on `events`) every recorded event.
+ *
+ * The original schema declared `on delete set null`, which made "delete
+ * conversation" a privacy failure rather than merely a leak: the conversation
+ * and its messages went away, but each run survived with a null conversation and
+ * kept its events, and events hold whole serialized user and assistant
+ * messages. The full text of a conversation the user explicitly asked to remove
+ * stayed readable in the database forever, with nothing pointing at it to make
+ * it findable or reclaimable.
+ *
+ * SQLite cannot alter a foreign key in place, so the table is rebuilt. Existing
+ * databases are also repaired here: runs already stranded by the old rule are
+ * deleted, because under `set null` a finished run with no conversation can only
+ * be residue from a deleted one (every chat turn is created with a conversation).
+ * Runs still marked `running` are kept regardless — this executes before
+ * interrupted runs are finalized, so a crash mid-generation is not mistaken for
+ * an orphan.
+ */
+function ensureRunsCascadeOnConversationDelete(): void {
+	const foreignKeys = database().prepare("pragma foreign_key_list(runs)").all<{
+		table: string
+		from: string
+		on_delete: string
+	}>()
+	const link = foreignKeys.find((fk) =>
+		fk.table === "conversations" && fk.from === "conversation_id"
+	)
+	if (link && link.on_delete.toUpperCase() === "CASCADE") return
+
+	// The rebuild drops the old `runs`, which would cascade into `events` and
+	// destroy history we are trying to preserve. Enforcement is therefore off for
+	// the copy and restored immediately afterwards; `pragma foreign_keys` is a
+	// no-op inside a transaction, so it has to be toggled out here.
+	database().exec("pragma foreign_keys = OFF")
+	try {
+		withTransaction(() => {
+			database().exec(`
+				create table runs_cascade (
+					id text primary key,
+					conversation_id text references conversations(id) on delete cascade,
+					status text not null,
+					model text,
+					started_at integer not null,
+					finished_at integer,
+					error text
+				)
+			`)
+			database().exec(`
+				insert into runs_cascade
+					(id, conversation_id, status, model, started_at, finished_at, error)
+				select id, conversation_id, status, model, started_at, finished_at, error from runs
+			`)
+			database().exec("drop table runs")
+			database().exec("alter table runs_cascade rename to runs")
+		})
+	} finally {
+		database().exec("pragma foreign_keys = ON")
+	}
+
+	// Discard the history the old rule stranded. Enforcement is back on, so
+	// deleting the run also deletes its events through the existing cascade.
+	withTransaction(() => {
+		database().prepare(`
+			delete from runs
+			where status <> 'running' and (
+				conversation_id is null
+				or conversation_id not in (select id from conversations)
+			)
+		`).run()
+	})
 }
 
 export function resetChatStoreForTesting(): void {
@@ -473,6 +559,7 @@ export async function deleteChatConversation(id: string): Promise<boolean> {
 			join messages m on m.id = ma.message_id
 			where m.conversation_id = ?
 		`).all<AssetRow>(id).map(assetFromRow)
+		deleteRunHistoryForConversation(id)
 		database().prepare("delete from conversations where id = ?").run(id)
 		const unused = filterUnusedAssets(assets)
 		deleteAssetRows(unused)
@@ -480,6 +567,24 @@ export async function deleteChatConversation(id: string): Promise<boolean> {
 	})
 	await deleteAssetFiles(unusedAssets)
 	return true
+}
+
+/**
+ * Erase the run and event rows belonging to one conversation.
+ *
+ * Events carry entire serialized messages, so this is what makes "delete
+ * conversation" actually delete the content rather than just unlink it. The
+ * schema cascade covers this too, but deleting explicitly keeps the guarantee
+ * from depending on the connection having `pragma foreign_keys` enabled and on
+ * the rebuild having already run. It must happen before the conversation row
+ * goes away, since that row is how the runs are found.
+ */
+function deleteRunHistoryForConversation(conversationId: string): void {
+	database().prepare(`
+		delete from events
+		where run_id in (select id from runs where conversation_id = ?)
+	`).run(conversationId)
+	database().prepare("delete from runs where conversation_id = ?").run(conversationId)
 }
 
 export function listChatMessages(
@@ -1079,4 +1184,68 @@ export function recordChatEvent(runId: string, type: string, payload: unknown): 
 	database().prepare(`
 		insert into events (id, run_id, type, payload_json, created_at) values (?, ?, ?, ?, ?)
 	`).run(newId("evt"), runId, type, JSON.stringify(payload), Date.now())
+}
+
+/**
+ * How long a finished run and its events are kept.
+ *
+ * Runs and events are diagnostics: the durable conversation lives in
+ * `messages`, while every event payload is a full copy of a message. Without an
+ * expiry the pair roughly doubles the on-disk size of all chat history and only
+ * ever grows, so this window is deliberately much shorter than stats retention.
+ */
+export const CHAT_RUN_RETENTION_MS = 14 * 24 * 60 * 60_000
+
+/** Runs removed per sweep, so one pass holds the write lock only briefly. */
+export const CHAT_RUN_PRUNE_MAX_DELETES = 500
+
+export interface PruneChatRunsOptions {
+	/** Keep runs that finished within this window (default CHAT_RUN_RETENTION_MS). */
+	olderThanMs?: number
+	/** Maximum runs removed by this call; call again while `done` is false. */
+	maxDeletes?: number
+}
+
+export interface PruneChatRunsResult {
+	deletedRuns: number
+	deletedEvents: number
+	/** True when no expired run remained within the budget. */
+	done: boolean
+}
+
+/**
+ * Reclaim finished runs older than the retention window, along with their events.
+ *
+ * Runs whose status is still `running` are never selected, and neither are their
+ * events: deleting either would tear the history out from under a generation
+ * that is streaming right now. A run with no `finished_at` (interrupted before
+ * it could be closed out) is aged by `started_at` instead, so a row that never
+ * got a finish timestamp still expires rather than living forever.
+ *
+ * Bounded by `maxDeletes` per call so a large backlog cannot monopolize the
+ * write lock; the caller loops while `done` is false.
+ */
+export function pruneOldChatRuns(options: PruneChatRunsOptions = {}): PruneChatRunsResult {
+	const olderThanMs = Math.max(0, options.olderThanMs ?? CHAT_RUN_RETENTION_MS)
+	const budget = Math.max(1, Math.floor(options.maxDeletes ?? CHAT_RUN_PRUNE_MAX_DELETES))
+	const cutoff = Date.now() - olderThanMs
+	return withTransaction(() => {
+		const expired = database().prepare(`
+			select id from runs
+			where status <> 'running' and coalesce(finished_at, started_at) <= ?
+			order by coalesce(finished_at, started_at) asc
+			limit ?
+		`).all<{ id: string }>(cutoff, budget).map((row) => row.id)
+		if (expired.length === 0) return { deletedRuns: 0, deletedEvents: 0, done: true }
+		const deleteEvents = database().prepare("delete from events where run_id = ?")
+		const deleteRun = database().prepare("delete from runs where id = ?")
+		let deletedEvents = 0
+		let deletedRuns = 0
+		for (const id of expired) {
+			deletedEvents += Number(deleteEvents.run(id).changes)
+			deletedRuns += Number(deleteRun.run(id).changes)
+		}
+		// A short page means the expired set drained within this budget.
+		return { deletedRuns, deletedEvents, done: expired.length < budget }
+	})
 }

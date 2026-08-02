@@ -547,6 +547,67 @@ Deno.test({
 })
 
 Deno.test({
+	name: "runMaintenance reclaims aged runs and events without touching an active run",
+	permissions: { env: true, ffi: true, read: true, write: true },
+	fn: async () => {
+		const {
+			initChatStore,
+			resetChatStoreForTesting,
+			createChatConversation,
+			createChatRun,
+			finishChatRun,
+			recordChatEvent,
+		} = await import("../store/chat.ts")
+		const { Database } = await import("../store/sqlite.ts")
+		const kv = await Deno.openKv(":memory:")
+		setKvForTesting(kv)
+		resetChatStoreForTesting()
+		const dir = await Deno.makeTempDir()
+		const dbPath = `${dir}/chat.sqlite3`
+		await initChatStore({ dbPath, filesDir: `${dir}/files` })
+		const count = (table: string): number => {
+			const side = new Database(dbPath)
+			try {
+				return side.prepare(`select count(*) as n from ${table}`).get<{ n: number }>()?.n ?? -1
+			} finally {
+				side.close()
+			}
+		}
+		try {
+			const conv = createChatConversation({ title: "t", model: "m" })
+			for (let i = 0; i < 3; i++) {
+				const runId = createChatRun(conv.id, "m")
+				recordChatEvent(runId, "assistant_message", { text: `aged ${i}` })
+				finishChatRun(runId, "complete")
+			}
+			const active = createChatConversation({ title: "live", model: "m" })
+			const activeRun = createChatRun(active.id, "m")
+			recordChatEvent(activeRun, "user_message", { text: "in flight" })
+			assertEquals(count("runs"), 4)
+			assertEquals(count("events"), 4)
+
+			// runRetentionMs: 0 makes every finished run eligible; the round loop has
+			// to drain the backlog even though one pass only deletes two.
+			const result = await runMaintenance({
+				retentionDays: 30,
+				orphanMinAgeMs: 0,
+				runRetentionMs: 0,
+				runMaxDeletes: 2,
+			})
+			assertEquals(result.prunedRuns, 3)
+			assertEquals(result.prunedEvents, 3)
+			assertEquals(result.runPruneDone, true)
+			assertEquals(count("runs"), 1)
+			assertEquals(count("events"), 1)
+		} finally {
+			resetChatStoreForTesting()
+			closeKv()
+			await Deno.remove(dir, { recursive: true })
+		}
+	},
+})
+
+Deno.test({
 	name: "runMaintenance keeps going when one reclamation step fails",
 	permissions: { env: true, ffi: true, read: true, write: true },
 	fn: async () => {
@@ -562,6 +623,9 @@ Deno.test({
 			const result = await runMaintenance({ retentionDays: 30, orphanMinAgeMs: 0 })
 			assertLess(0, result.prunedDaily)
 			assertEquals(result.pruneDone, true)
+			// The chat-side sweeps all threw, and stats retention still completed.
+			assertEquals(result.prunedRuns, 0)
+			assertEquals(result.runPruneDone, false)
 		} finally {
 			closeKv()
 		}

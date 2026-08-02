@@ -45,6 +45,33 @@ function readConversationUpdatedAt(dbPath: string, conversationId: string): numb
 	}
 }
 
+/**
+ * Count rows in `table` through a separate connection, so the assertion sees
+ * what is actually committed on disk rather than the store's own view.
+ */
+function countRows(
+	dbPath: string,
+	table: "conversations" | "messages" | "runs" | "events",
+): number {
+	const side = new Database(dbPath)
+	try {
+		return side.prepare(`select count(*) as n from ${table}`).get<{ n: number }>()?.n ?? -1
+	} finally {
+		side.close()
+	}
+}
+
+/** Concatenated event payloads, used to prove message text is really gone. */
+function readEventPayloads(dbPath: string): string {
+	const side = new Database(dbPath)
+	try {
+		return side.prepare("select payload_json from events").all<{ payload_json: string }>()
+			.map((row) => row.payload_json).join("\n")
+	} finally {
+		side.close()
+	}
+}
+
 Deno.test({
 	name: "chat store: conversation and messages round-trip",
 	permissions: { env: true, ffi: true, read: true, write: true },
@@ -909,6 +936,244 @@ Deno.test({
 				})
 			)
 			assertEquals(getChatConversationDetail(conv.id)?.messages.length, 2)
+		} finally {
+			resetChatStoreForTesting()
+			await Deno.remove(dir, { recursive: true })
+		}
+	},
+})
+
+Deno.test({
+	name: "chat store: deleting a conversation destroys its run and event history",
+	permissions: { env: true, ffi: true, read: true, write: true },
+	fn: async () => {
+		const {
+			createChatConversation,
+			deleteChatConversation,
+			finishChatRun,
+			recordChatEvent,
+			resetChatStoreForTesting,
+			startChatTurn,
+		} = await import("./chat.ts")
+		const dir = await freshStore()
+		const dbPath = `${dir}/chat.sqlite3`
+		try {
+			const conv = createChatConversation({ model: "m" })
+			const turn = startChatTurn({
+				conversationId: conv.id,
+				runModel: "m",
+				userContent: [{ type: "text", text: "my private secret" }],
+				userModel: "m",
+				assistantModel: "m",
+			})
+			// The orchestrator persists whole messages as event payloads, so the
+			// conversation text lives in `events` as well as in `messages`.
+			recordChatEvent(turn.runId, "user_message", { text: "my private secret" })
+			recordChatEvent(turn.runId, "assistant_message", { text: "my private answer" })
+			finishChatRun(turn.runId, "complete")
+
+			// A second conversation must be completely unaffected by the delete.
+			const other = createChatConversation({ model: "m" })
+			const otherTurn = startChatTurn({
+				conversationId: other.id,
+				runModel: "m",
+				userContent: [{ type: "text", text: "keep me" }],
+				userModel: "m",
+				assistantModel: "m",
+			})
+			recordChatEvent(otherTurn.runId, "user_message", { text: "keep me" })
+			finishChatRun(otherTurn.runId, "complete")
+
+			assertEquals(countRows(dbPath, "runs"), 2)
+			assertEquals(countRows(dbPath, "events"), 3)
+
+			assertEquals(await deleteChatConversation(conv.id), true)
+
+			// Nothing belonging to the deleted conversation survives anywhere.
+			assertEquals(countRows(dbPath, "conversations"), 1)
+			assertEquals(countRows(dbPath, "messages"), 2)
+			assertEquals(countRows(dbPath, "runs"), 1)
+			assertEquals(countRows(dbPath, "events"), 1)
+			const payloads = readEventPayloads(dbPath)
+			assertEquals(payloads.includes("my private secret"), false)
+			assertEquals(payloads.includes("my private answer"), false)
+			assertEquals(payloads.includes("keep me"), true)
+
+			// And no run is left dangling with a null conversation.
+			const side = new Database(dbPath)
+			try {
+				assertEquals(
+					side.prepare("select count(*) as n from runs where conversation_id is null")
+						.get<{ n: number }>()?.n,
+					0,
+				)
+			} finally {
+				side.close()
+			}
+		} finally {
+			resetChatStoreForTesting()
+			await Deno.remove(dir, { recursive: true })
+		}
+	},
+})
+
+Deno.test({
+	name: "chat store: legacy databases migrate to cascading runs and shed orphaned history",
+	permissions: { env: true, ffi: true, read: true, write: true },
+	fn: async () => {
+		const {
+			createChatConversation,
+			deleteChatConversation,
+			finishChatRun,
+			initChatStore,
+			recordChatEvent,
+			resetChatStoreForTesting,
+			startChatTurn,
+		} = await import("./chat.ts")
+		resetChatStoreForTesting()
+		const dir = await Deno.makeTempDir()
+		const dbPath = `${dir}/chat.sqlite3`
+		// Build the pre-fix schema by hand: runs nulled their conversation on
+		// delete, which is exactly what stranded the history.
+		const legacy = new Database(dbPath)
+		legacy.exec(`
+			create table conversations (
+				id text primary key,
+				title text not null,
+				model text not null,
+				system_prompt text not null default '',
+				mode text not null default 'text',
+				image_model text not null default '',
+				created_at integer not null,
+				updated_at integer not null
+			);
+			create table runs (
+				id text primary key,
+				conversation_id text references conversations(id) on delete set null,
+				status text not null,
+				model text,
+				started_at integer not null,
+				finished_at integer,
+				error text
+			);
+			create table events (
+				id text primary key,
+				run_id text not null references runs(id) on delete cascade,
+				type text not null,
+				payload_json text not null,
+				created_at integer not null
+			);
+			insert into runs (id, conversation_id, status, model, started_at, finished_at)
+				values ('run_orphan', null, 'complete', 'm', 1, 2);
+			insert into events (id, run_id, type, payload_json, created_at)
+				values ('evt_orphan', 'run_orphan', 'user_message', '{"text":"stranded secret"}', 1);
+		`)
+		legacy.close()
+		try {
+			await initChatStore({ dbPath, filesDir: `${dir}/files` })
+
+			// The migration repairs the leak the old schema already produced.
+			assertEquals(countRows(dbPath, "runs"), 0)
+			assertEquals(countRows(dbPath, "events"), 0)
+
+			// And the rebuilt table now cascades, so deletes stay clean.
+			const conv = createChatConversation({ model: "m" })
+			const turn = startChatTurn({
+				conversationId: conv.id,
+				runModel: "m",
+				userContent: [{ type: "text", text: "hello" }],
+				userModel: "m",
+				assistantModel: "m",
+			})
+			recordChatEvent(turn.runId, "user_message", { text: "hello" })
+			finishChatRun(turn.runId, "complete")
+			assertEquals(countRows(dbPath, "runs"), 1)
+			assertEquals(countRows(dbPath, "events"), 1)
+
+			assertEquals(await deleteChatConversation(conv.id), true)
+			assertEquals(countRows(dbPath, "runs"), 0)
+			assertEquals(countRows(dbPath, "events"), 0)
+
+			// The one-active-run guard survives the table rebuild.
+			const guarded = createChatConversation({ model: "m" })
+			const { ChatRunConflictError, createChatRun } = await import("./chat.ts")
+			createChatRun(guarded.id, "m")
+			assertThrows(() => createChatRun(guarded.id, "m"), ChatRunConflictError)
+		} finally {
+			resetChatStoreForTesting()
+			await Deno.remove(dir, { recursive: true })
+		}
+	},
+})
+
+Deno.test({
+	name: "chat store: pruneOldChatRuns is bounded, age-gated, and spares active runs",
+	permissions: { env: true, ffi: true, read: true, write: true },
+	fn: async () => {
+		const {
+			createChatConversation,
+			createChatRun,
+			finishChatRun,
+			pruneOldChatRuns,
+			recordChatEvent,
+			resetChatStoreForTesting,
+		} = await import("./chat.ts")
+		const dir = await freshStore()
+		const dbPath = `${dir}/chat.sqlite3`
+		try {
+			const conv = createChatConversation({ model: "m" })
+			// Three finished runs, one event each.
+			for (let i = 0; i < 3; i++) {
+				const runId = createChatRun(conv.id, "m")
+				recordChatEvent(runId, "assistant_message", { text: `aged ${i}` })
+				finishChatRun(runId, "complete")
+			}
+			// A run that is still generating, plus its event. The sweep must not
+			// touch either, or an in-flight turn loses its history mid-stream.
+			const active = createChatConversation({ model: "m" })
+			const activeRun = createChatRun(active.id, "m")
+			recordChatEvent(activeRun, "user_message", { live: true })
+
+			assertEquals(countRows(dbPath, "runs"), 4)
+			assertEquals(countRows(dbPath, "events"), 4)
+
+			// Age gate: nothing is old enough under the default retention window.
+			const untouched = pruneOldChatRuns()
+			assertEquals(untouched.deletedRuns, 0)
+			assertEquals(untouched.deletedEvents, 0)
+			assertEquals(untouched.done, true)
+			assertEquals(countRows(dbPath, "runs"), 4)
+
+			// Bounded: a budget of 2 leaves the third for the next pass.
+			const first = pruneOldChatRuns({ olderThanMs: 0, maxDeletes: 2 })
+			assertEquals(first.deletedRuns, 2)
+			assertEquals(first.deletedEvents, 2)
+			assertEquals(first.done, false)
+			assertEquals(countRows(dbPath, "runs"), 2)
+			assertEquals(countRows(dbPath, "events"), 2)
+
+			const second = pruneOldChatRuns({ olderThanMs: 0, maxDeletes: 2 })
+			assertEquals(second.deletedRuns, 1)
+			assertEquals(second.deletedEvents, 1)
+			assertEquals(second.done, true)
+
+			// Idempotent, and the active run is still fully intact.
+			const third = pruneOldChatRuns({ olderThanMs: 0, maxDeletes: 2 })
+			assertEquals(third.deletedRuns, 0)
+			assertEquals(third.done, true)
+			assertEquals(countRows(dbPath, "runs"), 1)
+			assertEquals(countRows(dbPath, "events"), 1)
+			assertEquals(readEventPayloads(dbPath).includes(`"live":true`), true)
+
+			const side = new Database(dbPath)
+			try {
+				assertEquals(
+					side.prepare("select status from runs").all<{ status: string }>().map((r) => r.status),
+					["running"],
+				)
+			} finally {
+				side.close()
+			}
 		} finally {
 			resetChatStoreForTesting()
 			await Deno.remove(dir, { recursive: true })

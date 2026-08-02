@@ -7,7 +7,11 @@ import { runChannelCheckin } from "../plugins/registry.ts"
 import { notifyCheckin } from "./notify.ts"
 import { log } from "../util/log.ts"
 import { pruneOldStats } from "../store/stats.ts"
-import { reconcileOrphanAssetFiles, sweepStaleStreamingMessages } from "../store/chat.ts"
+import {
+	pruneOldChatRuns,
+	reconcileOrphanAssetFiles,
+	sweepStaleStreamingMessages,
+} from "../store/chat.ts"
 import {
 	CHECKIN_RETRY_DELAY_MS,
 	CHECKIN_SWEEP_TIMEOUT_MS,
@@ -26,6 +30,14 @@ import {
 
 const TICK_MS = 15_000
 export const CHECKIN_CONCURRENCY = 4
+
+/**
+ * Hard cap on bounded run-prune passes per maintenance sweep. Mirrors the stats
+ * round cap: a backlog is drained over successive sweeps rather than in one
+ * unbounded burst, so reclamation can never hold the chat write lock for long.
+ */
+export const CHAT_RUN_PRUNE_MAX_ROUNDS = 20
+
 let timer: ReturnType<typeof setInterval> | null = null
 let maintenanceTimer: ReturnType<typeof setInterval> | null = null
 
@@ -35,6 +47,12 @@ export interface MaintenanceOptions {
 	maxRounds?: number
 	/** Age gate for orphan asset files; defaults to the store's own gate. */
 	orphanMinAgeMs?: number
+	/** Retention window for finished runs; defaults to the store's own window. */
+	runRetentionMs?: number
+	/** Runs removed per prune pass; defaults to the store's own budget. */
+	runMaxDeletes?: number
+	/** Hard cap on prune passes per maintenance run. */
+	runMaxRounds?: number
 }
 
 export interface MaintenanceResult {
@@ -43,12 +61,15 @@ export interface MaintenanceResult {
 	pruneDone: boolean
 	finalizedStreams: number
 	removedOrphanFiles: number
+	prunedRuns: number
+	prunedEvents: number
+	runPruneDone: boolean
 }
 
 /**
- * One background maintenance pass: reclaim expired stats buckets, durably
- * finalize abandoned `streaming` rows (the read path no longer writes), and
- * delete asset files that have no DB row.
+ * One background maintenance pass: reclaim expired stats buckets, expired chat
+ * runs and their events, durably finalize abandoned `streaming` rows (the read
+ * path no longer writes), and delete asset files that have no DB row.
  *
  * Every step is independently best-effort: a failure is logged and the remaining
  * steps still run, because these are pure reclamation and must never be able to
@@ -60,12 +81,16 @@ export async function runMaintenance(
 	const retentionDays = options.retentionDays ?? STATS_RETENTION_DAYS
 	const maxDeletes = options.maxDeletes ?? STATS_PRUNE_MAX_DELETES
 	const maxRounds = options.maxRounds ?? STATS_PRUNE_MAX_ROUNDS
+	const runMaxRounds = options.runMaxRounds ?? CHAT_RUN_PRUNE_MAX_ROUNDS
 	const result: MaintenanceResult = {
 		prunedDaily: 0,
 		prunedModelDaily: 0,
 		pruneDone: false,
 		finalizedStreams: 0,
 		removedOrphanFiles: 0,
+		prunedRuns: 0,
+		prunedEvents: 0,
+		runPruneDone: false,
 	}
 
 	// Stats retention. One pass is budget-capped, so loop until drained with a
@@ -80,6 +105,24 @@ export async function runMaintenance(
 		}
 	} catch (err) {
 		log.warn("maintenance: stats prune failed", { error: String(err) })
+	}
+
+	// Run/event retention. Same shape as stats: each pass is bounded, so loop
+	// until drained under a round cap. Without this the tables grow forever and
+	// keep full message copies far longer than the operator ever agreed to.
+	try {
+		for (let round = 0; round < runMaxRounds; round++) {
+			const pass = pruneOldChatRuns({
+				olderThanMs: options.runRetentionMs,
+				maxDeletes: options.runMaxDeletes,
+			})
+			result.prunedRuns += pass.deletedRuns
+			result.prunedEvents += pass.deletedEvents
+			result.runPruneDone = pass.done
+			if (pass.done) break
+		}
+	} catch (err) {
+		log.warn("maintenance: chat run prune failed", { error: String(err) })
 	}
 
 	try {
@@ -435,7 +478,10 @@ export function startScheduler(): () => void {
 		maintenanceInflight = true
 		void runMaintenance()
 			.then((r) => {
-				if (r.prunedDaily || r.prunedModelDaily || r.finalizedStreams || r.removedOrphanFiles) {
+				if (
+					r.prunedDaily || r.prunedModelDaily || r.finalizedStreams || r.removedOrphanFiles ||
+					r.prunedRuns || r.prunedEvents
+				) {
 					log.info("maintenance sweep complete", { ...r })
 				}
 			})

@@ -116,6 +116,23 @@ export const MAX_CHAT_ASSET_BYTES = 25 * 1024 * 1024
 export const MAX_CHAT_ASSETS_PER_MESSAGE = 8
 /** Maximum combined attachment bytes accepted in one chat turn. */
 export const MAX_CHAT_TOTAL_ASSET_BYTES = 25 * 1024 * 1024
+/**
+ * Ceiling on the total bytes the chat asset store may hold.
+ *
+ * The per-asset and per-message limits each bound a single request, and the
+ * upload rate limit bounds how fast requests arrive — none of them bounds the
+ * sum. An asset attached to a message is retained indefinitely (only unlinked
+ * ones are reclaimed, and only after a day), so ordinary sustained use grows
+ * without limit until the disk is full. That failure is not confined to chat: the
+ * KV store the whole gateway runs on shares the volume, so the proxy stops
+ * routing because a chat attachment could not be written.
+ *
+ * Generous for the personal deployment this targets — hundreds of screenshots or
+ * dozens of generated images — and small enough to leave room on a modest VPS.
+ * An operator who needs more should raise it deliberately, having thought about
+ * the volume.
+ */
+export const MAX_CHAT_STORED_ASSET_BYTES = 2 * 1024 * 1024 * 1024
 /** Unsent uploads older than this are reclaimed on startup and later uploads. */
 export const CHAT_UNLINKED_ASSET_TTL_MS = 24 * 60 * 60_000
 /**

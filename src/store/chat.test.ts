@@ -1330,3 +1330,54 @@ async function exists(path: string): Promise<boolean> {
 		return false
 	}
 }
+
+Deno.test({
+	name: "chat store: an asset is refused once the store is full",
+	permissions: { env: true, ffi: true, read: true, write: true },
+	fn: async () => {
+		const { createChatAsset, ChatStoreFullError, initChatStore, resetChatStoreForTesting } =
+			await import("./chat.ts")
+		resetChatStoreForTesting()
+		const dir = await Deno.makeTempDir()
+		try {
+			// A ceiling small enough to reach without writing the real one to disk.
+			await initChatStore({
+				dbPath: `${dir}/chat.sqlite3`,
+				filesDir: `${dir}/files`,
+				maxStoredAssetBytes: 20,
+			})
+			const png = (n: number) => {
+				const bytes = new Uint8Array(n)
+				bytes.set([137, 80, 78, 71].slice(0, Math.min(4, n)))
+				return bytes
+			}
+
+			const first = await createChatAsset({ bytes: png(12), mime: "image/png", kind: "image" })
+			assertEquals(first.size, 12)
+			// Fits exactly: the ceiling is a limit, not a threshold to stay under.
+			const second = await createChatAsset({ bytes: png(8), mime: "image/png", kind: "image" })
+			assertEquals(second.size, 8)
+
+			// One more byte has nowhere to go. Refusing is the only safe answer —
+			// evicting an existing attachment to make room would silently destroy
+			// conversation content.
+			await assertRejects(
+				async () => await createChatAsset({ bytes: png(1), mime: "image/png", kind: "image" }),
+				ChatStoreFullError,
+			)
+
+			// And nothing was left behind by the refused write: the file is not created
+			// before the check, so a full store does not accumulate orphans.
+			let files = 0
+			for await (const entry of Deno.readDir(`${dir}/files`)) {
+				if (entry.isDirectory) {
+					for await (const _ of Deno.readDir(`${dir}/files/${entry.name}`)) files++
+				} else files++
+			}
+			assertEquals(files, 2)
+		} finally {
+			resetChatStoreForTesting()
+			await Deno.remove(dir, { recursive: true })
+		}
+	},
+})

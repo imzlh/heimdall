@@ -2,6 +2,7 @@ import { Hono } from "hono"
 import type { Context } from "hono"
 import {
 	ChatRunConflictError,
+	ChatStoreFullError,
 	createChatAsset,
 	createChatConversation,
 	deleteChatConversation,
@@ -304,6 +305,15 @@ export function createChatApi(): Hono {
 	app.onError((err) => {
 		if (err instanceof BodyTooLargeError) return jsonError(err.message, 413)
 		if (err instanceof ChatRequestError) return jsonError(err.message)
+		if (err instanceof ChatStoreFullError) {
+			// 507 rather than 413: the request is not too large, the server has nowhere
+			// to put it. That distinction is what tells the operator to free space or
+			// raise the ceiling instead of shrinking the image and trying again.
+			return new Response(
+				JSON.stringify({ error: { message: err.message, type: "insufficient_storage" } }),
+				{ status: 507, headers: { "content-type": "application/json" } },
+			)
+		}
 		if (err instanceof ChatRunConflictError) {
 			return new Response(
 				JSON.stringify({ error: { message: err.message, type: "conflict_error" } }),

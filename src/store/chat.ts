@@ -1,5 +1,10 @@
 import { newId } from "../util/id.ts"
-import { CHAT_UNLINKED_ASSET_TTL_MS, MAX_CHAT_ASSET_BYTES } from "../config/constants.ts"
+import {
+	CHAT_UNLINKED_ASSET_TTL_MS,
+	MAX_CHAT_ASSET_BYTES,
+	MAX_CHAT_STORED_ASSET_BYTES,
+} from "../config/constants.ts"
+import { log } from "../util/log.ts"
 import { Database } from "./sqlite.ts"
 import type {
 	ChatAsset,
@@ -15,11 +20,21 @@ import type {
 let db: Database | null = null
 let filesRoot = ""
 let transactionDepth = 0
+/** Resolved at init so a test can lower it; defaults to the configured ceiling. */
+let storedBytesCeiling = MAX_CHAT_STORED_ASSET_BYTES
 
 export class ChatRunConflictError extends Error {
 	constructor(readonly conversationId: string) {
 		super("conversation already has an active generation")
 		this.name = "ChatRunConflictError"
+	}
+}
+
+/** Raised when storing an asset would take the asset store past its ceiling. */
+export class ChatStoreFullError extends Error {
+	constructor(readonly storedBytes: number, readonly limitBytes: number) {
+		super(`chat asset store is full (${storedBytes} of ${limitBytes} bytes used)`)
+		this.name = "ChatStoreFullError"
 	}
 }
 
@@ -68,6 +83,11 @@ export interface ChatPagination {
 export interface InitChatStoreOptions {
 	dbPath: string
 	filesDir: string
+	/**
+	 * Ceiling on total stored asset bytes. Overridable so a test can reach the
+	 * limit without writing the whole ceiling to disk.
+	 */
+	maxStoredAssetBytes?: number
 }
 
 async function ensureParent(path: string): Promise<void> {
@@ -80,6 +100,7 @@ export async function initChatStore(opts: InitChatStoreOptions): Promise<void> {
 	await ensureParent(opts.dbPath)
 	await Deno.mkdir(opts.filesDir, { recursive: true })
 	filesRoot = opts.filesDir
+	storedBytesCeiling = opts.maxStoredAssetBytes ?? MAX_CHAT_STORED_ASSET_BYTES
 	// node:sqlite returns safe-range integers as numbers, preserving ms epoch timestamps.
 	db = new Database(opts.dbPath)
 	db.exec("pragma journal_mode = WAL")
@@ -266,6 +287,7 @@ function ensureRunsCascadeOnConversationDelete(): void {
 }
 
 export function resetChatStoreForTesting(): void {
+	storedBytesCeiling = MAX_CHAT_STORED_ASSET_BYTES
 	closeChatStore()
 	filesRoot = ""
 }
@@ -946,6 +968,22 @@ function extensionFor(mime: string, name: string): string {
 	return `.${allowed[0]}`
 }
 
+/**
+ * Bytes currently held by the asset store.
+ *
+ * Summed from the metadata rather than walked on disk: the row set is the
+ * authority for what is retained, the sum is a single indexed aggregate, and it
+ * runs on the upload path where a directory walk over thousands of files would be
+ * felt. Files present without a row are reclaimed by orphan reconciliation, so
+ * the two converge.
+ */
+function storedAssetBytes(): number {
+	const row = database().prepare("select coalesce(sum(size), 0) as total from assets").get<
+		{ total: number }
+	>()
+	return row?.total ?? 0
+}
+
 export async function createChatAsset(input: {
 	bytes: Uint8Array
 	mime: string
@@ -956,6 +994,25 @@ export async function createChatAsset(input: {
 }): Promise<ChatAsset> {
 	if (input.bytes.byteLength > MAX_CHAT_ASSET_BYTES) {
 		throw new Error(`asset exceeds ${MAX_CHAT_ASSET_BYTES} bytes`)
+	}
+	// Per-asset and per-message limits bound one request; neither bounds the total.
+	// Rate limiting bounds the RATE of uploads, not the sum of them, and an asset
+	// attached to a message is never reclaimed by age — only unlinked ones are, and
+	// only after a day. So without a ceiling here, ordinary sustained use fills the
+	// disk, and a full disk takes down the KV store the whole gateway runs on: the
+	// proxy stops routing because a chat attachment could not be written.
+	//
+	// Refusing the write is the only safe response. Evicting somebody's attachment
+	// to make room for a new one would silently destroy conversation content, so
+	// the operator is told to raise the ceiling or delete conversations instead.
+	const storedBytes = storedAssetBytes()
+	if (storedBytes + input.bytes.byteLength > storedBytesCeiling) {
+		log.warn("chat asset store is full; refusing the write", {
+			storedBytes,
+			limitBytes: storedBytesCeiling,
+			incomingBytes: input.bytes.byteLength,
+		})
+		throw new ChatStoreFullError(storedBytes, storedBytesCeiling)
 	}
 	// Digested in place. Copying the bytes into a standalone ArrayBuffer first
 	// duplicated the whole asset (up to MAX_CHAT_ASSET_BYTES) purely in order to

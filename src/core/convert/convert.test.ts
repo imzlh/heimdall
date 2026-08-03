@@ -1,4 +1,4 @@
-import { assertEquals } from "@std/assert"
+import { assertEquals, assertThrows } from "@std/assert"
 import type { AntRequest, AntResponse, OAIChatRequest, OAIChatResponse } from "./types.ts"
 import {
 	anthropicRequestToOpenAI,
@@ -37,6 +37,55 @@ Deno.test("anthropic->openai: image block becomes image_url data URL", () => {
 	const out = anthropicRequestToOpenAI(req)
 	const parts = out.messages[0].content as unknown as Array<Record<string, unknown>>
 	assertEquals(parts[1], { type: "image_url", image_url: { url: "data:image/png;base64,AAAA" } })
+})
+
+Deno.test("openai->anthropic: a usable image_url survives in both source shapes", () => {
+	const req = (url: string): OAIChatRequest => ({
+		model: "m",
+		messages: [{
+			role: "user",
+			content: [{ type: "image_url", image_url: { url } }] as never,
+		}],
+	})
+	const base64 = openAIRequestToAnthropic(req("data:image/png;base64,AAAA"))
+	assertEquals((base64.messages[0].content as unknown as Array<Record<string, unknown>>)[0], {
+		type: "image",
+		source: { type: "base64", media_type: "image/png", data: "AAAA" },
+	})
+	const remote = openAIRequestToAnthropic(req("https://example.com/cat.png"))
+	assertEquals((remote.messages[0].content as unknown as Array<Record<string, unknown>>)[0], {
+		type: "image",
+		source: { type: "url", url: "https://example.com/cat.png" },
+	})
+})
+
+Deno.test("openai->anthropic: an unusable image_url is rejected, not forwarded", () => {
+	for (
+		const url of [
+			"data:image/png;base64", // no comma, so no payload at all
+			"data:image/png,AAAA", // not declared base64
+			"not-a-url-at-all",
+			"ftp://example.com/cat.png",
+			"",
+		]
+	) {
+		// Passing these through as a remote `url` source makes the upstream fetch
+		// something that cannot exist and report a network problem, sending the
+		// caller to debug the wrong layer entirely.
+		assertThrows(
+			() =>
+				openAIRequestToAnthropic({
+					model: "m",
+					messages: [{
+						role: "user",
+						content: [{ type: "image_url", image_url: { url } }] as never,
+					}],
+				}),
+			Error,
+			undefined,
+			`expected a rejection for ${JSON.stringify(url)}`,
+		)
+	}
 })
 
 Deno.test("anthropic->openai: tool_use becomes tool_calls, tool_result becomes tool message", () => {

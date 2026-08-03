@@ -121,9 +121,38 @@ export function antImageSourceToUrl(source: AntImageSource): string {
 	return source.type === "base64" ? `data:${source.media_type};base64,${source.data}` : source.url
 }
 
+/**
+ * Map an OpenAI `image_url` value onto an Anthropic image source.
+ *
+ * A `data:` URL that does not parse is rejected rather than passed along as a
+ * remote `url` source. Forwarding it makes the upstream fetch a location that
+ * cannot exist and answer with something unrelated to the real problem — one
+ * relay replied "image download failed" for a truncated base64 payload — so the
+ * caller is told to look at the network instead of at their malformed URL. The
+ * same applies to a string that is no kind of URL at all.
+ */
 export function urlToAntImageSource(url: string): AntImageSource {
-	const parsed = parseDataUrl(url)
-	return parsed ? { type: "base64", ...parsed } : { type: "url", url }
+	const trimmed = url.trim()
+	if (trimmed.toLowerCase().startsWith("data:")) {
+		const parsed = parseDataUrl(trimmed)
+		if (!parsed) {
+			throw new Error(
+				"image_url is a malformed data URL (expected data:<mime>;base64,<data>)",
+			)
+		}
+		return { type: "base64", ...parsed }
+	}
+	// Anthropic dereferences a `url` source itself, so it has to be one.
+	let scheme: string
+	try {
+		scheme = new URL(trimmed).protocol
+	} catch {
+		throw new Error("image_url is neither a data URL nor an absolute http(s) URL")
+	}
+	if (scheme !== "http:" && scheme !== "https:") {
+		throw new Error(`image_url scheme ${scheme} is not supported for images`)
+	}
+	return { type: "url", url: trimmed }
 }
 
 // ── text extraction ────────────────────────────────────────────────────────

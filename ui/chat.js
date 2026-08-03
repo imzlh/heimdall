@@ -1630,18 +1630,48 @@ function renderMessage(msg) {
 }
 
 /**
- * Allow only same-origin-safe URLs. Protocol-relative (`//evil.com`) and
- * backslash variants (`/\evil.com`) are rejected because browsers resolve them
- * to a foreign origin.
+ * Normalize a URL for inspection.
+ *
+ * Control characters and whitespace are stripped because they can hide a scheme
+ * (`java\tscript:`), and backslashes are folded to forward slashes because
+ * browsers resolve `/\evil.com` to a foreign origin.
  */
-function isSafeUrl(value, allowDataImage = false) {
-	// Strip control characters/whitespace that can hide a scheme ("java\tscript:").
-	const url = String(value ?? "").replace(/[\u0000-\u0020\u007f]/g, "").replace(/\\/g, "/")
+function normalizeUrlForCheck(value) {
+	return String(value ?? "").replace(/[\u0000-\u0020\u007f]/g, "").replace(/\\/g, "/")
+}
+
+/**
+ * A URL safe to FETCH automatically, for an `src` position.
+ *
+ * Restricted to this origin. Message content is untrusted — a model can be
+ * steered by anything in its context, and an upstream is not trusted either — so
+ * an off-origin `src` is a GET the browser makes the moment the message renders,
+ * with no click and nothing on screen to show it happened. That is enough to
+ * carry the conversation out in a query string and to report the reader's
+ * address. The gateway only ever references its own assets, so nothing legitimate
+ * needs another host.
+ */
+function isSafeFetchUrl(value, allowDataImage = false) {
+	const url = normalizeUrlForCheck(value)
 	if (!url || url.startsWith("//")) return false
-	if (/^https?:\/\//i.test(url)) return true
 	if (url.startsWith("/") || url.startsWith("#") || url.startsWith("?")) return true
 	if (allowDataImage && /^data:image\/(png|jpeg|jpg|webp|gif);base64,/i.test(url)) return true
 	return false
+}
+
+/**
+ * A URL safe to LINK to, for an `href` position.
+ *
+ * Absolute http(s) is allowed here and not for `src`, because a link is inert
+ * until someone clicks it and citing a source is ordinary model behaviour. Every
+ * such link is given `target="_blank"` with `rel="noopener noreferrer"` below, so
+ * following one hands the target neither the opener nor the referrer.
+ */
+function isSafeLinkUrl(value) {
+	const url = normalizeUrlForCheck(value)
+	if (!url || url.startsWith("//")) return false
+	if (/^https?:\/\//i.test(url)) return true
+	return url.startsWith("/") || url.startsWith("#") || url.startsWith("?")
 }
 
 function sanitizeHtml(html) {
@@ -1698,9 +1728,9 @@ function sanitizeHtml(html) {
 			if (!attrs.has(attr.name) || attr.name.startsWith("on")) el.removeAttribute(attr.name)
 		}
 		const href = el.getAttribute("href")
-		if (href && !isSafeUrl(href)) el.removeAttribute("href")
+		if (href && !isSafeLinkUrl(href)) el.removeAttribute("href")
 		const src = el.getAttribute("src")
-		if (src && !isSafeUrl(src, true)) el.removeAttribute("src")
+		if (src && !isSafeFetchUrl(src, true)) el.removeAttribute("src")
 		// A new-tab link must never hand window.opener to the target document.
 		if (el.tagName === "A" && el.hasAttribute("target")) {
 			el.setAttribute("target", "_blank")

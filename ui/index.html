@@ -7,9 +7,8 @@
     <title>Heimdall</title>
     <link rel="stylesheet" href="/ui/style.css">
     <link rel="stylesheet" href="/ui/refresh.css">
-    <script>
-        document.documentElement.setAttribute('data-theme', localStorage.getItem('hm_theme') || 'dark');
-    </script>
+    <script src="/ui/theme.js"></script>
+
     <script defer src="https://cdn.jsdelivr.net/npm/lucide@0.468.0/dist/umd/lucide.min.js"></script>
     <script defer src="https://cdn.jsdelivr.net/npm/alpinejs@3/dist/cdn.min.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.min.js"></script>
@@ -48,10 +47,36 @@
     </nav>
 
     <main class="main">
+        <!--
+            Failed reads. Whatever those sections still render is the previous
+            successful response, so this is the difference between a stale
+            dashboard and a stale dashboard the operator can tell is stale.
+        -->
+        <div class="load-errors" x-show="loadErrorList.length > 0" role="alert" aria-live="polite">
+            <template x-for="failure in loadErrorList" :key="`load-error-${failure.key}`">
+                <div class="load-error">
+                    <i data-lucide="alert-triangle" aria-hidden="true"></i>
+                    <div class="load-error-body">
+                        <strong x-text="failure.message"></strong>
+                        <span class="load-error-note">当前页面显示的是上次成功获取的数据，可能已不是最新状态。</span>
+                    </div>
+                    <button type="button" class="btn outline" x-show="failure.retryable"
+                        @click="retry(failure.key)" :aria-label="`重试${failure.action ?? ''}`">
+                        <i data-lucide="rotate-cw" aria-hidden="true"></i>
+                        重试
+                    </button>
+                </div>
+            </template>
+        </div>
+
         <!-- ── Dashboard ── -->
         <div x-show="page === 'dashboard'" role="region" aria-labelledby="dashboard-title">
             <h2 id="dashboard-title">渠道总览</h2>
             <div class="overview-meta" x-show="stats">
+                <span class="overview-chip warn" x-show="hasLoadError('stats')">
+                    <i data-lucide="alert-triangle" aria-hidden="true"></i>
+                    <span>数据可能已过期</span>
+                </span>
                 <span class="overview-chip">
                     <strong x-text="stats?.channels?.enabled ?? 0"></strong>
                     <span x-text="`启用渠道 / ${stats?.channels?.total ?? 0}`"></span>
@@ -381,7 +406,12 @@
                     <option value="openai+claude-compatible">OpenAI + Claude 兼容</option>
                 </select>
             </div>
-            <div class="channel-toolbar-meta" x-text="`显示 ${visibleChannels.length} / ${channels.length} 个渠道`">
+            <div class="channel-toolbar-meta">
+                <span x-text="`显示 ${visibleChannels.length} / ${channels.length} 个渠道`"></span>
+                <span class="stale-marker" x-show="hasLoadError('channels')">
+                    <i data-lucide="alert-triangle" aria-hidden="true"></i>
+                    <span>上次刷新失败，列表与状态可能已过期</span>
+                </span>
             </div>
             <div class="table-wrap desktop-only">
                 <table class="table" aria-label="渠道列表">
@@ -667,13 +697,20 @@
                     </div>
                     <div class="key-reveal" x-show="freshProxyKey" role="status" aria-live="polite">
                         <div>
-                            <strong x-text="proxyKeyWasRegenerated ? '这是新生成的完整 Key，仅本次显示' : '这是当前完整 Key，仅本次显示'"></strong>
-                            <p>刷新页面或重新进入后将恢复为掩码显示。</p>
+                            <strong
+                                x-text="proxyKeyWasRegenerated ? '这是新生成的完整 Key，仅本次显示' : '这是当前完整 Key，仅本次显示'"></strong>
+                            <p x-text="`${proxyKeyHideIn} 秒后自动恢复掩码；离开“设置”页或刷新页面也会立即恢复。`"></p>
                         </div>
-                        <button type="button" class="btn outline" @click="copyFreshProxyKey()">
-                            <i data-lucide="copy" aria-hidden="true"></i>
-                            复制 Key
-                        </button>
+                        <div class="key-reveal-actions">
+                            <button type="button" class="btn outline" @click="copyFreshProxyKey()">
+                                <i data-lucide="copy" aria-hidden="true"></i>
+                                复制 Key
+                            </button>
+                            <button type="button" class="btn outline" @click="hideProxyKey()">
+                                <i data-lucide="eye-off" aria-hidden="true"></i>
+                                隐藏
+                            </button>
+                        </div>
                     </div>
                 </fieldset>
 
@@ -767,7 +804,7 @@
     <!-- ── Channel Modal ── -->
     <div class="modal-overlay" x-show="modal.open" @click.self="requestCloseModal()"
         @keydown.escape.window="modal.open && requestCloseModal()">
-        <div class="modal" x-show="modal.open" x-ref="channelModal" role="dialog" aria-modal="true"
+        <div class="modal channel-modal" x-show="modal.open" x-ref="channelModal" role="dialog" aria-modal="true"
             aria-labelledby="channel-modal-title"
             @keydown.tab="trapModalFocus($event)"
             x-effect="modal.open && focusModal()">
@@ -864,7 +901,7 @@
                     </div>
                 </div>
 
-                <div x-show="modal.tab === 'manual'">
+                <div class="channel-manual-panel" x-show="modal.tab === 'manual'">
                     <div class="form-row">
                         <label for="channel-name">名称 *</label>
                         <input type="text" id="channel-name" x-model="modal.data.name" required aria-required="true"
@@ -1070,7 +1107,8 @@
                             </div>
                         </div>
                     </div>
-                        <div class="form-row  inline">
+                </div>
+                        <div class="form-row inline">
                             <label for="channel-priority">优先级</label>
                             <input type="number" id="channel-priority" x-model.number="modal.data.priority" min="1"
                                 max="999" step="1" inputmode="numeric">
@@ -1144,7 +1182,7 @@
                             </div>
                         </template>
 
-                        <div class="form-row">
+                        <div class="form-row form-row-block">
                             <label for="channel-notes">备注</label>
                             <textarea id="channel-notes" x-model="modal.data.notes" placeholder="可选说明"
                                 rows="3"></textarea>
@@ -1161,7 +1199,6 @@
                                 取消
                             </button>
                         </div>
-                    </div>
                 </div>
             </form>
         </div>

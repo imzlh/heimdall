@@ -34,6 +34,50 @@ body {
     transition: background 0.35s ease, color 0.35s ease;
 }
 
+/* 渠道表单字段较多，使用通用 660px 弹窗会让映射编辑器和操作项相互挤压。
+   专用宽度仍受视口限制，小屏规则在文件末尾收回单列。 */
+.modal-overlay .channel-modal {
+    width: min(960px, 100%);
+    max-width: 960px;
+}
+
+.channel-manual-panel {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 20px 24px;
+    min-width: 0;
+}
+
+.channel-manual-panel > .form-row {
+    min-width: 0;
+    margin: 0;
+}
+
+.channel-manual-panel > .form-row-block,
+.channel-manual-panel > .form-row-hint,
+.channel-manual-panel > .plugin-fields,
+.channel-manual-panel > .modal-actions {
+    grid-column: 1 / -1;
+}
+
+.channel-manual-panel > .form-row.inline > input,
+.channel-manual-panel > .form-row.inline > select {
+    width: min(100%, 260px);
+    max-width: none;
+}
+
+.channel-manual-panel .mapping-editor,
+.channel-manual-panel .plugin-fields,
+.channel-manual-panel .manual-models-editor {
+    box-sizing: border-box;
+    width: 100%;
+    min-width: 0;
+}
+
+.channel-manual-panel .mapping-toolbar > .flex-box {
+    align-items: flex-start;
+}
+
 .main {
     max-width: 1200px;
     margin: 0 auto;
@@ -708,6 +752,10 @@ a.nav-btn {
     flex-wrap: wrap;
 }
 .channel-toolbar-meta {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    flex-wrap: wrap;
     color: var(--text-muted);
     font-size: 12.5px;
     margin-bottom: 16px;
@@ -804,6 +852,82 @@ a.nav-btn {
     height: 100%;
     background: linear-gradient(90deg, var(--accent), var(--ok));
     border-radius: inherit;
+}
+
+/* Reveal panel actions: 复制 and 隐藏 sit together opposite the copy text. */
+.key-reveal-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex: none;
+    flex-wrap: wrap;
+}
+
+/* ── Failed Reads ────────────────────────────────────────────────────────── */
+
+/*
+ * A section whose refresh failed keeps rendering its last successful response.
+ * These are what distinguish that from live data, so they are deliberately
+ * loud: the banner sits above the page content on every tab, and the inline
+ * marker rides next to the numbers themselves.
+ */
+.load-errors {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    margin-bottom: 20px;
+}
+.load-error {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    padding: 14px 16px;
+    border: 1px solid rgba(245, 158, 11, 0.35);
+    border-radius: var(--radius);
+    background: rgba(245, 158, 11, 0.08);
+}
+.load-error > svg {
+    flex: none;
+    width: 20px;
+    height: 20px;
+    color: var(--warn);
+}
+.load-error-body {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    min-width: 0;
+    flex: 1;
+}
+.load-error-body strong {
+    color: var(--text);
+    font-size: 13.5px;
+    font-weight: 600;
+    overflow-wrap: anywhere;
+}
+.load-error-note {
+    color: var(--text-secondary);
+    font-size: 12.5px;
+}
+.load-error .btn {
+    flex: none;
+}
+
+.stale-marker {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    color: var(--warn);
+}
+.stale-marker svg {
+    width: 14px;
+    height: 14px;
+}
+
+.overview-chip.warn svg {
+    width: 14px;
+    height: 14px;
+    color: var(--warn);
 }
 
 /* ── Badges ──────────────────────────────────────────────────────────────── */
@@ -921,6 +1045,20 @@ a.nav-btn {
 /* ── Responsive Mobile Overrides ────────────────────────────────────────── */
 
 @media (max-width: 900px) {
+    .channel-manual-panel {
+        grid-template-columns: 1fr;
+    }
+    .channel-manual-panel > * {
+        grid-column: 1;
+    }
+    .channel-manual-panel .mapping-toolbar > .flex-box {
+        align-items: stretch;
+        flex-direction: column;
+    }
+    .channel-manual-panel .mapping-toolbar-actions {
+        justify-content: flex-start;
+    }
+
     .nav {
         height: auto;
         min-height: 60px;
@@ -974,9 +1112,50 @@ a.nav-btn {
     .table-wrap .table {
         min-width: 720px;
     }
+
+    /* 窄屏下横排会把错误文案压成一列窄字，改为纵向堆叠并让“重试”占满宽度 */
+    .load-error {
+        align-items: flex-start;
+        flex-wrap: wrap;
+    }
+    .load-error .btn {
+        width: 100%;
+    }
+
+    /* 显示 Key 面板带“复制”和“隐藏”两个按钮，窄屏改为文案在上、按钮在下 */
+    .key-reveal {
+        flex-direction: column;
+        align-items: stretch;
+    }
+    .key-reveal-actions .btn {
+        flex: 1;
+    }
 }
 
 @media (max-width: 720px) {
+    .channel-manual-panel {
+        gap: 18px;
+    }
+    .channel-manual-panel > .form-row.inline {
+        gap: 12px;
+    }
+    .channel-manual-panel > .form-row.inline > input,
+    .channel-manual-panel > .form-row.inline > select {
+        width: min(68%, 320px);
+    }
+    .channel-manual-panel .mapping-editor {
+        padding: 16px;
+    }
+    .channel-manual-panel .mapping-toolbar-actions {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        width: 100%;
+    }
+    .channel-manual-panel .mapping-toolbar-actions .btn {
+        min-width: 0;
+        width: 100%;
+    }
+
     .mobile-only {
         display: block !important;
     }

@@ -99,6 +99,15 @@ function buildChannelBody(data, mappingRows) {
     // `version` is the KV version this form was populated from. The API refuses an
     // update without it, so a save built from a stale read is rejected instead of
     // silently reverting whatever another admin changed in the meantime.
+    //
+    // An empty `apiKey` is sent as `undefined` (omitted) because the field only
+    // ever holds a mask for a stored credential, never the credential itself:
+    // submitting the empty string would ask the server to overwrite a real key
+    // with nothing every time an admin saves an unrelated field. Omission means
+    // "keep the stored key", which is what makes the mask safe. The consequence
+    // is that emptying the field cannot revoke anything, so the form refuses that
+    // save outright (see `collectChannelIssues`) rather than reporting a success
+    // that leaves the credential in place.
     return { version:data.version, name:(data.name??"").trim(), notes:(data.notes??"").trim(), enabled:data.enabled, priority:data.priority, apiKey:(data.apiKey??"").trim()||undefined, compat:Object.keys(compat).length?compat:undefined, modelMap:mappingRowsToObject(mappingRows), cooldownMs, treat401AsCooldown:data.treat401AsCooldown, pluginId:data.pluginId||"", pluginExtra:data.pluginExtra??{}, checkinEnabled:data.checkinEnabled };
 }
 async function runIndependentLoads(loads) {
@@ -117,6 +126,51 @@ function pluginFieldInputType(f) {
     if (!f || f.type === 'select' || f.type === 'boolean') return "";
     return f.type === 'password' ? 'password' : (f.type === 'number' ? 'number' : 'text');
 }
+/**
+ * How long a revealed proxy key stays on screen.
+ *
+ * The reveal exists so the key can be copied, which takes seconds. It is also
+ * substituted into the client-config snippets on the Dashboard, so a key left
+ * revealed is a live credential sitting on a tab the operator may screen-share
+ * without ever going back to Settings. Long enough to copy, short enough that
+ * walking away does not leave it exposed.
+ */
+const PROXY_KEY_REVEAL_MS = 60_000;
+
+/**
+ * Client-facing model ids the gateway currently serves, across every channel.
+ *
+ * The `source` side of a model mapping is what a client puts in its request, so
+ * the useful suggestions there are the ids already addressable somewhere in the
+ * fleet — a mapping is usually added to give an id an operator's clients already
+ * send a home on one more channel. That set is the union, per channel, of the
+ * models it advertises (probed capabilities, or a manual list where one is
+ * configured) and the aliases its own `modelMap` defines, since an alias is
+ * itself a requestable id.
+ *
+ * Deliberately not reachability-filtered the way the server's catalog is: this
+ * is an editing aid, and hiding the id of a channel that is merely in cooldown
+ * would make the suggestion list flicker with upstream health.
+ */
+function collectAggregateModels(channels) {
+    const models = new Set();
+    for (const channel of channels ?? []) {
+        const caps = channel?.capabilities;
+        const advertised = [
+            ...(caps?.openai?.models ?? []),
+            ...(caps?.anthropic?.models ?? []),
+            ...(channel?.manualModels ?? []),
+        ];
+        for (const model of advertised) {
+            if (typeof model === "string" && model.trim()) models.add(model.trim());
+        }
+        for (const alias of Object.keys(channel?.modelMap ?? {})) {
+            if (alias.trim()) models.add(alias.trim());
+        }
+    }
+    return [...models].sort();
+}
+
 // deno-lint-ignore-file no-unused-vars
 function app() {
     return {
@@ -143,7 +197,9 @@ function app() {
         checkinLoading: {},
         checkinLogLines: [],
         toast: { show: false, msg: "", type: "info" },
-        modal: newChannelModal(),
+        // Closed placeholder; every open path rebuilds it from the loaded
+        // channels, which is where the model suggestions come from.
+        modal: newChannelModal([]),
         channelQuery: "",
         channelStatusFilter: "all",
         channelTypeFilter: "all",
@@ -154,6 +210,10 @@ function app() {
             proxyKeyRegenerating: false,
             proxyKeyRevealing: false,
             proxyKeyWasRegenerated: false,
+            // Seconds left before the revealed key is re-masked; drives the
+            // countdown in the reveal panel so the promise the panel makes is
+            // visible rather than a surprise.
+            proxyKeyHideIn: 0,
 
 		logsLoading: false,
 		logsClearing: false,
@@ -161,7 +221,6 @@ function app() {
         trendChart: null,
         highlightedChannelId: "",
         adminToken: "",
-        openActionMenuId: null,
 		channelActionLoading: {},
 
 		// Per-section in-flight flags so one slow call never locks the page.
@@ -179,6 +238,7 @@ function app() {
 		_toastTimer: 0,
 		_toastLast: { msg: "", at: 0 },
 		_statsTimer: 0,
+		_proxyKeyTimer: 0,
 		_cleanups: [],
 
         // ── Init ──────────────────────────────────────────────────────────────────
@@ -218,6 +278,7 @@ function app() {
             this._cleanups.push(() => window.removeEventListener("storage", onStorage));
 
             this.persistPreferencesOnChange();
+            this.hideProxyKeyOnPageChange();
             this.registerShortcuts();
             this.startStatsPolling();
 
@@ -255,6 +316,7 @@ function app() {
         /** Tear down timers and listeners (call on page unload / teardown). */
         destroy() {
             this.stopStatsPolling();
+            this.clearProxyKeyTimer();
             for (const cleanup of this._cleanups.splice(0)) {
                 try {
                     cleanup();
@@ -319,6 +381,22 @@ function app() {
             });
         },
 
+        /**
+         * Re-mask the proxy key as soon as the operator leaves Settings.
+         *
+         * The revealed key is also substituted into the Dashboard's client-config
+         * snippets, so it would otherwise follow the operator onto a tab they
+         * open precisely in order to show someone else. Watching `page` catches
+         * every route out — nav button, `setPage`, restored preference — instead
+         * of only the ones a handler happens to know about.
+         */
+        hideProxyKeyOnPageChange() {
+            if (typeof this.$watch !== "function") return;
+            this.$watch("page", () => {
+                if (this.page !== "settings" && this.freshProxyKey) this.hideProxyKey();
+            });
+        },
+
         // ── Polling lifecycle ─────────────────────────────────────────────────────
 
         /**
@@ -330,11 +408,11 @@ function app() {
             this.stopStatsPolling();
             this._statsTimer = setInterval(() => {
                 if (document.hidden) return;
-                this.refreshStats();
+                this.refreshStats(true);
             }, 30_000);
             const onVisibility = () => {
                 if (document.hidden) return;
-                this.refreshStats();
+                this.refreshStats(true);
             };
             document.addEventListener("visibilitychange", onVisibility);
             this._cleanups.push(() =>
@@ -389,28 +467,25 @@ function app() {
             await this.refreshStats();
         },
 
-        /** Retry whichever read previously failed for `key`. */
+        /**
+         * Retry whichever read previously failed for `key`.
+         *
+         * Bound directly to a button in the error banner, so every path must
+         * settle on its own: `loadChannels` and `loadSettings` reject to signal
+         * failure to their callers, and an unhandled rejection from a click
+         * handler surfaces only in the console where no operator will see it.
+         * Each load already reports its own failure and re-arms `loadErrors`.
+         */
         retry(key) {
-            if (key === "channels") return this.loadChannels().catch(() => {});
+            const swallow = () => {};
+            if (key === "channels") return this.loadChannels().catch(swallow);
             if (key === "stats") return this.refreshStats();
             if (key === "logs") return this.loadLogs();
             if (key === "recent") return this.loadRecentRequests();
             if (key === "settings") {
                 return this.loadSettings().catch((e) => this.reportError(e, "加载设置"));
             }
-            return this.refreshCurrentPage();
-        },
-
-        /** Retry whichever read previously failed for `key`. */
-        retry(key) {
-            if (key === "channels") return this.loadChannels();
-            if (key === "stats") return this.refreshStats();
-            if (key === "logs") return this.loadLogs();
-            if (key === "recent") return this.loadRecentRequests();
-            if (key === "settings") {
-                return this.loadSettings().catch((e) => this.reportError(e, "加载设置"));
-            }
-            return this.refreshCurrentPage();
+            return Promise.resolve(this.refreshCurrentPage()).catch(swallow);
         },
 
         /** Record a failure so the view can show a retry affordance. */
@@ -423,6 +498,10 @@ function app() {
                     action,
                 },
             };
+            // The banner's rows are created by `x-for`, so their icons did not
+            // exist for the pass that ran at init. Without this the warning
+            // renders as an empty gap where the alert glyph belongs.
+            this.$nextTick(() => globalThis.lucide?.createIcons());
         },
 
         clearLoadError(key) {
@@ -430,6 +509,27 @@ function app() {
             const next = { ...this.loadErrors };
             delete next[key];
             this.loadErrors = next;
+        },
+
+        /**
+         * Current failures as a list the markup can iterate, newest key order
+         * aside. Alpine cannot destructure `Object.entries` reliably in `x-for`,
+         * so the key travels inside each entry.
+         */
+        get loadErrorList() {
+            return Object.keys(this.loadErrors).map((key) => ({
+                key,
+                ...this.loadErrors[key],
+            }));
+        },
+
+        /**
+         * Whether `key`'s last read failed, i.e. whether whatever is rendered
+         * from it is left over from an earlier success. Drives the inline stale
+         * markers: the data stays visible, but never unqualified.
+         */
+        hasLoadError(key) {
+            return Boolean(this.loadErrors[key]);
         },
 
         applyTheme() {
@@ -485,6 +585,13 @@ function app() {
                 this.$nextTick(() => globalThis.lucide?.createIcons());
             } catch (e) {
                 if (gen !== this._gen.channels) return;
+                // The rows already rendered stay: a channel list wiped on a
+                // transient failure loses the operator's place mid-incident, and
+                // the ids they were about to act on. What must not happen is
+                // those rows reading as the live fleet — health indicators from
+                // the last good read would show dead channels as available — so
+                // this failure is surfaced as a banner plus a marker on the list
+                // itself.
                 this.setLoadError("channels", e, "加载渠道");
                 this.reportError(e, "加载渠道");
                 throw e;
@@ -529,7 +636,16 @@ function app() {
                 if (gen === this._gen.stats) this.statsLoading = false;
             }
         },
-        async refreshStats() {
+        /**
+         * Re-read the Dashboard's stats.
+         *
+         * `polled` marks the 30s timer and the visibility-change refresh. Those
+         * repeat on their own, so once a failure is already on screen as a
+         * banner, another toast every 30 seconds adds nothing and buries
+         * whatever the operator is actually doing. A refresh the operator asked
+         * for always answers.
+         */
+        async refreshStats(polled = false) {
             if (this.refreshingStats) return;
             this.refreshingStats = true;
             const gen = ++this._gen.stats;
@@ -547,8 +663,14 @@ function app() {
                 this.$nextTick(() => this.renderTrendChart());
             } catch (e) {
                 if (gen !== this._gen.stats) return;
+                const alreadyReported = polled && this.hasLoadError("stats");
+                // The numbers on screen are now the previous read's. They stay,
+                // because blanking the Dashboard destroys the last known state an
+                // operator diagnosing an outage still wants — but the banner and
+                // the inline marker this sets are what stop them being read as
+                // current.
                 this.setLoadError("stats", e, "刷新统计");
-                this.reportError(e, "刷新统计");
+                if (!alreadyReported) this.reportError(e, "刷新统计");
             } finally {
                 this.refreshingStats = false;
             }
@@ -610,7 +732,7 @@ function app() {
         openNew() {
             if (!this.confirmDiscardOpenModal()) return;
             this.modal = {
-                ...newChannelModal(),
+                ...newChannelModal(this.channels),
                 open: true,
             };
             this.captureModalSnapshot();
@@ -619,7 +741,7 @@ function app() {
         openQuickImport() {
             if (!this.confirmDiscardOpenModal()) return;
             this.modal = {
-                ...newChannelModal(),
+                ...newChannelModal(this.channels),
                 open: true,
                 tab: "import",
             };
@@ -644,7 +766,7 @@ function app() {
                 ...(caps?.anthropic?.models ?? []),
             ];
             this.modal = {
-                ...newChannelModal(),
+                ...newChannelModal(this.channels),
                 open: true,
                 isNew: false,
                 data,
@@ -667,6 +789,12 @@ function app() {
             const { jumpBack = false } = options;
 
             const currentApiKey = this.modal.data.apiKey ?? "";
+            // Whether a credential is stored is a fact about the record being
+            // edited, not about the template supplying the other fields. Letting
+            // the template's mask through would make an empty field on a
+            // key-less channel look like a cleared credential, and hide a real
+            // stored key on a channel the template happens not to have one for.
+            const currentApiKeyMasked = this.modal.data.apiKeyMasked;
             const currentId = this.modal.data.id;
             // The template's own KV version must not ride along: it identifies the
             // template record, and submitting it would either be rejected or, worse,
@@ -689,6 +817,7 @@ function app() {
                         : `${data.cooldownMinutes}m`)
                     : "");
             data.apiKey = currentApiKey;
+            data.apiKeyMasked = currentApiKeyMasked;
             data.id = currentId;
             data.version = currentVersion;
             data.createdAt = currentCreatedAt;
@@ -921,6 +1050,19 @@ function app() {
         },
 
         /**
+         * Whether the record behind this form already holds a credential.
+         *
+         * The API reports a stored key only as `apiKeyMasked`, which is present
+         * exactly when `channel.apiKey` is non-empty, so the mask doubles as the
+         * "a credential exists upstream of this form" flag. It travels with the
+         * record and not with the form's contents: the field can be emptied, but
+         * that does not change what KV holds.
+         */
+        modalStoresApiKey() {
+            return Boolean(this.modal.data?.apiKeyMasked);
+        },
+
+        /**
          * Client-side pre-flight for the channel form. Returns a list of
          * `{ field, message }` so the caller can report the first problem and
          * focus the offending control — cheaper and clearer than a 400 round trip.
@@ -954,7 +1096,20 @@ function app() {
                 }
             }
 
-            if (this.modalRequiresApiKey() && !String(data.apiKey ?? "").trim()) {
+            // Two different problems share this field, so they get two different
+            // messages. An empty field on a channel that already stores a key is
+            // not a revocation: the request omits the key, the server keeps the
+            // stored one, and a plain success toast would tell an operator
+            // clearing a leaked credential that it is gone while it is still in
+            // KV and still being used to sign upstream calls. Name the actions
+            // that do remove it instead of accepting a save that changes nothing.
+            const apiKeyBlank = !String(data.apiKey ?? "").trim();
+            if (apiKeyBlank && this.modalStoresApiKey()) {
+                issues.push({
+                    field: "apiKey",
+                    message: "清空 API Key 不会删除已保存的凭据：请填入新 Key 覆盖，或停用/删除该渠道",
+                });
+            } else if (apiKeyBlank && this.modalRequiresApiKey()) {
                 issues.push({ field: "apiKey", message: "该渠道的鉴权方式需要填写 API Key" });
             }
 
@@ -1355,6 +1510,41 @@ function app() {
 			return issues;
 		},
 
+		/**
+		 * Start (or restart) the countdown that re-masks the revealed key.
+		 *
+		 * One interval drives both the visible countdown and the hide, so the
+		 * number on screen cannot disagree with when the key actually disappears.
+		 */
+		armProxyKeyHide() {
+			this.clearProxyKeyTimer();
+			this.proxyKeyHideIn = Math.round(PROXY_KEY_REVEAL_MS / 1000);
+			this._proxyKeyTimer = setInterval(() => {
+				this.proxyKeyHideIn -= 1;
+				if (this.proxyKeyHideIn <= 0) this.hideProxyKey();
+			}, 1000);
+		},
+
+		clearProxyKeyTimer() {
+			if (!this._proxyKeyTimer) return;
+			clearInterval(this._proxyKeyTimer);
+			this._proxyKeyTimer = 0;
+		},
+
+		/**
+		 * Drop the plaintext key from state.
+		 *
+		 * This is what returns the field and every Dashboard config snippet to a
+		 * placeholder, so it runs on the timeout, on leaving the Settings page,
+		 * and on an explicit "隐藏".
+		 */
+		hideProxyKey() {
+			this.clearProxyKeyTimer();
+			this.proxyKeyHideIn = 0;
+			this.freshProxyKey = "";
+			this.proxyKeyWasRegenerated = false;
+		},
+
 		async revealKey() {
 			if (this.settingsSaving || this.proxyKeyRevealing || this.proxyKeyRegenerating) return;
 			this.proxyKeyRevealing = true;
@@ -1362,6 +1552,7 @@ function app() {
 				const resp = await api("/settings/proxy-key");
 				this.freshProxyKey = resp.proxyApiKey;
 				this.proxyKeyWasRegenerated = false;
+				this.armProxyKeyHide();
 			} catch (e) {
 				this.reportError(e, "显示代理 Key");
 			} finally {
@@ -1377,6 +1568,9 @@ function app() {
 				const resp = await api("/settings/proxy-key/regenerate", { method: "POST" });
 				this.freshProxyKey = resp.proxyApiKey;
 				this.proxyKeyWasRegenerated = true;
+				// A regenerated key is re-masked on the same schedule; it stays
+				// retrievable through 显示, so hiding it loses nothing.
+				this.armProxyKeyHide();
 				this.settings = flattenSettings(resp.settings ?? this.settings);
 				this.showToast("代理 Key 已重新生成，请立即复制并更新客户端配置", "ok");
 			} catch (e) {
@@ -1983,7 +2177,14 @@ function newChannelData() {
     };
 }
 
-function newChannelModal() {
+/**
+ * Fresh modal state. `channels` supplies the aggregate model suggestions, and is
+ * a parameter rather than a later assignment so every entry point into the form
+ * gets them — the combo panel for 请求模型 renders only when the list is
+ * non-empty, so a caller that forgot to fill it in would silently produce a
+ * dead autocomplete.
+ */
+function newChannelModal(channels) {
     return {
         open: false,
         isNew: true,
@@ -1996,7 +2197,7 @@ function newChannelModal() {
         data: newChannelData(),
         mappingRows: [],
         upstreamModels: [],
-        aggregateModels: [],
+        aggregateModels: collectAggregateModels(channels),
         fetchingModelSuggestions: false,
         saving: false,
         modelSuggestionsLoaded: false,

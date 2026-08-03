@@ -98,6 +98,109 @@ async function modelsRouteBody(): Promise<{
 }
 
 Deno.test({
+	name: "chat models route excludes a model the upstream declares image-only",
+	permissions: { env: true, read: true, write: true },
+	fn: async () => {
+		const { closeKv, setKvForTesting } = await import("../store/kv.ts")
+		const { upsertChannel } = await import("../store/channels.ts")
+		const { setCapabilities } = await import("../store/capabilities.ts")
+		const { invalidateModelCatalog } = await import("../core/models/discovery.ts")
+		const kv = await Deno.openKv(":memory:")
+		setKvForTesting(kv)
+		try {
+			await upsertChannel({
+				id: "both",
+				name: "both",
+				enabled: true,
+				priority: 0,
+				apiKey: "sk-test",
+				compat: { openai: { baseUrl: "https://both.example" } },
+				createdAt: "",
+				updatedAt: "",
+			})
+			await setCapabilities("both", {
+				probedAt: 0,
+				openai: {
+					reachable: true,
+					endpoints: { models: true, chat: true, images: true },
+					models: ["chatty", "painter", "undeclared"],
+					modelModalities: {
+						chatty: { output: ["text"] },
+						painter: { output: ["image"] },
+					},
+				},
+			})
+			invalidateModelCatalog()
+			const res = await createChatApi().request("/models")
+			assertEquals(res.status, 200)
+			const body = await res.json() as {
+				data: Array<{ id: string }>
+				imageModels: string[]
+			}
+			// A dedicated generator answers "model is not found" for a completion, so
+			// offering it as a chat model is an offer that cannot be taken. The model
+			// the upstream said nothing about stays available: absence of modality
+			// data is not a denial.
+			assertEquals(body.data.map((entry) => entry.id), ["chatty", "undeclared"])
+			// `painter` is selectable for what it can actually do. `undeclared`
+			// appears in both lists, which is the honest answer when the upstream
+			// described neither capability: the channel exposes image generation, so
+			// the model defers to that rather than being ruled out by silence.
+			assertEquals(body.imageModels, ["painter", "undeclared"])
+		} finally {
+			invalidateModelCatalog()
+			closeKv()
+		}
+	},
+})
+
+Deno.test({
+	name: "chat routes are metered, with a tighter budget for uploads",
+	permissions: { env: true, read: true, write: true },
+	fn: async () => {
+		const { resetRateLimits } = await import("../util/ratelimit.ts")
+		const { CHAT_RATE_LIMIT_PER_MIN, CHAT_UPLOAD_RATE_LIMIT_PER_MIN } = await import(
+			"../config/constants.ts"
+		)
+		// The upload budget has to be the smaller of the two or it would never be
+		// the binding constraint and the disk-write path would go unbounded.
+		assertEquals(CHAT_UPLOAD_RATE_LIMIT_PER_MIN < CHAT_RATE_LIMIT_PER_MIN, true)
+		await withChatStore(async (app) => {
+			resetRateLimits()
+			try {
+				// Uploads exhaust their own bucket first, while the general chat
+				// allowance is still far from spent.
+				let limited = 0
+				for (let i = 0; i < CHAT_UPLOAD_RATE_LIMIT_PER_MIN + 3; i++) {
+					const res = await upload(app, "a.png", "image/png", PNG_BYTES)
+					if (res.status === 429) limited++
+					else await res.body?.cancel()
+				}
+				assertEquals(limited, 3)
+				// A read is not an upload, so it draws only on the general budget and
+				// still succeeds: a burst of attachments must not lock the page.
+				const read = await app.request("/conversations")
+				assertEquals(read.status, 200)
+				await read.body?.cancel()
+
+				// Spending the general budget then closes everything, including reads.
+				resetRateLimits()
+				for (let i = 0; i < CHAT_RATE_LIMIT_PER_MIN; i++) {
+					const res = await app.request("/conversations")
+					await res.body?.cancel()
+				}
+				const exhausted = await app.request("/conversations")
+				assertEquals(exhausted.status, 429)
+				const body = await exhausted.json()
+				assertEquals(body.error.type, "rate_limit_error")
+			} finally {
+				resetRateLimits()
+			}
+		})
+	},
+})
+
+Deno.test({
 	name: "chat models route keeps the OpenAI listing shape byte-for-byte",
 	permissions: { env: true, read: true, write: true },
 	fn: async () => {

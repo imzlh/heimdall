@@ -1,4 +1,5 @@
 import { Hono } from "hono"
+import type { Context } from "hono"
 import {
 	ChatRunConflictError,
 	createChatAsset,
@@ -17,12 +18,16 @@ import { sendChatMessage } from "../chat/orchestrator.ts"
 import type { ChatServerEvent } from "../types/chat.ts"
 import { getModelCatalog, toOpenAIModelList } from "../core/models/discovery.ts"
 import {
+	CHAT_RATE_LIMIT_PER_MIN,
+	CHAT_UPLOAD_RATE_LIMIT_PER_MIN,
 	MAX_CHAT_ASSET_BYTES,
 	MAX_CHAT_JSON_REQUEST_BYTES,
 	MAX_CHAT_UPLOAD_REQUEST_BYTES,
 } from "../config/constants.ts"
 import { BodyTooLargeError, readRequestBody } from "../util/http.ts"
 import { ChatWsSession } from "./chat-ws-session.ts"
+import { checkRateLimit } from "../util/ratelimit.ts"
+import { chatKey, chatUploadKey, peerAddress, peerScope } from "./peer-scope.ts"
 
 interface ForkChatRequest {
 	messageId: string
@@ -289,6 +294,11 @@ async function uploadAsset(req: Request) {
 	return Response.json({ asset })
 }
 
+/** 429 in the same envelope shape every other chat error uses. */
+function rateLimited(c: Context): Response {
+	return c.json({ error: { message: "rate limit exceeded", type: "rate_limit_error" } }, 429)
+}
+
 export function createChatApi(): Hono {
 	const app = new Hono()
 	app.onError((err) => {
@@ -308,16 +318,31 @@ export function createChatApi(): Hono {
 				error: { message: "cross-origin chat request rejected", type: "auth_error" },
 			}, 403)
 		}
+		// Meter once, here, ahead of every route below including the WebSocket
+		// upgrade. This surface has no gateway-level authentication by design — its
+		// access control is a deployment concern — so metering is the only thing
+		// bounding a caller that gets past that boundary, whether hostile or merely
+		// a runaway script. An upload draws from a second, much tighter bucket
+		// because it is the one request that writes to disk without an upper bound
+		// on how often.
+		const scope = peerScope(peerAddress(c))
+		if (!checkRateLimit(chatKey(scope), CHAT_RATE_LIMIT_PER_MIN)) return rateLimited(c)
+		if (c.req.method === "POST" && c.req.path.replace(/\/+$/, "").endsWith("/assets")) {
+			if (!checkRateLimit(chatUploadKey(scope), CHAT_UPLOAD_RATE_LIMIT_PER_MIN)) {
+				return rateLimited(c)
+			}
+		}
 		await next()
 	})
 
 	app.get("/models", async (c) => {
-		const { public: models, images } = await getModelCatalog()
-		// Additive on purpose: `data` keeps the exact OpenAI listing shape this
-		// page and any other reader already parse, and the capability lists sit
-		// alongside it. Narrowing `data` to image models instead would silently
-		// empty the chat picker for every consumer that has not been updated.
-		return c.json({ ...toOpenAIModelList(models), imageModels: images })
+		const { chat, images } = await getModelCatalog()
+		// `data` carries the models this page can hold a conversation with, which is
+		// a narrower question than `/v1/models` answers: a dedicated image generator
+		// is addressable by an API client but cannot be chatted with, and offering
+		// it here is an offer that cannot be taken. `imageModels` is additive so the
+		// listing shape every reader already parses is unchanged.
+		return c.json({ ...toOpenAIModelList(chat), imageModels: images })
 	})
 
 	app.get("/conversations", (c) =>

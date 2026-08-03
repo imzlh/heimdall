@@ -118,6 +118,30 @@ export const MAX_CHAT_ASSETS_PER_MESSAGE = 8
 export const MAX_CHAT_TOTAL_ASSET_BYTES = 25 * 1024 * 1024
 /** Unsent uploads older than this are reclaimed on startup and later uploads. */
 export const CHAT_UNLINKED_ASSET_TTL_MS = 24 * 60 * 60_000
+/**
+ * Requests per minute allowed on the chat surface, per peer address.
+ *
+ * A fixed value rather than a stored setting: this is the only metering on a
+ * surface whose access control lives outside the gateway, so it must not depend
+ * on a control-plane read that can be slow or fail. Sized for a browser, which
+ * makes many small requests while opening a conversation and rendering its
+ * attachments — the intent is to bound a runaway script, not to ration a person.
+ *
+ * Metered on its own bucket so the chat page and API clients cannot starve each
+ * other.
+ */
+export const CHAT_RATE_LIMIT_PER_MIN = 240
+/**
+ * Uploads per minute allowed on the chat surface, per peer address.
+ *
+ * Drawn in addition to the general chat budget. An upload is the only chat
+ * request that writes an unbounded amount to disk, so spending the general
+ * allowance on 25 MiB bodies has to be ruled out separately: at the chat limit
+ * alone a caller could write several gigabytes a minute. This still admits a
+ * full `MAX_CHAT_ASSETS_PER_MESSAGE` attachment set several times over per
+ * minute, which is well beyond what composing a message requires.
+ */
+export const CHAT_UPLOAD_RATE_LIMIT_PER_MIN = 30
 
 // ---------------------------------------------------------------------------
 // Background maintenance (retention / reconciliation)

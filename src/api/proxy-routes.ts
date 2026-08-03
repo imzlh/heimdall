@@ -1,6 +1,4 @@
 import { Hono } from "hono"
-import type { Context } from "hono"
-import { getConnInfo } from "hono/deno"
 import { ENDPOINT_PROTOCOL, isModelListing } from "../types/protocol.ts"
 import {
 	getPublicModels,
@@ -11,6 +9,7 @@ import { parseEndpoint, parseInbound } from "../proxy/request.ts"
 import { forwardInference } from "../proxy/forward.ts"
 import { getSettings } from "../store/settings.ts"
 import { checkRateLimit } from "../util/ratelimit.ts"
+import { authFailureKey, peerAddress, peerScope, servedKey } from "./peer-scope.ts"
 import { extractClientKey, timingSafeEqual } from "../util/auth.ts"
 import { forwardV1ChatMessage } from "../chat/orchestrator.ts"
 import { BodyReadTimeoutError, BodyTooLargeError, readRequestBody } from "../util/http.ts"
@@ -90,71 +89,6 @@ export async function withProxyControlPlaneDeadline<T>(
 		if (timer) clearTimeout(timer)
 		if (abort) signal?.removeEventListener("abort", abort)
 	}
-}
-
-function peerAddress(c: Context): string | undefined {
-	try {
-		return getConnInfo(c).remote.address
-	} catch {
-		return undefined
-	}
-}
-
-/**
- * Rate-limit scope for an inbound request.
- *
- * The scope is the **real transport peer address** and nothing else. It must not
- * include anything the client chooses, which rules out the presented credential:
- *
- *   - With no proxy key configured, nothing validates the credential, so it is
- *     just an attacker-supplied string. Mixing it into the key lets a caller
- *     mint a fresh budget per request by rotating `Authorization` / `x-api-key`,
- *     which removes the limit entirely rather than raising it.
- *   - With a proxy key configured, every authenticated caller presents the same
- *     value, so it is a constant and distinguishes nobody.
- *
- * `proxyApiKey` is a single shared secret (see `Settings`), so there is no set of
- * distinct valid keys to separate here. Were per-tenant credentials introduced,
- * the right scope would add the *validated* key's identity — never the presented
- * bytes — so tenants get independent budgets while an unauthenticated caller
- * still cannot manufacture scopes.
- *
- * Forwarded headers (`X-Forwarded-For`, `X-Real-IP`) are deliberately ignored:
- * they are client-settable and rotating them is the same bypass in another
- * costume. Trusting them requires knowing which hop is trustworthy, which this
- * layer cannot determine.
- *
- * Tradeoff, accepted knowingly: callers sharing one egress address (NAT, a
- * corporate proxy) share one bucket, so a busy neighbour can consume the budget.
- * The alternative is strictly worse — subdividing on a client-controlled value
- * means anyone can opt out of limiting, which leaves no protection for anyone.
- * Operators fronting many users behind one address should raise
- * `rateLimitPerMin` accordingly; genuine per-user isolation needs per-user
- * credentials, which this settings model does not yet have.
- *
- * When the peer address is unavailable the scope collapses to one shared bucket
- * rather than falling back to the credential. That is deliberately fail-closed:
- * a degraded lookup must not become the bypass.
- */
-function peerScope(peer: string | undefined): string {
-	const address = peer?.trim()
-	return address ? `ip:${address}` : "ip:unknown"
-}
-
-/**
- * Bucket for requests that are served (or at least authenticated).
- *
- * Kept separate from the credential-guessing bucket so a burst of rejected
- * guesses from one address cannot consume the budget a legitimate caller at the
- * same address needs.
- */
-function servedKey(scope: string): string {
-	return `served|${scope}`
-}
-
-/** Bucket for rejected credentials, so guessing is metered rather than free. */
-function authFailureKey(scope: string): string {
-	return `auth|${scope}`
 }
 
 /**

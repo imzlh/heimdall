@@ -277,6 +277,24 @@ const catalog = new TtlCache<ModelCatalog>(
 	PROXY_CONTROL_PLANE_TIMEOUT_MS,
 )
 
+/**
+ * Memoized membership set for a catalog snapshot.
+ *
+ * Held against the snapshot object rather than rebuilt per call: the caller is a
+ * per-request path, and rebuilding a set of every configured model on each
+ * request would make a bounded check cost more than the work it protects. The
+ * entry dies with the snapshot when the TTL expires, so it cannot go stale.
+ */
+const knownModels = new WeakMap<ModelCatalog, Set<string>>()
+
+function knownSet(snapshot: ModelCatalog): Set<string> {
+	const cached = knownModels.get(snapshot)
+	if (cached) return cached
+	const set = new Set(snapshot.admin)
+	knownModels.set(snapshot, set)
+	return set
+}
+
 export function getModelCatalog(): Promise<ModelCatalog> {
 	return catalog.get()
 }
@@ -287,6 +305,19 @@ export async function getPublicModels(): Promise<string[]> {
 
 export async function getAdminModels(): Promise<string[]> {
 	return (await catalog.get()).admin
+}
+
+/**
+ * Is this model id one some channel is configured to serve?
+ *
+ * Answered against the admin list rather than the public one so a model whose
+ * channel is disabled or currently unreachable still counts as configured. The
+ * question being asked is "did an operator put this here", not "can it be served
+ * right now".
+ */
+export async function isConfiguredModel(model: string): Promise<boolean> {
+	const snapshot = await catalog.get()
+	return knownSet(snapshot).has(model)
 }
 
 /**

@@ -2,6 +2,7 @@ import type { StatsCounters } from "../types/stats.ts"
 import { emptyCounters } from "../types/stats.ts"
 import { getKv, KV_KEYS } from "./kv.ts"
 import { lastNDates, todayISO } from "../util/time.ts"
+import { log } from "../util/log.ts"
 
 /**
  * Aggregated request statistics, persisted in Deno KV as plain counter records
@@ -260,15 +261,40 @@ export async function getRangeTotals(n: number): Promise<StatsCounters> {
 	return rows.reduce((acc, r) => applyDelta(acc, r.counters), emptyCounters())
 }
 
+/**
+ * Ceiling on per-model rows a single date read will materialize.
+ *
+ * Cardinality here is bounded by what an operator configured, so this is not the
+ * primary defence — it is the backstop for the day that assumption stops holding.
+ * The read materializes and sorts every row, so an unbounded prefix turns one
+ * dashboard poll into a multi-megabyte response and a sort over it. Far above any
+ * plausible configured-model count, so reaching it means something is wrong
+ * rather than that an operator has been busy.
+ */
+export const MAX_MODEL_STAT_ROWS = 5_000
+
 /** Per-model counters for a given date. */
 export async function getModelStatsForDate(
 	date: string = todayISO(),
 ): Promise<Array<{ model: string; counters: StatsCounters }>> {
 	const out: Array<{ model: string; counters: StatsCounters }> = []
+	let truncated = false
 	const iter = getKv().list<StatsCounters>({ prefix: KV_KEYS.modelDailyPrefix(date) })
 	for await (const entry of iter) {
+		if (out.length >= MAX_MODEL_STAT_ROWS) {
+			truncated = true
+			break
+		}
 		const model = String(entry.key[entry.key.length - 1])
 		out.push({ model, counters: entry.value })
+	}
+	if (truncated) {
+		// Worth an operator's attention: the per-model breakdown is now incomplete,
+		// and the cause is upstream of this read.
+		log.warn("per-model stats truncated: more distinct models than the read ceiling", {
+			date,
+			ceiling: MAX_MODEL_STAT_ROWS,
+		})
 	}
 	out.sort((a, b) => b.counters.requests - a.counters.requests)
 	return out

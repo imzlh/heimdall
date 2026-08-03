@@ -33,6 +33,63 @@ function baseOutcome(
 	}
 }
 
+Deno.test({
+	name: "per-model stats are keyed only by configured models",
+	permissions: { env: true, read: true, write: true },
+	fn: async () => {
+		const kv = await freshKv()
+		const { upsertChannel } = await import("../store/channels.ts")
+		const { setCapabilities } = await import("../store/capabilities.ts")
+		const { invalidateModelCatalog } = await import("../core/models/discovery.ts")
+		const { getModelStatsForDate } = await import("../store/stats.ts")
+		const { drainStatsSinkForTesting } = await import("./stats-hooks.ts")
+		try {
+			await upsertChannel({
+				id: "ch",
+				name: "ch",
+				enabled: true,
+				priority: 0,
+				apiKey: "sk-test",
+				compat: { openai: { baseUrl: "https://ch.example" } },
+				createdAt: "",
+				updatedAt: "",
+			})
+			await setCapabilities("ch", {
+				probedAt: 0,
+				openai: {
+					reachable: true,
+					endpoints: { models: true, chat: true },
+					models: ["real-model"],
+				},
+			})
+			invalidateModelCatalog()
+
+			await recordInferenceStart("real-model")
+			// A caller can send any string it likes, and it is counted before routing
+			// decides nothing can serve it. Each distinct one used to mint its own
+			// durable bucket, so a client rotating random ids grew the key space at its
+			// full request rate and the admin stats read had to materialize all of it.
+			for (let i = 0; i < 50; i++) await recordInferenceStart(`junk-${i}`)
+			await drainStatsSinkForTesting()
+
+			const rows = await getModelStatsForDate()
+			const buckets = rows.map((row) => row.model).sort()
+			assertEquals(buckets, ["(unrecognized)", "real-model"])
+			// The configured model keeps its own exact count.
+			assertEquals(rows.find((row) => row.model === "real-model")?.counters.requests, 1)
+			// The unroutable ones are counted, just not individually: a spike here is
+			// itself the signal that clients are asking for models this gateway lacks.
+			assertEquals(rows.find((row) => row.model === "(unrecognized)")?.counters.requests, 50)
+			// The daily total stays exact either way, which is what the dashboard's
+			// headline number reads.
+			assertEquals((await getDailyStats()).counters.requests, 51)
+		} finally {
+			invalidateModelCatalog()
+			kv.close()
+		}
+	},
+})
+
 Deno.test("resultStatDelta: success includes token usage", () => {
 	const delta = resultStatDelta(baseOutcome({
 		status: 200,

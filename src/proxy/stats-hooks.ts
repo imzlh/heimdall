@@ -4,6 +4,43 @@ import { drainPendingStats, recordStat } from "../store/stats.ts"
 import { recordRequest } from "../services/logger.ts"
 import { log } from "../util/log.ts"
 import { normalizeModelId } from "../core/models/normalize.ts"
+import { isConfiguredModel } from "../core/models/discovery.ts"
+
+/**
+ * Bucket for a model no channel is configured to serve.
+ *
+ * Per-model stats are keyed by the id the CLIENT asked for, and a request is
+ * counted before routing decides whether anything can serve it. Without this,
+ * every distinct unroutable string became its own durable KV bucket: a caller
+ * sending a fresh random model id per request mints buckets at its full request
+ * rate, and since retention only reclaims buckets older than the window, the
+ * day's accumulation is unreclaimable for the whole retention period. The admin
+ * stats read lists that prefix and sorts it, so the dashboard degrades and then
+ * stops rendering while the request path keeps working — which reads as a UI bug
+ * and sends an operator looking in the wrong place.
+ *
+ * Folding them into one bucket keeps the daily request total exact and turns the
+ * cardinality attack into a single counter that is itself useful: a spike here
+ * means clients are asking for models this gateway does not have.
+ */
+export const UNRECOGNIZED_MODEL_BUCKET = "(unrecognized)"
+
+/**
+ * Which per-model bucket a client-supplied id may write to.
+ *
+ * A catalog read failure resolves to the shared bucket rather than trusting the
+ * id: losing the per-model breakdown for one request is a smaller loss than
+ * letting an unbounded key space through during a control-plane outage.
+ */
+async function statsBucket(model: string): Promise<string> {
+	const normalized = normalizeModelId(model)
+	if (!normalized) return UNRECOGNIZED_MODEL_BUCKET
+	try {
+		return await isConfiguredModel(normalized) ? normalized : UNRECOGNIZED_MODEL_BUCKET
+	} catch {
+		return UNRECOGNIZED_MODEL_BUCKET
+	}
+}
 
 const STATS_WRITE_CONCURRENCY = 4
 /** Includes writes already running, so permanently stalled KV calls stay bounded. */
@@ -220,7 +257,7 @@ export function resultStatDelta(outcome: ForwardOutcome): StatDelta {
 
 /** Increment the daily/per-model `requests` counter (call once per attempt). */
 export async function recordInferenceStart(model: string): Promise<void> {
-	await statsSink.enqueue(model, { requests: 1 })
+	await statsSink.enqueue(await statsBucket(model), { requests: 1 })
 }
 
 /**
@@ -241,7 +278,9 @@ export async function recordInferenceGatewayFailure(
 	},
 ): Promise<void> {
 	if (ctx.skip) return
-	const pendingStat = statsSink.enqueue(model, { failures: 1 }).catch(() => {})
+	const pendingStat = statsBucket(model)
+		.then((bucket) => statsSink.enqueue(bucket, { failures: 1 }))
+		.catch(() => {})
 	if (ctx.consoleLog !== false) {
 		proxyConsoleLog(ctx.method, ctx.path, ctx.status, {
 			model,
@@ -268,7 +307,8 @@ export function createForwardStatsHooks(ctx: InferenceStatsContext): ForwardHook
 			if (ctx.resultRecorded) ctx.resultRecorded.value = true
 			const delta = resultStatDelta(o)
 			if (Object.keys(delta).length > 0) {
-				statsSink.enqueue(o.requestedModel || ctx.requestedModel, delta)
+				statsBucket(o.requestedModel || ctx.requestedModel)
+					.then((bucket) => statsSink.enqueue(bucket, delta))
 					.catch((err) => log.warn("stat record (result) failed", { error: String(err) }))
 			}
 			const dur = Date.now() - ctx.started

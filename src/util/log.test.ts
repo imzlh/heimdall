@@ -538,3 +538,19 @@ Deno.test("redactText and boundText expose the log's masking to other channels",
 	assertEquals(masked.includes("sk-abcdef0123456789"), false)
 	assertEquals(boundText("anything", 0), "")
 })
+
+Deno.test("redactValues ignores a secret too short to match usefully", () => {
+	// Substring replacement of a one- or two-character credential blanks most of
+	// the line, leaving a log that explains nothing about the failure it exists to
+	// record. Such a value is not protectable this way; the key-name patterns still
+	// cover it wherever it appears labelled.
+	const line = "upstream returned 502 after 3 attempts on channel a"
+	assertEquals(redactValues(line, ["a"]), line)
+	assertEquals(redactValues(line, ["502"]), line)
+	// A credential of real length is still masked everywhere it appears.
+	const withSecret = "auth failed for s3cr3t-value and retried with s3cr3t-value"
+	assertEquals(
+		redactValues(withSecret, ["s3cr3t-value"]),
+		"auth failed for [redacted] and retried with [redacted]",
+	)
+})

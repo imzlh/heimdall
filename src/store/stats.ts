@@ -49,6 +49,24 @@ export interface DatedCounters {
 const MAX_STAT_ATTEMPTS = 16
 
 /**
+ * Distinct models one batch may carry.
+ *
+ * `commitBatch` issues one CAS check per model plus one for the day bucket, and
+ * Deno KV rejects an atomic operation above 100 checks. That rejection is thrown
+ * BY `commit()` rather than returned as a failed commit, so it escapes the retry
+ * loop and discards the whole merged batch — silently losing every increment in
+ * it, daily and per-model together.
+ *
+ * Chunking the commit would avoid the throw but give up the property the whole
+ * design exists for: the day bucket and its per-model buckets move in one
+ * transaction, so the daily total can never disagree with the sum of its models.
+ * Bounding the batch keeps that intact, and the drain loop already commits
+ * batches back to back, so a burst spanning more models than this simply costs
+ * one more commit.
+ */
+const MAX_MODELS_PER_BATCH = 99
+
+/**
  * Pending increments for one date, waiting to be folded into a single commit.
  *
  * Concurrent requests used to race each other with independent
@@ -211,6 +229,17 @@ export async function recordStat(
 	delta: StatDelta,
 	date: string = todayISO(),
 ): Promise<void> {
+	// A model this batch has no room for waits for the batch to commit and joins
+	// the next one. Draining is started first so the wait cannot deadlock on a
+	// batch nobody is committing, and the loop re-reads because several callers
+	// can be released together.
+	while (model) {
+		const batch = batchFor(date)
+		if (batch.models.has(model) || batch.models.size < MAX_MODELS_PER_BATCH) break
+		const settled = batch.settled
+		startDraining(date)
+		await settled.catch(() => {})
+	}
 	const batch = batchFor(date)
 	mergeInto(batch.daily, delta)
 	if (model) {
@@ -374,9 +403,9 @@ async function pruneRange(
  * the total is capped by `maxDeletes` so one pass cannot monopolize KV. When
  * `done` is false there is more to reclaim — call again.
  *
- * NOT WIRED UP YET: nothing schedules this. `src/services/scheduler.ts` has to
- * invoke it (e.g. once per day, looping while `!done`) for retention to take
- * effect.
+ * `runMaintenance` drives it on the maintenance timer, looping while `!done` up
+ * to its own per-pass round cap, so a large backlog drains across several passes
+ * rather than holding KV for one long one.
  */
 export async function pruneOldStats(
 	retentionDays: number,

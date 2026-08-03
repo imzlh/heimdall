@@ -235,10 +235,22 @@ export function redactText(value: string): string {
  * value with no key name in front of it defeats every pattern above but not
  * this. Callers that hold a channel's credentials should apply both.
  */
+/**
+ * Shortest configured value worth substring-matching.
+ *
+ * Exact-value redaction replaces every occurrence of a secret, so a very short
+ * one matches constantly: a single-character credential would blank most of the
+ * line, and a two-character one would pepper ordinary prose with masks — leaving
+ * a log that reveals nothing about the failure it was written to explain. A
+ * credential that short is not protectable by substring matching anyway, and the
+ * pattern rules still cover it wherever it appears with a key name.
+ */
+const MIN_REDACTABLE_SECRET_CHARS = 6
+
 export function redactValues(value: string, secrets: Iterable<string>): string {
 	let out = value
 	for (const secret of secrets) {
-		if (secret) out = out.split(secret).join(LOG_REDACTED)
+		if (secret.length >= MIN_REDACTABLE_SECRET_CHARS) out = out.split(secret).join(LOG_REDACTED)
 	}
 	return out
 }

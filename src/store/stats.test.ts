@@ -298,3 +298,23 @@ Deno.test("pruneOldStats: concurrent passes stay consistent", async () => {
 	assertEquals(await countPrefix(["stats", "model_daily"]), 4)
 	await kv.close()
 })
+
+Deno.test("recordStat: a burst spanning more models than one atomic allows loses nothing", async () => {
+	const kv = await freshKv()
+	const date = "2026-06-12"
+	// A batch issues one CAS check per model plus one for the day bucket, and Deno
+	// KV rejects an atomic above 100 checks — thrown by commit(), so it escapes the
+	// retry loop and discards the entire merged batch. Unbatched, 150 concurrent
+	// models lost 149 increments, daily and per-model together.
+	const N = 150
+	await Promise.all(
+		Array.from({ length: N }, (_, i) => recordStat(`model-${i}`, { requests: 1 }, date)),
+	)
+	assertEquals((await getDailyStats(date)).counters.requests, N)
+	const rows = await getModelStatsForDate(date)
+	assertEquals(rows.length, N)
+	// The invariant the batching exists for: the daily total equals the sum of its
+	// models, so a reader can never see them disagree.
+	assertEquals(rows.reduce((acc, row) => acc + row.counters.requests, 0), N)
+	kv.close()
+})

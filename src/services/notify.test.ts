@@ -5,9 +5,10 @@ import {
 	MAX_NOTIFICATION_BODY_CHARS,
 	MAX_NOTIFICATION_DETAIL_CHARS,
 	MAX_NOTIFICATION_SUBJECT_CHARS,
+	notifyCheckin,
 	sendEmail,
 } from "./notify.ts"
-import { LOG_REDACTED } from "../util/log.ts"
+import { LOG_REDACTED, redactText } from "../util/log.ts"
 
 const enabledSettings = () =>
 	Promise.resolve({
@@ -209,6 +210,93 @@ Deno.test("a newline in a subject cannot forge an SMTP header", async () => {
 	assertEquals(sent.length, 1)
 	assertEquals(/[\r\n]/.test(sent[0].subject), false)
 	assertStringIncludes(sent[0].subject, "real subject")
+})
+
+Deno.test("notifyCheckin masks a cookie the panel echoes back", async () => {
+	const { sent, transport } = recordingTransport()
+	// The generic HTTP check-in plugin authenticates with a cookie, and
+	// `CheckinResult.message` is the leading bytes of the panel's own response.
+	const leaks = [
+		"Cookie: session=a1b2c3d4e5f6g7h8",
+		"Cookie: PHPSESSID=9f8e7d6c5b4a3210zzzz",
+		"Cookie: sessionid=abcdef1234567890",
+		"Cookie: remember_me=zzzzyyyyxxxxwwww1234",
+	]
+	const values = [
+		"a1b2c3d4e5f6g7h8",
+		"9f8e7d6c5b4a3210zzzz",
+		"abcdef1234567890",
+		"zzzzyyyyxxxxwwww1234",
+	]
+	for (let i = 0; i < leaks.length; i++) {
+		const { subject, text } = formatCheckinNotification("渠道 E", false, `失败: ${leaks[i]}`)
+		const ok = await sendEmail(subject, text, {
+			timeoutMs: 1_000,
+			loadSettings: enabledSettings,
+			transport,
+		})
+		assertEquals(ok, true)
+		const mail = sent[sent.length - 1]
+		assertEquals(mail.text.includes(values[i]), false, leaks[i])
+		assertStringIncludes(mail.text, LOG_REDACTED)
+		// Still actionable.
+		assertStringIncludes(mail.text, "渠道: 渠道 E")
+	}
+})
+
+Deno.test("a configured cookie is masked by value even with no key name in the text", async () => {
+	const { sent, transport } = recordingTransport()
+	// This is the case pattern matching cannot reach: the panel greets the
+	// operator with the bare credential and never writes "cookie" or "session"
+	// anywhere near it. Email cannot be recalled, so the known value is masked on
+	// sight rather than guessed at from the wording.
+	const cookie = "session=a1b2c3d4e5f6g7h8"
+	const echoed = "欢迎回来 a1b2c3d4e5f6g7h8，今日已签到"
+	// Confirm the premise: nothing here looks like a credential to the patterns.
+	assertEquals(redactText(echoed), echoed)
+
+	const ok = await notifyCheckin("渠道 F", true, echoed, [cookie, "a1b2c3d4e5f6g7h8"], {
+		timeoutMs: 1_000,
+		loadSettings: enabledSettings,
+		transport,
+	})
+	assertEquals(ok, true)
+	assertEquals(sent.length, 1)
+	assertEquals(sent[0].text.includes("a1b2c3d4e5f6g7h8"), false)
+	assertStringIncludes(sent[0].text, LOG_REDACTED)
+	assertStringIncludes(sent[0].text, "渠道: 渠道 F")
+})
+
+Deno.test("exact-value masking survives the per-fragment cap", async () => {
+	const { sent, transport } = recordingTransport()
+	// The credential sits past the per-fragment cap boundary, where a naive
+	// redact-after-truncate would leave its tail in the mail.
+	const secret = "a1b2c3d4e5f6g7h8"
+	const padded = `${"x".repeat(MAX_NOTIFICATION_DETAIL_CHARS - 8)}${secret} trailing`
+	const { subject, text } = formatCheckinNotification("渠道 G", true, padded, new Date(), [secret])
+	await sendEmail(subject, text, {
+		timeoutMs: 1_000,
+		loadSettings: enabledSettings,
+		transport,
+		secrets: [secret],
+	})
+	assertEquals(sent.length, 1)
+	assertEquals(sent[0].text.includes(secret), false)
+	// A partial tail is a leak too.
+	assertEquals(sent[0].text.includes("c3d4e5f6g7h8"), false)
+})
+
+Deno.test("a channel name carrying a credential is masked in the subject", async () => {
+	const { sent, transport } = recordingTransport()
+	const secret = "a1b2c3d4e5f6g7h8"
+	await notifyCheckin(`渠道 ${secret}`, true, "ok", [secret], {
+		timeoutMs: 1_000,
+		loadSettings: enabledSettings,
+		transport,
+	})
+	assertEquals(sent.length, 1)
+	assertEquals(sent[0].subject.includes(secret), false)
+	assertEquals(sent[0].text.includes(secret), false)
 })
 
 Deno.test("formatCheckinNotification keeps the existing layout and success marker", () => {

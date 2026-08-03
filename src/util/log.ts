@@ -77,6 +77,20 @@ const SECRET_WORDS: ReadonlySet<string> = new Set([
 ])
 const SECRET_KEY_QUALIFIERS: ReadonlySet<string> = new Set(["api", "private", "secret", "access"])
 
+/**
+ * Credential-bearing key shapes that survive word splitting as a single word,
+ * so `SECRET_WORDS` cannot see them. Tested against the key's words joined by
+ * `_`, which normalizes `rememberMe`, `remember-me`, and `remember_me` alike.
+ */
+const SECRET_KEY_SHAPES: ReadonlyArray<RegExp> = [
+	// `PHPSESSID`, `JSESSIONID`, `sessionid` — one word to the splitter, while
+	// `sessionId` already matches on the `session` word.
+	/^[a-z0-9]*sess(?:ion)?id$/,
+	// A persistent-login cookie. Possession of the value is possession of the
+	// account, exactly like the session cookie it outlives.
+	/^remember[_-]?me$/,
+]
+
 /** Split `apiKey`, `api_key`, and `API-KEY` into comparable lowercase words. */
 function keyWords(key: string): string[] {
 	return key
@@ -94,7 +108,8 @@ function isSecretKey(key: string): boolean {
 		if (word === "apikey") return true
 		if (word === "key" && i > 0 && SECRET_KEY_QUALIFIERS.has(words[i - 1])) return true
 	}
-	return false
+	const joined = words.join("_")
+	return SECRET_KEY_SHAPES.some((shape) => shape.test(joined))
 }
 
 /** Credential shapes that leak through free-form text (messages, URLs, bodies). */
@@ -105,6 +120,22 @@ const SECRET_VALUE_PATTERNS: ReadonlyArray<readonly [RegExp, string]> = [
 		/\b(api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|token|password|passwd|secret|key)(["']?\s*[=:]\s*["']?)[^\s"'&,;}]{4,}/gi,
 		`$1$2${LOG_REDACTED}`,
 	],
+	// Session credentials. A cookie is the whole credential for the check-in
+	// plugins, and the text they produce travels to email — a mailbox nobody
+	// here can purge and no rotation can reach. `Cookie:` takes a colon as well
+	// as `=` because the leak shape is a verbatim request header; everything to
+	// the end of the line or the closing quote is the cookie jar, and every pair
+	// in it is bearer-equivalent, so none of it survives.
+	[/\b(set-cookie|cookie)(["']?\s*[=:]\s*["']?)[^\r\n"']{1,}/gi, `$1$2${LOG_REDACTED}`],
+	// Bare session identifiers outside a Cookie header: query strings, form
+	// bodies, and JSON. `PHPSESSID`/`JSESSIONID`/`sessionid` are unambiguous, so
+	// they mask on `=` or `:`; plain `session` requires `=` because `session:
+	// closed` is ordinary prose an operator needs to keep reading.
+	[
+		/\b([a-z0-9]*sess(?:ion)?id|remember[_-]?me)(["']?\s*[=:]\s*["']?)[^\s"'&,;}]{4,}/gi,
+		`$1$2${LOG_REDACTED}`,
+	],
+	[/\b(session)(["']?\s*=\s*["']?)[^\s"'&,;}]{4,}/gi, `$1$2${LOG_REDACTED}`],
 ]
 
 function redactSecrets(value: string): string {
@@ -195,6 +226,21 @@ export function summarizeError(error: unknown): LoggedError | string {
  */
 export function redactText(value: string): string {
 	return redactSecrets(value)
+}
+
+/**
+ * Mask exact known secret values wherever they appear, whatever the surrounding
+ * wording. Pattern matching is a guess about how an upstream phrases things,
+ * while a configured credential is a fact: a provider that echoes a bare cookie
+ * value with no key name in front of it defeats every pattern above but not
+ * this. Callers that hold a channel's credentials should apply both.
+ */
+export function redactValues(value: string, secrets: Iterable<string>): string {
+	let out = value
+	for (const secret of secrets) {
+		if (secret) out = out.split(secret).join(LOG_REDACTED)
+	}
+	return out
 }
 
 /** Redact, then length-cap. Same order the log uses: never cut a partial mask. */

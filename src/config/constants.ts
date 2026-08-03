@@ -142,6 +142,19 @@ export const CHAT_RATE_LIMIT_PER_MIN = 240
  * minute, which is well beyond what composing a message requires.
  */
 export const CHAT_UPLOAD_RATE_LIMIT_PER_MIN = 30
+/**
+ * Failed admin authentications allowed per minute, per peer address.
+ *
+ * The admin plane holds every channel credential, and `ADMIN_TOKEN` length is
+ * only warned about rather than enforced, so an operator-chosen short token is
+ * guessable at the server's full request rate with nothing to slow it down. A
+ * fixed constant, not a stored setting: an unauthenticated caller must not be
+ * able to make the gateway read its control plane, and a malformed stored value
+ * must not be able to switch this off.
+ *
+ * Generous for a person mistyping a token, useless for a guessing loop.
+ */
+export const ADMIN_AUTH_FAILURES_PER_MIN = 20
 
 // ---------------------------------------------------------------------------
 // Background maintenance (retention / reconciliation)
@@ -192,6 +205,21 @@ export const MAX_PLUGIN_HEALTH_RESPONSE_BYTES = 64 * 1024
 export const CHECKIN_RETRY_DELAY_MS = 5 * 60_000
 /** Total caller budget for settings + one scheduled check-in sweep. */
 export const CHECKIN_SWEEP_TIMEOUT_MS = 2 * 60_000
+/**
+ * Failed check-in sweeps attempted in one day before the scheduler stops until
+ * tomorrow.
+ *
+ * A retry covers a transient upstream blip. An expired panel credential is not
+ * transient — it is the ordinary end state of these secrets, and it fails
+ * identically every time — so retrying until success means never stopping, at
+ * roughly 192 provider hits a day aimed at the one account already broken. That
+ * is the account most likely to be rate-limited or flagged for abuse, and the
+ * operator hears about it once because notification fires on change.
+ *
+ * At the retry delay this spans about an hour, which is generous for a blip. A
+ * credential still failing after it needs a person rather than another request.
+ */
+export const MAX_CHECKIN_ATTEMPTS_PER_DAY = 12
 
 // ---------------------------------------------------------------------------
 // Model discovery cache

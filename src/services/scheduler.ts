@@ -3,7 +3,7 @@ import type { CheckinResult } from "../types/plugin.ts"
 import { type CheckinOutcome, listChannels, recordCheckinOutcome } from "../store/channels.ts"
 import { getKv, KV_KEYS } from "../store/kv.ts"
 import { getSettings, type Settings } from "../store/settings.ts"
-import { runChannelCheckin } from "../plugins/registry.ts"
+import { collectChannelSecrets, getPlugin, runChannelCheckin } from "../plugins/registry.ts"
 import { notifyCheckin } from "./notify.ts"
 import { log } from "../util/log.ts"
 import { pruneOldStats } from "../store/stats.ts"
@@ -16,6 +16,7 @@ import {
 	CHECKIN_RETRY_DELAY_MS,
 	CHECKIN_SWEEP_TIMEOUT_MS,
 	MAINTENANCE_INTERVAL_MS,
+	MAX_CHECKIN_ATTEMPTS_PER_DAY,
 	STATS_PRUNE_MAX_DELETES,
 	STATS_PRUNE_MAX_ROUNDS,
 	STATS_RETENTION_DAYS,
@@ -156,18 +157,27 @@ function localDayKey(d: Date): string {
 	return `${d.getUTCFullYear()}-${d.getUTCMonth() + 1}-${d.getUTCDate()}`
 }
 
+/**
+ * `CheckinResult.message` is the leading bytes of an upstream response body, and
+ * the notification carrying it goes to email — a destination an operator cannot
+ * revoke or purge. Only this layer still holds the `Channel`, so it is the last
+ * place the channel's own credentials can be handed to the notifier for exact
+ * masking; below here the message is just a string, and a panel that echoes a
+ * bare cookie back at us would be indistinguishable from ordinary prose.
+ */
 function dispatchNotification(
 	notify: typeof notifyCheckin,
-	channelName: string,
+	channel: Channel,
 	success: boolean,
 	message: string,
 ): void {
 	try {
-		void Promise.resolve(notify(channelName, success, message)).catch((err) => {
-			log.warn("checkin notification failed", { channel: channelName, error: String(err) })
+		const secrets = collectChannelSecrets(getPlugin(channel.pluginId), channel)
+		void Promise.resolve(notify(channel.name, success, message, secrets)).catch((err) => {
+			log.warn("checkin notification failed", { channel: channel.name, error: String(err) })
 		})
 	} catch (err) {
-		log.warn("checkin notification failed", { channel: channelName, error: String(err) })
+		log.warn("checkin notification failed", { channel: channel.name, error: String(err) })
 	}
 }
 
@@ -223,7 +233,7 @@ async function notifyOnOutcomeChange(
 		log.info("discarded stale checkin result", { channel: channel.id })
 		return
 	}
-	if (changed) dispatchNotification(notify, channel.name, outcome === "success", message)
+	if (changed) dispatchNotification(notify, channel, outcome === "success", message)
 }
 
 /** Manual and scheduled callers share one provider side effect per channel. */
@@ -322,6 +332,8 @@ export interface CheckinSchedulerOptions {
 	now?: () => Date
 	retryDelayMs?: number
 	timeoutMs?: number
+	/** Failed sweeps allowed per day before attempts stop until tomorrow. */
+	maxFailedAttemptsPerDay?: number
 }
 
 export const MAX_ACTIVE_CHECKIN_GENERATIONS = 2
@@ -351,6 +363,10 @@ export function createCheckinSchedulerRunner(
 	const now = options.now ?? (() => new Date())
 	const retryDelayMs = options.retryDelayMs ?? CHECKIN_RETRY_DELAY_MS
 	const timeoutMs = options.timeoutMs ?? CHECKIN_SWEEP_TIMEOUT_MS
+	const maxFailedAttemptsPerDay = options.maxFailedAttemptsPerDay ?? MAX_CHECKIN_ATTEMPTS_PER_DAY
+	if (!Number.isSafeInteger(maxFailedAttemptsPerDay) || maxFailedAttemptsPerDay < 1) {
+		throw new RangeError("checkin attempt ceiling must be a positive integer")
+	}
 	if (!Number.isFinite(retryDelayMs) || retryDelayMs <= 0) {
 		throw new RangeError("checkin retry delay must be positive")
 	}
@@ -360,6 +376,9 @@ export function createCheckinSchedulerRunner(
 
 	let lastFiredDay = ""
 	let nextAttemptAt = 0
+	/** Failed sweeps counted against today's ceiling; reset when the day rolls over. */
+	let failedAttemptsToday = 0
+	let failedAttemptsDay = ""
 	let inflight: Promise<void> | null = null
 	const activeGenerations = new Set<SchedulerGeneration>()
 
@@ -413,6 +432,13 @@ export function createCheckinSchedulerRunner(
 		const currentTime = current.getTime()
 		const task = (async () => {
 			if (currentTime < nextAttemptAt) return
+			// A new day restores the full attempt budget, so yesterday's exhaustion
+			// never carries forward into a day whose credential may well work.
+			const today = localDayKey(current)
+			if (failedAttemptsDay !== today) {
+				failedAttemptsDay = today
+				failedAttemptsToday = 0
+			}
 			if (activeGenerations.size >= MAX_ACTIVE_CHECKIN_GENERATIONS) {
 				scheduleRetry()
 				log.warn("scheduler: stalled generation capacity reached; retry deferred", {
@@ -428,9 +454,35 @@ export function createCheckinSchedulerRunner(
 					return
 				}
 				if (outcome.result.failed > 0) {
+					// An expired panel credential is the ordinary end state of these
+					// secrets, and it fails identically every time. Retrying until it
+					// succeeds means never stopping: at the retry delay that is ~192
+					// provider hits a day, aimed squarely at the one account already
+					// broken and so the one most likely to be rate-limited or flagged.
+					// The operator is told once, because notification is on change, and
+					// then hears nothing while the hammering continues.
+					//
+					// Attempts are therefore capped per day. Retries still cover a
+					// transient upstream blip, which is what they are for; a credential
+					// that has not worked in that window needs a person, not another
+					// request.
+					failedAttemptsToday++
+					if (failedAttemptsToday >= maxFailedAttemptsPerDay) {
+						// Claiming the marker is what stops the retry loop until tomorrow.
+						lastFiredDay = outcome.dayKey
+						nextAttemptAt = 0
+						log.warn("scheduler: check-in attempts exhausted for today", {
+							failed: outcome.result.failed,
+							attempts: failedAttemptsToday,
+							day: outcome.dayKey,
+						})
+						return
+					}
 					scheduleRetry()
 					log.warn("scheduler: check-in batch incomplete; retry scheduled", {
 						failed: outcome.result.failed,
+						attempt: failedAttemptsToday,
+						maxAttempts: maxFailedAttemptsPerDay,
 						retryAt: nextAttemptAt,
 					})
 					return

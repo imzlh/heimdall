@@ -11,7 +11,7 @@ import { newapiBalance } from "./builtin/newapi-balance.ts"
 import { genericCheckin } from "./builtin/generic-checkin.ts"
 import { customModelDiscovery } from "./builtin/custom-model-discovery.ts"
 import { customHealthProbe } from "./builtin/custom-health-probe.ts"
-import { log } from "../util/log.ts"
+import { log, redactValues } from "../util/log.ts"
 import { normalizeModelIds } from "../core/models/normalize.ts"
 
 /**
@@ -277,23 +277,32 @@ export async function discoverChannelModels(
 	}
 }
 
+/**
+ * Every credential value configured on a channel: the upstream key plus each
+ * `password` field the plugin declares. Exported because redaction by exact
+ * value has to happen at every boundary a plugin's own text crosses — the admin
+ * API, the log, and the check-in email — and a second copy of this collection
+ * would be one field definition behind the day a plugin gains a secret.
+ *
+ * The plugin may be absent (an unknown or removed `pluginId`); the channel key
+ * is still masked.
+ */
+export function collectChannelSecrets(plugin: Plugin | undefined, channel: Channel): string[] {
+	return [
+		channel.apiKey,
+		...(plugin?.fields ?? [])
+			.filter((field) => field.type === "password")
+			.map((field) => channel.pluginExtra?.[field.key]),
+	].filter((secret): secret is string => typeof secret === "string" && secret.length > 0)
+}
+
 function sanitizePluginText(
 	value: unknown,
 	plugin: Plugin,
 	channel: Channel,
 ): string | undefined {
 	if (typeof value !== "string") return undefined
-	let text = value.trim()
-	const secrets = [
-		channel.apiKey,
-		...plugin.fields
-			.filter((field) => field.type === "password")
-			.map((field) => channel.pluginExtra?.[field.key])
-			.filter((secret): secret is string => typeof secret === "string" && secret.length > 0),
-	]
-	for (const secret of secrets) {
-		if (secret) text = text.split(secret).join("[redacted]")
-	}
+	const text = redactValues(value.trim(), collectChannelSecrets(plugin, channel))
 	return text.slice(0, MAX_PLUGIN_PROBE_MESSAGE_CHARS) || undefined
 }
 

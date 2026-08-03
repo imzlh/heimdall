@@ -228,6 +228,44 @@ Deno.test("scheduler retries KV and channel failures with backoff before marking
 	assertEquals(calls, 3)
 })
 
+Deno.test("a permanently failing check-in stops after its daily attempt ceiling", async () => {
+	let current = new Date(Date.UTC(2026, 6, 16, 12, 0, 0))
+	let calls = 0
+	const runner = createCheckinSchedulerRunner({
+		loadSettings: () => Promise.resolve({ checkinSchedulerEnabled: true, checkinHour: 8 }),
+		// The shape of an expired panel credential: it fails the same way forever.
+		runDue: () => {
+			calls++
+			return Promise.resolve({ eligible: 1, attempted: 1, succeeded: 0, failed: 1 })
+		},
+		now: () => current,
+		retryDelayMs: 60_000,
+		maxFailedAttemptsPerDay: 3,
+	})
+
+	// Retries are allowed, because a transient upstream blip is what they are for.
+	for (let i = 0; i < 3; i++) {
+		await runner.tick()
+		current = new Date(current.getTime() + 60_000)
+	}
+	assertEquals(calls, 3)
+	// Then attempts stop for the day. Without a ceiling this retried forever —
+	// roughly 192 provider hits a day, aimed at the one account already broken,
+	// while the operator heard about it exactly once.
+	assertEquals(runner.snapshot().lastFiredDay, "2026-7-16")
+	for (let i = 0; i < 20; i++) {
+		await runner.tick()
+		current = new Date(current.getTime() + 60_000)
+	}
+	assertEquals(calls, 3)
+
+	// Tomorrow restores the budget: the credential may well have been renewed, so
+	// yesterday's exhaustion must not carry forward.
+	current = new Date(Date.UTC(2026, 6, 17, 12, 0, 0))
+	await runner.tick()
+	assertEquals(calls, 4)
+})
+
 Deno.test("scheduler deadlines cap stalled runDue generations and recover capacity", async () => {
 	let current = new Date(2026, 6, 16, 12, 0, 0)
 	let settingsCalls = 0
@@ -337,13 +375,19 @@ interface NotifyCall {
 	channel: string
 	success: boolean
 	msg: string
+	secrets: ReadonlyArray<string>
 }
 
 /** Collect notification calls and let the test drive each check-in's outcome. */
 function notificationHarness(bodies: () => string) {
 	const calls: NotifyCall[] = []
-	const notify = (channel: string, success: boolean, msg: string) => {
-		calls.push({ channel, success, msg })
+	const notify = (
+		channel: string,
+		success: boolean,
+		msg: string,
+		secrets: ReadonlyArray<string> = [],
+	) => {
+		calls.push({ channel, success, msg, secrets })
 		return Promise.resolve(true)
 	}
 	const originalFetch = globalThis.fetch
@@ -353,6 +397,37 @@ function notificationHarness(bodies: () => string) {
 	}
 	return { calls, notify, restore }
 }
+
+Deno.test({
+	name: "a check-in notification carries the channel's configured credentials for masking",
+	permissions: { env: true, read: true, write: true },
+	fn: async () => {
+		const kv = await Deno.openKv(":memory:")
+		setKvForTesting(kv)
+		const channel = checkinChannel("checkin-secret-threading")
+		await upsertChannel(channel)
+		// A panel that echoes the bare cookie value and never names it. Nothing in
+		// this text is credential-shaped, so only the configured value can mask it
+		// — and email is the destination an operator cannot revoke.
+		const { calls, notify, restore } = notificationHarness(() => "welcome back session=test")
+
+		try {
+			await runCheckinForChannel(channel.id, { notify })
+			assertEquals(calls.length, 1)
+			// The cookie is a `password` field on the generic check-in plugin, and
+			// the channel key travels with it.
+			assertEquals(calls[0].secrets.includes("session=test"), true)
+			assertEquals(calls[0].secrets.includes("sk-test"), true)
+			// Non-secret plugin config is not swept in; masking every configured
+			// string would blank the URLs that make the mail actionable.
+			assertEquals(calls[0].secrets.includes("https://example.com/checkin"), false)
+			assertEquals(calls[0].secrets.includes("success"), false)
+		} finally {
+			restore()
+			closeKv()
+		}
+	},
+})
 
 Deno.test({
 	name: "repeated check-in failures notify only once until the outcome changes",
@@ -447,8 +522,13 @@ Deno.test({
 		const channel = checkinChannel("deleted-during-failing-checkin")
 		await upsertChannel(channel)
 		const calls: NotifyCall[] = []
-		const notify = (channel: string, success: boolean, msg: string) => {
-			calls.push({ channel, success, msg })
+		const notify = (
+			channel: string,
+			success: boolean,
+			msg: string,
+			secrets: ReadonlyArray<string> = [],
+		) => {
+			calls.push({ channel, success, msg, secrets })
 			return Promise.resolve(true)
 		}
 

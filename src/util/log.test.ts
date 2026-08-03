@@ -11,6 +11,7 @@ import {
 	MAX_LOG_STACK_CHARS,
 	MAX_LOG_VALUE_CHARS,
 	redactText,
+	redactValues,
 	setLogLevel,
 	setLogSink,
 	summarizeError,
@@ -184,6 +185,113 @@ Deno.test("log redacts credential shapes embedded in free text", () => {
 	const line = err[0]
 	assertEquals(line.includes("abcdef0123456789"), false)
 	assertStringIncludes(line, LOG_REDACTED)
+})
+
+Deno.test("redactText masks cookie and session credentials in free text", () => {
+	// The credential the generic HTTP check-in plugin sends is a cookie, and the
+	// text carrying it reaches email, so each of these shapes is a live leak.
+	const leaks = [
+		"Cookie: session=a1b2c3d4e5f6g7h8",
+		"Cookie: PHPSESSID=9f8e7d6c5b4a3210zzzz",
+		"Cookie: sessionid=abcdef1234567890",
+		"Cookie: remember_me=zzzzyyyyxxxxwwww1234",
+	]
+	const values = [
+		"a1b2c3d4e5f6g7h8",
+		"9f8e7d6c5b4a3210zzzz",
+		"abcdef1234567890",
+		"zzzzyyyyxxxxwwww1234",
+	]
+	for (let i = 0; i < leaks.length; i++) {
+		const masked = redactText(leaks[i])
+		assertEquals(masked.includes(values[i]), false, leaks[i])
+		assertStringIncludes(masked, LOG_REDACTED)
+	}
+
+	// The same identifiers outside a Cookie header — query strings, form bodies,
+	// JSON — where no header name precedes them.
+	for (
+		const [text, secret] of [
+			["PHPSESSID=9f8e7d6c5b4a3210zzzz", "9f8e7d6c5b4a3210zzzz"],
+			["JSESSIONID=abcdef1234567890", "abcdef1234567890"],
+			["sessionid: abcdef1234567890", "abcdef1234567890"],
+			["remember-me=zzzzyyyyxxxxwwww1234", "zzzzyyyyxxxxwwww1234"],
+			["?session=a1b2c3d4e5f6g7h8&page=2", "a1b2c3d4e5f6g7h8"],
+			['{"cookie":"session=abc123456","url":"https://api.example.com"}', "abc123456"],
+		]
+	) {
+		const masked = redactText(text)
+		assertEquals(masked.includes(secret), false, text)
+		assertStringIncludes(masked, LOG_REDACTED)
+	}
+
+	// Masking one cookie must not swallow the neighbouring diagnostics.
+	assertStringIncludes(
+		redactText('{"cookie":"session=abc123456","url":"https://api.example.com"}'),
+		"https://api.example.com",
+	)
+	// The shapes already covered keep working.
+	assertEquals(
+		redactText("Authorization: Bearer abcdef0123456789").includes("abcdef0123456789"),
+		false,
+	)
+	assertEquals(redactText("api_key=abcdef0123456789").includes("abcdef0123456789"), false)
+})
+
+Deno.test("session-shaped wording that is not a credential stays readable", () => {
+	// `session` is an ordinary English word in operational prose, and a too-greedy
+	// rule would blank the diagnostics an operator is reading the log for. Only
+	// the assignment forms above are credentials.
+	for (
+		const innocuous of [
+			"session: closed after 30s",
+			"session established",
+			"sessionCount=5",
+			"sessionsActive=12",
+			"totalTokens=1234 promptTokens=56 completionTokens=78",
+			"cacheKey=models:ch_1",
+			"processid=48122",
+		]
+	) {
+		assertEquals(redactText(innocuous), innocuous, innocuous)
+	}
+})
+
+Deno.test("log masks cookie-shaped meta keys that survive word splitting", () => {
+	const { err } = captured((m) =>
+		log.error(m, {
+			// Each of these collapses to a single word, so the per-word secret list
+			// cannot see it; they are matched as whole-key shapes instead.
+			PHPSESSID: "9f8e7d6c5b4a3210zzzz",
+			JSESSIONID: "abcdef1234567890",
+			sessionid: "abcdef1234567890",
+			remember_me: "zzzzyyyyxxxxwwww1234",
+			rememberMe: "zzzzyyyyxxxxwwww1234",
+			totalTokens: 1234,
+		})
+	)
+	const line = err[0]
+	for (const secret of ["9f8e7d6c5b4a3210zzzz", "abcdef1234567890", "zzzzyyyyxxxxwwww1234"]) {
+		assertEquals(line.includes(secret), false, secret)
+	}
+	// The usage counters operators read the log for are untouched.
+	assertStringIncludes(line, "totalTokens=1234")
+})
+
+Deno.test("redactValues masks a configured credential with no key name near it", () => {
+	// A panel that echoes the bare cookie value defeats every pattern rule, and
+	// the notification path cannot un-send the mail. The configured value is a
+	// fact, so it is masked on sight.
+	const cookie = "session=a1b2c3d4e5f6g7h8"
+	const echoed = `签到成功 (welcome back, a1b2c3d4e5f6g7h8)`
+	assertEquals(redactValues(echoed, ["a1b2c3d4e5f6g7h8"]).includes("a1b2c3d4e5f6g7h8"), false)
+	assertStringIncludes(redactValues(echoed, ["a1b2c3d4e5f6g7h8"]), LOG_REDACTED)
+	// Non-secret context survives, and the whole configured value matches too.
+	const both = redactValues(`ok ${cookie} done`, [cookie])
+	assertEquals(both, `ok ${LOG_REDACTED} done`)
+	// No secrets configured is a no-op rather than a mask-everything.
+	assertEquals(redactValues("plain text", []), "plain text")
+	assertEquals(redactValues("plain text", [""]), "plain text")
 })
 
 Deno.test("log bounds oversized messages and values", () => {

@@ -1238,8 +1238,10 @@ Deno.test({
 		try {
 			const png = btoa(String.fromCharCode(...new Uint8Array([137, 80, 78, 71])))
 			const events: ChatServerEvent[] = []
+			let generationRequest: Record<string, unknown> | undefined
 			const orchestrator = new ChatOrchestrator(async (inbound) => {
 				assertEquals(inbound.endpoint, "openai.images")
+				generationRequest = bodyJson(inbound) as Record<string, unknown>
 				return jsonResponse({ data: [{ b64_json: png }] })
 			})
 
@@ -1249,6 +1251,14 @@ Deno.test({
 					events.push(event)
 				},
 			)
+
+			// No fixed dimension is imposed. A provider whose model accepts only its
+			// own set of aspect ratios rejects a hardcoded size for every request,
+			// which makes generation look unsupported when the model works fine.
+			assertExists(generationRequest)
+			assertEquals("size" in generationRequest, false)
+			assertEquals(generationRequest.prompt, "draw")
+			assertEquals(generationRequest.model, "img")
 
 			const assetEvent = eventsOfType(events, "asset")[0]
 			assertExists(assetEvent)

@@ -1027,11 +1027,17 @@ async function runImageGeneration(
 	// Stats are advisory; never let a stalled KV write delay upstream selection.
 	void recordInferenceStart(model).catch(() => {})
 	const res = await forwarder(
+		// `size` is deliberately omitted so each provider applies its own default.
+		// Sending a fixed dimension makes generation fail outright on any provider
+		// whose model does not accept it: one upstream serves only a fixed set of
+		// aspect ratios and rejected 1024x1024 for every request, which made image
+		// generation look unsupported when the model worked fine unconstrained.
+		// OpenAI treats the field as optional and defaults to 1024x1024 anyway, so
+		// omitting it loses nothing there.
 		syntheticInbound("/v1/images/generations", {
 			model,
 			prompt,
 			n: 1,
-			size: "1024x1024",
 			response_format: "b64_json",
 		}),
 		chatStatsHooks(model, path, started, resultRecorded),

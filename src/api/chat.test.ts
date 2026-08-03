@@ -36,6 +36,135 @@ async function withChatStore(fn: (app: ReturnType<typeof createChatApi>) => Prom
 	}
 }
 
+/**
+ * Seed a KV with one image-capable channel, one text-only channel, and one the
+ * probe marked unreachable, then serve `/models` from it.
+ */
+async function modelsRouteBody(): Promise<{
+	object: string
+	data: Array<{ id: string; object: string; created: number; owned_by: string }>
+	imageModels: string[]
+}> {
+	const { closeKv, setKvForTesting } = await import("../store/kv.ts")
+	const { upsertChannel } = await import("../store/channels.ts")
+	const { setCapabilities } = await import("../store/capabilities.ts")
+	const { invalidateModelCatalog } = await import("../core/models/discovery.ts")
+	const kv = await Deno.openKv(":memory:")
+	setKvForTesting(kv)
+	try {
+		const channel = (id: string, baseUrl: string) => ({
+			id,
+			name: id,
+			enabled: true,
+			priority: 0,
+			apiKey: "sk-test",
+			compat: { openai: { baseUrl } },
+			createdAt: "",
+			updatedAt: "",
+		})
+		await upsertChannel(channel("imaging", "https://imaging.example"))
+		await setCapabilities("imaging", {
+			probedAt: 0,
+			openai: {
+				reachable: true,
+				endpoints: { models: true, chat: true, images: true },
+				models: ["dall-e-3"],
+			},
+		})
+		await upsertChannel(channel("text", "https://text.example"))
+		await setCapabilities("text", {
+			probedAt: 0,
+			openai: { reachable: true, endpoints: { models: true, chat: true }, models: ["gpt-4o"] },
+		})
+		await upsertChannel(channel("broken", "https://broken.example"))
+		await setCapabilities("broken", {
+			probedAt: 0,
+			openai: {
+				reachable: false,
+				endpoints: { models: true, chat: true, images: true },
+				models: ["ghost-model"],
+			},
+		})
+		// The catalog is cached behind a TTL, so a test seeding KV afterwards must
+		// invalidate or it would assert against an unrelated snapshot.
+		invalidateModelCatalog()
+		const res = await createChatApi().request("/models")
+		assertEquals(res.status, 200)
+		return await res.json()
+	} finally {
+		invalidateModelCatalog()
+		closeKv()
+	}
+}
+
+Deno.test({
+	name: "chat models route keeps the OpenAI listing shape byte-for-byte",
+	permissions: { env: true, read: true, write: true },
+	fn: async () => {
+		const body = await modelsRouteBody()
+		// `data` must stay exactly the OpenAI listing every existing reader parses.
+		// Narrowing or re-keying it would break the chat picker and any other
+		// consumer that has not been updated in step.
+		assertEquals(body.object, "list")
+		assertEquals(body.data, [
+			{ id: "dall-e-3", object: "model", created: 0, owned_by: "heimdall" },
+			{ id: "gpt-4o", object: "model", created: 0, owned_by: "heimdall" },
+		])
+	},
+})
+
+Deno.test({
+	name: "chat models route excludes unreachable channels and marks image capability",
+	permissions: { env: true, read: true, write: true },
+	fn: async () => {
+		const body = await modelsRouteBody()
+		// The unreachable channel's model is absent: routing refuses it, so
+		// advertising it would promise an entry that answers 503.
+		assertEquals(body.data.map((entry) => entry.id), ["dall-e-3", "gpt-4o"])
+		// Only the channel advertising an images endpoint contributes here, so a
+		// text-only model cannot be selected as the image model.
+		assertEquals(body.imageModels, ["dall-e-3"])
+	},
+})
+
+Deno.test({
+	name: "chat models route reports an empty image list rather than chat models",
+	permissions: { env: true, read: true, write: true },
+	fn: async () => {
+		const { closeKv, setKvForTesting } = await import("../store/kv.ts")
+		const { upsertChannel } = await import("../store/channels.ts")
+		const { setCapabilities } = await import("../store/capabilities.ts")
+		const { invalidateModelCatalog } = await import("../core/models/discovery.ts")
+		const kv = await Deno.openKv(":memory:")
+		setKvForTesting(kv)
+		try {
+			await upsertChannel({
+				id: "text",
+				name: "text",
+				enabled: true,
+				priority: 0,
+				apiKey: "sk-test",
+				compat: { openai: { baseUrl: "https://text.example" } },
+				createdAt: "",
+				updatedAt: "",
+			})
+			await setCapabilities("text", {
+				probedAt: 0,
+				openai: { reachable: true, endpoints: { models: true, chat: true }, models: ["gpt-4o"] },
+			})
+			invalidateModelCatalog()
+			const body = await (await createChatApi().request("/models")).json()
+			assertEquals(body.data.map((entry: { id: string }) => entry.id), ["gpt-4o"])
+			// Empty and still present: the picker must say so plainly instead of
+			// silently offering a chat model that cannot generate an image.
+			assertEquals(body.imageModels, [])
+		} finally {
+			invalidateModelCatalog()
+			closeKv()
+		}
+	},
+})
+
 Deno.test({
 	name: "chat API returns client errors for malformed JSON and field types",
 	permissions: { env: true, ffi: true, read: true, write: true },

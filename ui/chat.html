@@ -337,12 +337,21 @@
 					@change="saveSettings()"
 					class="image-model-input"
 					aria-label="图片生成模型"
+					:aria-describedby="imageModelList.length === 0 ? 'image-model-empty' : null"
+					:disabled="imageModelList.length === 0"
 				>
-					<option value="">图片模型：使用当前模型</option>
-					<template x-for="m in modelList" :key="`image-${m.id}`">
+					<option value="" x-text="imageModelPlaceholder()"></option>
+					<template x-for="m in imageModelList" :key="`image-${m.id}`">
 						<option :value="m.id" x-text="m.name"></option>
 					</template>
 				</select>
+				<p
+					class="image-model-empty"
+					id="image-model-empty"
+					x-show="mode === 'image' && imageModelList.length === 0"
+				>
+					暂无可用图片模型：请先到管理面板配置并启用支持图片生成的渠道，再回到这里生成图片
+				</p>
 			</div>
 
 			<!-- Messages -->

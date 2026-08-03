@@ -15,7 +15,7 @@ import {
 } from "../store/chat.ts"
 import { sendChatMessage } from "../chat/orchestrator.ts"
 import type { ChatServerEvent } from "../types/chat.ts"
-import { getPublicModels, toOpenAIModelList } from "../core/models/discovery.ts"
+import { getModelCatalog, toOpenAIModelList } from "../core/models/discovery.ts"
 import {
 	MAX_CHAT_ASSET_BYTES,
 	MAX_CHAT_JSON_REQUEST_BYTES,
@@ -312,8 +312,12 @@ export function createChatApi(): Hono {
 	})
 
 	app.get("/models", async (c) => {
-		const models = await getPublicModels()
-		return c.json(toOpenAIModelList(models))
+		const { public: models, images } = await getModelCatalog()
+		// Additive on purpose: `data` keeps the exact OpenAI listing shape this
+		// page and any other reader already parse, and the capability lists sit
+		// alongside it. Narrowing `data` to image models instead would silently
+		// empty the chat picker for every consumer that has not been updated.
+		return c.json({ ...toOpenAIModelList(models), imageModels: images })
 	})
 
 	app.get("/conversations", (c) =>

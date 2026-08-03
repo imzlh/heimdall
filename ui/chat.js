@@ -270,6 +270,12 @@ function chat() {
 		uploadingAssets: false,
 		uploadFailures: [],
 		modelList: [],
+		/**
+		 * Models whose channel actually exposes image generation. Kept separate
+		 * from `modelList` because a text-only model picked as the image model is
+		 * only refused after a full round trip, so the picker must not offer one.
+		 */
+		imageModelList: [],
 		loading: true,
 		conversationLoading: false,
 		conversationsFailed: false,
@@ -333,16 +339,47 @@ function chat() {
 				this.modelList = Array.isArray(data.data)
 					? data.data.map((m) => ({ id: m.id, name: m.id }))
 					: []
+				// Absent `imageModels` means nothing advertises image generation.
+				// Falling back to the chat list here would put the guesswork this
+				// endpoint exists to remove straight back into the picker.
+				this.imageModelList = Array.isArray(data.imageModels)
+					? data.imageModels.map((id) => ({ id, name: id }))
+					: []
 				this.reconcileSelectedModel()
 			} catch {
 				this.modelList = []
+				this.imageModelList = []
 			}
 		},
 
 		reconcileSelectedModel() {
 			const available = new Set(this.modelList.map((item) => item.id))
 			if (!available.has(this.model)) this.model = this.modelList[0]?.id || ""
-			if (this.imageModel && !available.has(this.imageModel)) this.imageModel = ""
+			// Validated against the image list, not the chat list: a model that can
+			// be chatted with is not thereby able to generate an image.
+			if (this.imageModel && !this.canGenerateImages(this.imageModel)) this.imageModel = ""
+		},
+
+		/** Is this model served by a channel that exposes image generation? */
+		canGenerateImages(model) {
+			return this.imageModelList.some((item) => item.id === model)
+		},
+
+		/**
+		 * Label for the "no explicit image model" option.
+		 *
+		 * Leaving it blank falls back to the chat model, which is only a valid
+		 * choice when that model can generate images. Saying so up front is what
+		 * keeps the empty selection from being the same trap the capability list
+		 * exists to close: a request sent to a text-only model comes back "model
+		 * is not found" after a full round trip.
+		 */
+		imageModelPlaceholder() {
+			if (this.imageModelList.length === 0) return "暂无可用图片模型"
+			if (this.model && !this.canGenerateImages(this.model)) {
+				return "图片模型：请选择（当前模型不支持生成图片）"
+			}
+			return "图片模型：使用当前模型"
 		},
 
 		/** Load the conversation list; a failure is retryable, not terminal. */
@@ -435,7 +472,7 @@ function chat() {
 					: (this.modelList[0]?.id || "")
 				this.systemPrompt = this.currentConv.systemPrompt || ""
 				this.mode = this.currentConv.mode === "image" ? "image" : "text"
-				this.imageModel = this.modelList.some((item) => item.id === this.currentConv.imageModel)
+				this.imageModel = this.canGenerateImages(this.currentConv.imageModel)
 					? this.currentConv.imageModel
 					: ""
 				this.restoreDraft(id)

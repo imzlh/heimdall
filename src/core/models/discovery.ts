@@ -1,10 +1,16 @@
 import type { Channel } from "../../types/channel.ts"
 import type { WireProtocol } from "../../types/protocol.ts"
-import type { ChannelCapabilities } from "../../types/capability.ts"
+import type { ChannelCapabilities, EndpointSupport } from "../../types/capability.ts"
 import { MODELS_CACHE_TTL_MS, PROXY_CONTROL_PLANE_TIMEOUT_MS } from "../../config/constants.ts"
 import { listChannels } from "../../store/channels.ts"
 import { listCapabilities } from "../../store/capabilities.ts"
-import { effectiveModels, mapRequestedModel } from "../compat.ts"
+import {
+	effectiveModels,
+	isProtocolReachable,
+	mapRequestedModel,
+	protocolSupportsEndpoint,
+} from "../compat.ts"
+import { log } from "../../util/log.ts"
 import { TtlCache } from "./cache.ts"
 import { normalizeModelId } from "./normalize.ts"
 
@@ -21,13 +27,47 @@ import { normalizeModelId } from "./normalize.ts"
 
 const PROTOCOLS: readonly WireProtocol[] = ["openai", "anthropic"]
 
-/** Union of every model a single channel can serve across both protocols. */
+/** Narrows which of a channel's protocols may contribute models. */
+export interface ProtocolFilter {
+	/**
+	 * Skip protocols whose probe snapshot says unreachable. Routing already
+	 * refuses these, so a catalogue built without this advertises models that
+	 * answer 503.
+	 */
+	requireReachable?: boolean
+	/** Only count protocols exposing this endpoint (e.g. `images`). */
+	requireEndpoint?: keyof EndpointSupport
+}
+
+function protocolAllowed(
+	channel: Channel,
+	protocol: WireProtocol,
+	caps: ChannelCapabilities | undefined,
+	filter: ProtocolFilter,
+): boolean {
+	if (filter.requireReachable && !isProtocolReachable(protocol, caps)) return false
+	if (
+		filter.requireEndpoint &&
+		!protocolSupportsEndpoint(channel, protocol, filter.requireEndpoint, caps)
+	) return false
+	return true
+}
+
+/**
+ * Union of every model a single channel can serve across both protocols.
+ *
+ * `filter` restricts which protocols count. It deliberately does not default to
+ * filtering: the admin view wants the unrestricted union so an operator can
+ * still see a model whose channel is currently failing.
+ */
 export function channelModels(
 	channel: Channel,
 	caps: ChannelCapabilities | undefined,
+	filter: ProtocolFilter = {},
 ): string[] {
 	const upstreamModels = new Set<string>()
 	for (const protocol of PROTOCOLS) {
+		if (!protocolAllowed(channel, protocol, caps, filter)) continue
 		for (const raw of effectiveModels(channel, protocol, caps)) {
 			const model = normalizeModelId(raw)
 			if (model) upstreamModels.add(model)
@@ -47,10 +87,76 @@ export function channelModels(
 }
 
 export interface ModelCatalog {
-	/** Models exposed to clients: union across ENABLED channels. */
+	/** Models exposed to clients: union across ENABLED, reachable channels. */
 	public: string[]
 	/** Every known model across ALL channels (admin view), enabled or not. */
 	admin: string[]
+	/** Subset of `public` served by a channel that exposes image generation. */
+	images: string[]
+}
+
+/**
+ * Prefer the reachability-filtered list, but never hand back an empty
+ * catalogue when something was actually configured.
+ *
+ * A probe misfire or a transient outage would otherwise blank the model picker,
+ * which reads as a broken product rather than as a degraded upstream. Serving
+ * the stale entry keeps the page usable; the request may still fail, but it
+ * fails with a routing error the user can act on instead of an empty page with
+ * nothing to select. The warn is the signal that routing and discovery
+ * disagree, which is the condition worth investigating.
+ */
+function preferReachable(filtered: Set<string>, unfiltered: Set<string>, scope: string): string[] {
+	if (filtered.size > 0 || unfiltered.size === 0) return [...filtered].sort()
+	log.warn("model catalog reachability filter emptied a non-empty catalog, serving unfiltered", {
+		scope,
+		models: unfiltered.size,
+	})
+	return [...unfiltered].sort()
+}
+
+/** Assemble the catalog from already-loaded channel + capability records. */
+export function buildModelCatalog(
+	channels: readonly Channel[],
+	capsMap: ReadonlyMap<string, ChannelCapabilities>,
+): ModelCatalog {
+	const pub = new Set<string>()
+	const pubUnfiltered = new Set<string>()
+	const adm = new Set<string>()
+	const images = new Set<string>()
+	for (const channel of channels) {
+		const caps = capsMap.get(channel.id)
+		for (const model of channelModels(channel, caps)) {
+			adm.add(model)
+			if (channel.enabled) pubUnfiltered.add(model)
+		}
+		if (!channel.enabled) continue
+		for (const model of channelModels(channel, caps, { requireReachable: true })) {
+			pub.add(model)
+		}
+		// Image support is never inferred from the chat catalogue: offering a
+		// text-only model as an image model costs the user a full round trip to
+		// discover, so an unprobed or non-image channel contributes nothing here.
+		for (
+			const model of channelModels(channel, caps, {
+				requireReachable: true,
+				requireEndpoint: "images",
+			})
+		) {
+			images.add(model)
+		}
+	}
+	// Unlike the legacy gateway we do NOT fabricate a default "gpt-4o" entry when
+	// empty — an empty catalog honestly reflects "no channels can serve anything".
+	const publicModels = preferReachable(pub, pubUnfiltered, "public")
+	// The image list is intersected with whatever the public list ended up being
+	// so the two cannot contradict each other after a fallback.
+	const servable = new Set(publicModels)
+	return {
+		public: publicModels,
+		admin: [...adm].sort(),
+		images: [...images].filter((model) => servable.has(model)).sort(),
+	}
 }
 
 async function buildCatalog(): Promise<ModelCatalog> {
@@ -60,19 +166,7 @@ async function buildCatalog(): Promise<ModelCatalog> {
 	])
 	if (channelsResult.status === "rejected") throw channelsResult.reason
 	if (capabilitiesResult.status === "rejected") throw capabilitiesResult.reason
-	const channels = channelsResult.value
-	const capsMap = capabilitiesResult.value
-	const pub = new Set<string>()
-	const adm = new Set<string>()
-	for (const channel of channels) {
-		for (const model of channelModels(channel, capsMap.get(channel.id))) {
-			adm.add(model)
-			if (channel.enabled) pub.add(model)
-		}
-	}
-	// Unlike the legacy gateway we do NOT fabricate a default "gpt-4o" entry when
-	// empty — an empty catalog honestly reflects "no channels can serve anything".
-	return { public: [...pub].sort(), admin: [...adm].sort() }
+	return buildModelCatalog(channelsResult.value, capabilitiesResult.value)
 }
 
 const catalog = new TtlCache<ModelCatalog>(
@@ -91,6 +185,11 @@ export async function getPublicModels(): Promise<string[]> {
 
 export async function getAdminModels(): Promise<string[]> {
 	return (await catalog.get()).admin
+}
+
+/** Models a channel exposing image generation can actually serve. */
+export async function getImageModels(): Promise<string[]> {
+	return (await catalog.get()).images
 }
 
 /** Call after any channel/capability mutation so the next read recomputes. */

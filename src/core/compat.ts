@@ -48,6 +48,45 @@ export function isServable(
 	return !!compat && compat.level !== "none" && !!normalizeBaseUrl(compat.baseUrl)
 }
 
+/**
+ * Does probed capability data leave this protocol usable?
+ *
+ * Reachability is protocol-scoped: on a split-origin channel a healthy sibling
+ * must not make an explicitly failed protocol usable. An absent snapshot means
+ * "never probed", which stays usable — a channel saved before any probe ran
+ * would otherwise serve nothing at all.
+ *
+ * Both routing and model discovery decide protocol usability through this
+ * predicate. When the two disagree the catalogue advertises models that every
+ * request for is refused, which reads to a client as the gateway lying about
+ * what it serves.
+ */
+export function isProtocolReachable(
+	protocol: WireProtocol,
+	caps: ChannelCapabilities | undefined,
+): boolean {
+	const probed = caps?.[protocol]
+	return !probed || probed.reachable
+}
+
+/**
+ * Does this protocol expose a specific endpoint, honouring manual overrides?
+ *
+ * Lets a caller ask for a concrete capability (image generation, embeddings)
+ * rather than re-deriving the endpoint map, so a picker built from this cannot
+ * drift from what the forwarder will actually accept.
+ */
+export function protocolSupportsEndpoint(
+	channel: Channel,
+	protocol: WireProtocol,
+	endpoint: keyof EndpointSupport,
+	caps: ChannelCapabilities | undefined,
+): boolean {
+	const manual = channel.compat[protocol]
+	if (!isServable(manual)) return false
+	return Boolean(effectiveEndpoints(protocol, manual, caps?.[protocol])[endpoint])
+}
+
 /** Manual override list, or probe-discovered list, for one protocol. */
 function ownModels(
 	channel: Channel,
@@ -321,7 +360,7 @@ export function resolveRoute(
 		// Capability reachability is protocol-scoped. On split-origin channels a
 		// healthy sibling must not make an explicitly failed protocol routable.
 		const probed = caps?.[upstreamProto]
-		if (probed && !probed.reachable) continue
+		if (!isProtocolReachable(upstreamProto, caps)) continue
 		if (!canServeModel(channel, upstreamProto, model, caps)) continue
 
 		const endpoints = effectiveEndpoints(upstreamProto, manual, probed)

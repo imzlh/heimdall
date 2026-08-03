@@ -5,7 +5,9 @@ import {
 	canServeModel,
 	effectiveModels,
 	isEnumerable,
+	isProtocolReachable,
 	normalizeBaseUrl,
+	protocolSupportsEndpoint,
 	resolveRoute,
 	validateChannel,
 } from "./compat.ts"
@@ -223,4 +225,98 @@ Deno.test("resolveRoute rejects disabled channel", () => {
 		compat: { openai: { baseUrl: "https://o", models: ["m"] } },
 	})
 	assertEquals(resolveRoute(ch, "openai.chat", "m", undefined), null)
+})
+
+// --- shared reachability / endpoint predicates ------------------------------
+
+Deno.test("isProtocolReachable treats an unprobed protocol as usable", () => {
+	// An absent snapshot means "never probed", not "known bad": a channel saved
+	// before any probe ran would otherwise be treated as dead everywhere.
+	assertEquals(isProtocolReachable("openai", undefined), true)
+	assertEquals(isProtocolReachable("openai", caps({})), true)
+})
+
+Deno.test("isProtocolReachable is scoped to one protocol", () => {
+	const c = caps({
+		openai: probed({ reachable: false }),
+		anthropic: probed({ reachable: true }),
+	})
+	assertEquals(isProtocolReachable("openai", c), false)
+	assertEquals(isProtocolReachable("anthropic", c), true)
+})
+
+Deno.test("isProtocolReachable agrees with the route resolver", () => {
+	const ch = channel({ compat: { openai: { baseUrl: "https://o", models: ["m"] } } })
+	const dead = caps({ openai: probed({ reachable: false, endpoints: { chat: true } }) })
+	// Discovery filters on this predicate while routing refuses the request. If
+	// the two ever disagreed the catalogue would advertise a guaranteed 503.
+	assertEquals(isProtocolReachable("openai", dead), false)
+	assertEquals(resolveRoute(ch, "openai.chat", "m", dead), null)
+})
+
+Deno.test("protocolSupportsEndpoint reports probed image support", () => {
+	const ch = channel({ compat: { openai: { baseUrl: "https://o", models: ["m"] } } })
+	const imaging = caps({ openai: probed({ endpoints: { chat: true, images: true } }) })
+	const textOnly = caps({ openai: probed({ endpoints: { chat: true } }) })
+
+	assertEquals(protocolSupportsEndpoint(ch, "openai", "images", imaging), true)
+	assertEquals(protocolSupportsEndpoint(ch, "openai", "images", textOnly), false)
+})
+
+Deno.test("protocolSupportsEndpoint never invents support for an unprobed channel", () => {
+	const ch = channel({ compat: { openai: { baseUrl: "https://o", models: ["m"] } } })
+	// The optimistic default covers chat only. Guessing at image support would
+	// offer a model that cannot generate an image.
+	assertEquals(protocolSupportsEndpoint(ch, "openai", "chat", undefined), true)
+	assertEquals(protocolSupportsEndpoint(ch, "openai", "images", undefined), false)
+})
+
+Deno.test("protocolSupportsEndpoint rejects a protocol that is not servable", () => {
+	const ch = channel({ compat: { anthropic: { baseUrl: "https://a", models: ["m"] } } })
+	// No OpenAI base URL: its endpoint map is irrelevant, nothing can be sent.
+	assertEquals(
+		protocolSupportsEndpoint(
+			ch,
+			"openai",
+			"images",
+			caps({
+				openai: probed({ endpoints: { images: true } }),
+			}),
+		),
+		false,
+	)
+	const disabled = channel({
+		compat: { openai: { baseUrl: "https://o", level: "none", models: ["m"] } },
+	})
+	assertEquals(
+		protocolSupportsEndpoint(
+			disabled,
+			"openai",
+			"images",
+			caps({
+				openai: probed({ endpoints: { images: true } }),
+			}),
+		),
+		false,
+	)
+})
+
+Deno.test("protocolSupportsEndpoint honours a manual onlyEndpoint override", () => {
+	const ch = channel({
+		compat: { openai: { baseUrl: "https://o", onlyEndpoint: "chat", models: ["m"] } },
+	})
+	// The operator pinned traffic to chat, so probed image support is moot: an
+	// image request would still be sent to the chat endpoint.
+	assertEquals(
+		protocolSupportsEndpoint(
+			ch,
+			"openai",
+			"images",
+			caps({
+				openai: probed({ endpoints: { chat: true, images: true } }),
+			}),
+		),
+		false,
+	)
+	assertEquals(protocolSupportsEndpoint(ch, "openai", "chat", undefined), true)
 })

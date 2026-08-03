@@ -444,6 +444,22 @@ body {
 	color: var(--text);
 }
 
+/* No channel advertises image generation, so there is nothing to choose. The
+   control stays visible rather than hidden: an absent picker looks like a
+   missing feature, while a disabled one plus its explanation points at the
+   channel configuration that actually needs fixing. */
+.sys-panel .image-model-input:disabled {
+	opacity: 0.6;
+	cursor: not-allowed;
+}
+
+.sys-panel .image-model-empty {
+	margin: 6px 0 0;
+	color: var(--text-muted);
+	font-size: 12px;
+	line-height: 1.5;
+}
+
 .sys-panel textarea:focus {
 	border-color: var(--accent);
 	box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.18);

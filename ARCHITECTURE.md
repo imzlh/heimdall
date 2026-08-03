@@ -181,15 +181,17 @@ jitter**：健康冷却在 backoff 之上叠加 `COOLDOWN_JITTER_RATIO` 的
 
 health 与 stats 都是 best-effort 控制面数据。health sink 固定 4 个 worker、总 pending 上限
 64，单个调用最多等待 `HEALTH_UPDATE_TIMEOUT_MS`；stats sink 固定 4 个 worker、 总 pending 上限
-256，调用路径 fire-and-forget。KV 永久卡住或队列满时丢弃后续观测
-更新并限频告警，真实上游响应、fallback 和客户端 SLA 不依赖这些写入成功。 OpenAI/Anthropic 响应中的
-request/token 配额快照随协议 health 保存，管理面可观察， 但 remaining 数值不直接决定路由；只有 429
-的标准 Retry-After 或 reset 兜底会进入冷却。
+256，调用路径 fire-and-forget（stats 写进哪个桶、一批能带多少模型见 §3.6）。KV
+永久卡住或队列满时丢弃后续观测 更新并限频告警，真实上游响应、fallback 和客户端 SLA
+不依赖这些写入成功。 OpenAI/Anthropic 响应中的 request/token 配额快照随协议 health
+保存，管理面可观察， 但 remaining 数值不直接决定路由；只有 429 的标准 Retry-After 或 reset
+兜底会进入冷却。
 
 插件 account hook 的总 deadline 为 60s，并限制全局及每渠道的 cancellation-ignoring generation；SMTP
 通知把 settings+sendMail 纳入 10s 总 deadline和固定 active cap。 每日签到使用 4 个
 worker，manual/scheduled 共享 channel singleflight；整批 settings+ 签到 sweep 有 2min
-deadline，失败按 5min backoff 重试，只有所有 due channel 成功才写入 当日完成标记。
+deadline，失败按 5min backoff 重试，只有所有 due channel 成功才写入 当日完成标记，且每天的失败重试
+次数受 `MAX_CHECKIN_ATTEMPTS_PER_DAY` 约束（见 §6.5）。
 
 ### 3.1 健康状态机：配额耗尽不等于凭据失效
 
@@ -475,6 +477,65 @@ GiB。一般上限按浏览器的行为定尺——打开一个会话并渲染�
    时间。sweep 每轮最多检查 `DEFAULT_SWEEP_BUDGET`（2000）个桶，按 LRU 序从前往后走——空闲桶正好
    堆在前端，所以有界的一轮同时也是有产出的一轮。sweep 只为提前归还内存，**上限才是执行约束**。
 
+### 3.6 统计写入：按模型的基数与一批的上界
+
+统计是运维推断用量与成本的唯一依据，所以它的两个失效方向都不会自己喊出来：多算会长期误导账目，
+少算则完全无声。这一节的两个边界各针对其中一个。
+
+**按模型的桶由客户端命名，因此基数不是运维能决定的。** 每模型计数器的 key 是**客户端请求的那个 model
+id**，且 `requests` 在路由决定「有没有东西能服务它」**之前**就已计入（`api/proxy-routes.ts` 在
+`forwardInference` 前调用 `recordInferenceStart`）——这是刻意的，一个无人能服务的请求同样是一次
+真实的请求，不计它就等于让日总数漏掉网关最该被问责的那部分流量。代价是 key
+空间由入站请求派生：若逐字采用该 id，每一个互不相同的垃圾串都会变成一个**耐久的 KV 桶**，一个每次
+请求换一个随机模型名的调用方能以自己的请求速率铸造桶。
+
+这笔账不是一次性的，三层后果叠在一起：
+
+- **回收窗口帮不上忙。** 保留期只回收**早于窗口**的按日分区（§6.1），所以当天铸出来的桶在整个
+  `STATS_RETENTION_DAYS` 内都不可回收——一次几分钟的突发要在磁盘上待满 90 天。
+- **读路径承担全部代价。** `getModelStatsForDate()` 会把该日期前缀**全量物化并排序**，于是一次
+  dashboard 轮询变成一份多兆字节的响应加一次对它的排序。
+- **症状指向错误的地方。** 请求路径本身毫发无伤，坏掉的只有控制面：管理页越来越慢、最后干脆不再
+  渲染，而代理照常服务。运维读到的是「UI 坏了」，于是去查前端。
+
+因此 `statsBucket()`（`proxy/stats-hooks.ts`）决定一个客户端提交的 id 能写进哪个桶：经
+`normalizeModelId` 归一后交给 `isConfiguredModel`（`core/models/discovery.ts`）比对**已配置的模型
+目录**，不在目录里的一律折进单一共享桶 `UNRECOGNIZED_MODEL_BUCKET`（`(unrecognized)`）。判定用的是
+目录的 `admin` 清单，所以渠道被停用或此刻不可达的模型仍算「已配置」——这里问的是「运维有没有把它
+放进来」，不是「现在能不能服务」。
+
+这个折叠有三个性质值得单独记下：
+
+- **日总数仍然精确。** 被折叠的只是模型维度的归属，`requests`/`successes`/失败与 token 一分不少地
+  进入当日桶，所以「今日有多少请求」永远不会因为客户端乱报模型名而失真。
+- **共享计数器本身就是信号。** 它涨起来意味着客户端正在索取本网关没有的模型：可能是某个调用方的
+  配置写错，可能是一份硬编码的旧 id 随渠道下线而失效，也可能有人在探模型名。这三件都值得运维看见，
+  而它们在按 id 散开的版本里恰好是看不见的——每个只有一两次命中，淹在噪声里。
+- **目录读失败解析为共享桶，而不是转而信任那个 id。** 控制面短暂不可用时丢掉一次请求的模型归属，
+  远小于在同一段时间里放进一个无界 key 空间的代价：前者是一行统计不够细，后者要用 90
+  天的保留期来偿还。
+
+读侧另有 `MAX_MODEL_STAT_ROWS`（5000）作为**兜底而非主防线**——基数已经由「运维配置了什么」约束住，
+这个上限是留给那个假设不再成立的那天。它同时也是那次全量物化加排序的硬边界；取值远高于任何合理的
+已配置模型数，所以真的触顶只说明上游出了问题，而不是运维很忙，故截断时会告警：此刻按模型的明细已经
+不完整，而原因在这次读取的上游。
+
+**一批能带的模型数有上界，因为超限的原子操作是抛出而不是失败。** `commitBatch()`（`store/stats.ts`）
+为每个模型下一个 CAS check，再加当日桶那一个；而 Deno KV 拒绝 check 超过 100 个的 atomic
+操作，且这个拒绝是由 `commit()` **抛出**的，不是作为一次失败的 commit 返回。抛出会**逃出重试循环**，
+于是整个已合并的批次被丢弃——那一批里每一笔增量，按日的和按模型的，一起静默消失。这正是最坏的一种
+丢法：合并本身是为了把突发压成一两次提交，所以一次丢弃扔掉的不是一个请求的计数，而是一整段突发的。
+
+`MAX_MODELS_PER_BATCH`（99）把这条边界挡在 commit 之前。`recordStat()` 里的等待循环处理装不下的
+模型：它等当前批次 settle 后加入下一批，并且**先启动 drain 再等**，否则会死等一个没人提交的批次；
+循环体重新读取批次，因为多个调用方可能被同时唤醒。
+
+**为什么是限制批次而不是切分提交。** 切分能同样避开那次抛出，但会放弃这套设计存在的全部理由：当日桶
+与它的各模型桶在**同一个事务**里移动，因此日总数永远不可能与其各模型之和不一致。一旦分成多次提交，
+两者之间就出现了可观测的中间状态，进程在此刻崩溃会留下一份永久对不上的账——而这种偏差没有任何后续
+写入能修正它，只能靠人去数据库里核。限制批次则完整保留该不变量，代价仅仅是：drain 循环本就连续提交
+批次，一段横跨更多模型的突发只多花一次 commit。
+
 ---
 
 ## 4. 目录结构（职责均衡、不臃肿）
@@ -496,21 +557,23 @@ heimdall-next/
     ├── core/
     │   ├── compat.ts           兼容性/模型可服务性判定（纯函数，易测）
     │   ├── upstream-transport.ts 路径/query/认证/部署适配（探测与转发共用）
-    │   ├── convert/  index.ts to-openai.ts to-anthropic.ts shared.ts stream.ts
-    │   ├── models/   cache.ts discovery.ts
+    │   ├── convert/  index.ts to-openai.ts to-anthropic.ts shared.ts stream.ts types.ts
+    │   ├── models/   cache.ts discovery.ts normalize.ts
     │   └── probe/    capability.ts save.ts
     ├── router/    selector.ts health.ts probe.ts
-    ├── proxy/     forward.ts request.ts model.ts attempt.ts
+    ├── proxy/     forward.ts request.ts model.ts attempt.ts stats-hooks.ts rate-limit.ts
     ├── streaming/ sse.ts usage.ts pump.ts convert.ts
-    ├── store/     kv.ts channels.ts settings.ts stats.ts capabilities.ts chat.ts
+    ├── store/     kv.ts channels.ts settings.ts stats.ts capabilities.ts chat.ts sqlite.ts
     ├── chat/      orchestrator.ts
     ├── api/
     │   ├── proxy-routes.ts static.ts
     │   ├── chat.ts chat-ws-session.ts peer-scope.ts
     │   └── admin/  index.ts auth.ts channels.ts stats.ts settings.ts plugins.ts logs.ts serialize.ts
-    ├── plugins/   base.ts registry.ts context.ts builtin/*
+    ├── plugins/   base.ts registry.ts context.ts
+    │   └── builtin/ generic-checkin.ts custom-health-probe.ts custom-model-discovery.ts
+    │                openai-balance.ts newapi-balance.ts
     ├── services/  notify.ts scheduler.ts logger.ts readiness.ts
-    └── util/      log.ts time.ts id.ts http.ts auth.ts ratelimit.ts
+    └── util/      log.ts time.ts id.ts http.ts auth.ts ratelimit.ts bounded-flight.ts
 ```
 
 设计约束：单文件单一职责；避免 350 行的「上帝函数」（旧 `proxy.forward`）；
@@ -643,6 +706,105 @@ prune 会退化成二次复杂度。
 辅助：无论是否配置 token，`Host` 都必须与请求 URL authority 一致； 浏览器携带 `Origin`
 时必须完整匹配 scheme、host 和 port。远程管理必须配置 `ADMIN_TOKEN`，可用 Bearer 或 Basic
 提交，同时仍受同源校验。
+
+**鉴权失败单独计量。** 管理面持有网关的**每一个渠道凭据**，而 `ADMIN_TOKEN` 的长度只被**告警**、
+从不强制（`MIN_ADMIN_TOKEN_CHARS` 只进 `Env` 的 warnings）：一个运维图省事选的短 token
+就是可以按服务器满速率猜的，此时挡在暴露的管理面与它持有的全部凭据之间的只剩这个 token 的长度。
+因此凭据比对失败的那条分支上取 `ADMIN_AUTH_FAILURES_PER_MIN`（20/min，按 peer 作用域）的预算，
+用尽返回 429。
+
+- **桶独立于代理面和对话面**（`api/peer-scope.ts` 的 `adminAuthFailureKey`）：针对管理面的猜测风暴
+  不能吃掉运维需要的预算，也不能藏在一个共用计数器里被当成普通流量。
+- **只有失败分支取用预算。** 正确的 token 照常通过，被花掉的只有猜测者的份额。这一条在运维与猜测
+  流量**共用同一个出口地址**时才显出重量：若正确凭据也计量，一次来自同 NAT 的猜测风暴就能把运维
+  自己锁在控制面之外——那把一次入侵尝试升级成一次运维故障。
+- **固定常量而非可存储设置**：读一次控制面才能知道限额，等于让未鉴权的调用方能驱使网关去读它的控制
+  面；而一个畸形的存储值会在看起来仍已配置的同时把这道计量整体关掉。作用域推导与其余各面共用
+  `peerScope()`，「什么算同一个调用方」只有一份定义（§3.5）。
+
+### 6.4 出站文本的凭据脱敏
+
+有两条出站路径会携带**上游写的原文**：日志（错误信封、探测消息、异常栈）与邮件通知（签到结果）。
+两者的读者都在本进程之外——日志会被贴进 issue，邮件落在一个我们既不控制也无法清除的信箱里，
+且没有任何轮换能追到它。凭据一旦上了这两条路，就不存在收回的动作。
+
+`util/log.ts` 因此有**两层**脱敏，单独任何一层都有缺口。
+
+**第一层：按键名与文本形状判定。**
+
+- **键名**（`isSecretKey()`）按**词**匹配而非子串：一个天真的 `/token/i` 会把 `totalTokens` /
+  `promptTokens` 一起遮掉，而那正是运维最需要的用量计数。`key` 本身也不是密钥（`cacheKey`），只在
+  被限定时才算（`apiKey`、`api_key`、`privateKey`）。
+- `SECRET_KEY_SHAPES` 补上那些**在分词器眼里是一个词**、因此 `SECRET_WORDS` 看不到的形状：
+  `PHPSESSID` / `JSESSIONID` / `sessionid`，以及 `remember_me`——一个持久登录 cookie，持有它等于持有
+  账号，与它所熬过的 session cookie 无异。
+- **自由文本**（`SECRET_VALUE_PATTERNS`）覆盖 `Bearer` / `Basic`、`sk-` / `ghp_` / `AKIA` 一类前缀、
+  `key=value` 形态，以及下面两类 session 凭据。
+
+**cookie/session 形态必须被覆盖，因为那正是这里最现实的一次泄漏路径。** `generic-checkin` 的凭据
+**本身就是一个 cookie**（`password` 类型的 `cookie` 字段，逐字作为 `Cookie:` 头发出）；插件把面板
+响应的原文放进 `CheckinResult.message`；调度器再把它发成邮件。三步都各自合理，串起来就是把一个
+bearer-等价的凭据送到最不可撤销的目的地。
+
+- `cookie` / `set-cookie` 同时接受 `:` 与 `=`，因为泄漏形态是**逐字照抄的请求头**；冒号之后直到行尾
+  或引号为止全都是 cookie jar，其中每一对都是 bearer-等价的，所以整段都不留。
+- **裸 `session` 只在带 `=` 时才匹配，不认 `:`**。`PHPSESSID`/`sessionid` 这类是无歧义的凭据名，两种
+  分隔符都遮；但 `session` 是一个普通英文词，认了 `:` 就会把 `session: closed after 30s` 这种散文
+  一并遮成 `[redacted]`——把运维**打开日志正是为了读的那行诊断**涂黑。脱敏遮掉答案的日志和泄漏凭据的
+  日志一样没用。
+
+**第二层：按已知的确切值脱敏**（`redactValues`）。**模式是对上游措辞的猜测，而已配置的凭据是事实。**
+一个把裸 cookie 值原样回显、前面没有任何键名的面板能打败上面每一条模式——文本里没有任何东西看起来
+像凭据，因为凭据本身不长得像凭据。持有渠道凭据的调用方必须两层都用。
+
+`MIN_REDACTABLE_SECRET_CHARS`（6）把过短的值排除在子串匹配之外：确切值脱敏替换**每一次出现**，
+所以一个单字符凭据会把整行涂黑，两字符的会在散文里撒满遮蔽标记，最后留下一份对它本要解释的那次故障
+什么都没说的日志。那么短的凭据本来也不可能靠子串匹配保护，而它带着键名出现的场合仍由第一层覆盖。
+
+**脱敏一律先于截断**（`boundedText`）：一次裁剪绝不能把只遮了一半的凭据的尾部露在外面。
+
+### 6.5 通知路径上的凭据穿线
+
+`collectChannelSecrets()`（`plugins/registry.ts`）收集一个渠道上的**全部凭据值**：渠道 `apiKey`
+加上插件声明的每一个 `password` 字段。它被导出而非各处自建，因为按确切值脱敏必须发生在插件文本
+经过的**每一个**边界（管理 API、日志、签到邮件），而第二份同样的收集逻辑会在某个插件新增一个密钥
+字段的那天落后一个字段——那种落后是静默的。插件缺失（未知或已被移除的 `pluginId`）时渠道 key
+仍然被遮。
+
+`dispatchNotification()`（`services/scheduler.ts`）是**最后一个还持有 `Channel` 的地方**，所以凭据在
+这里被交给通知层；再往下 message 只是一个字符串，一个把裸 cookie 回显给我们的面板与普通散文再也无法
+区分。
+
+两个顺序约束都是承重的：
+
+- **确切值先于模式匹配。** 模式替换会**重写文本**，一个跨在某次重写边界上的密钥此后不再逐字匹配
+  自己——先跑模式，等于给某些密钥制造一个此后永久有效的豁免。
+- **在 formatter 里做，而不是在发送时做。** 每个上游片段有独立的长度上限
+  （`MAX_NOTIFICATION_DETAIL_CHARS`，1000），存在的理由是不让一个啰嗦的上游 body 挤掉渠道名与时间戳
+  这些让邮件可行动的部分。但一个被这个上限**斩成两半**的凭据在下游同样不再匹配自己，于是两半都照原样
+  发出去——而两半凭据对任何拿到邮件的人来说仍然是很强的线索。因此 `formatCheckinNotification()`
+  在切之前就先按确切值脱敏；`sendEmail` 随后对拼装好的主题与正文再做
+  一遍，作为覆盖所有调用方（包括将来新增的）的收口。
+
+### 6.6 每日签到的重试预算
+
+只有**整批干净完成**的 sweep 才认领「今天已执行」的标记（`lastFiredDay`）——这条本身是对的，
+一次部分成功不该让剩下的渠道等到明天。但它与「失败就按 `CHECKIN_RETRY_DELAY_MS`（5min）重试」组合
+起来，就让一个**永久失败**的签到永远重试下去：按这个间隔算约合每天 192 次上游请求，全部打在那个
+**已经坏掉的账号**上——也就是最可能因此被限流或被标记为滥用的那个账号。而运维只被通知一次，因为通知
+在结果**发生变化**时才触发（`notifyOnOutcomeChange`），此后就是无声的持续敲门。
+
+**过期的面板凭据不是瞬时故障，它是这类密钥的常态终局**，而且每次失败得一模一样。重试要覆盖的是上游
+的一次抖动，不是这个。
+
+`createCheckinSchedulerRunner()` 因此按天累计失败的 sweep 次数，达到 `MAX_CHECKIN_ATTEMPTS_PER_DAY`
+（12）时**主动认领当天的标记**——认领标记正是让重试循环停到明天的那个动作——并留下一条说明预算已
+用尽的告警。在 5min 的重试间隔上这个预算约合一小时，对一次抖动足够宽裕；熬过这一小时仍在失败的凭据
+需要的是一个人，而不是又一个请求。
+
+**跨日时预算重置**：`failedAttemptsDay` 与当天的 day key 不一致就把计数归零。签到面板的配额与凭据
+本身就是按天翻篇的，昨天的耗尽不能带进今天——否则一个昨夜恰好赶上上游停机的渠道会被**永久**排除在
+签到之外，直到有人注意到并手动触发，而这正是这套调度存在的目的所反过来的样子。
 
 ---
 

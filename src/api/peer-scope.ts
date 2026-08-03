@@ -88,6 +88,18 @@ export function chatKey(scope: string): string {
 }
 
 /**
+ * Bucket for rejected admin credentials.
+ *
+ * Separate from the proxy and chat buckets because the admin plane holds every
+ * channel credential the gateway has: a guessing burst against it must not be
+ * able to spend a budget an operator needs, and must not be maskable as ordinary
+ * traffic on a shared counter.
+ */
+export function adminAuthFailureKey(scope: string): string {
+	return `admin-auth|${scope}`
+}
+
+/**
  * Bucket for chat asset uploads specifically, drawn in addition to `chatKey`.
  *
  * An upload is the only chat request that writes an unbounded amount to disk, so

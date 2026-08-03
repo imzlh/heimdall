@@ -1,6 +1,10 @@
 import type { Context, MiddlewareHandler } from "hono"
 import { getConnInfo } from "hono/deno"
 import { extractBearer, isLoopbackAddress, timingSafeEqual } from "../../util/auth.ts"
+import { checkRateLimit } from "../../util/ratelimit.ts"
+import { adminAuthFailureKey, peerScope } from "../peer-scope.ts"
+import { ADMIN_AUTH_FAILURES_PER_MIN } from "../../config/constants.ts"
+import { log } from "../../util/log.ts"
 
 /** Resolve the real transport peer address; overridable in tests. */
 export type PeerAddressResolver = (c: Context) => string | undefined
@@ -26,6 +30,7 @@ function defaultPeerAddress(c: Context): string | undefined {
 export function adminAuth(
 	token?: string,
 	peerAddress: PeerAddressResolver = defaultPeerAddress,
+	failuresPerMin: number = ADMIN_AUTH_FAILURES_PER_MIN,
 ): MiddlewareHandler {
 	return async (c, next) => {
 		let requestUrl: URL
@@ -89,6 +94,17 @@ export function adminAuth(
 			}
 		}
 		if (!presented || !timingSafeEqual(presented, token)) {
+			// Meter the rejection. An unmetered 401 costs a caller nothing, so the only
+			// thing between an exposed admin plane and every channel credential it
+			// holds is the length of a token this gateway only WARNS about. The bucket
+			// is its own, so guessing cannot deny service to an operator working from
+			// the same address.
+			if (!checkRateLimit(adminAuthFailureKey(peerScope(peerAddress(c))), failuresPerMin)) {
+				log.warn("admin auth failure rate limit reached", { peer: peerScope(peerAddress(c)) })
+				return c.json({
+					error: { message: "too many failed attempts", type: "rate_limit_error" },
+				}, 429)
+			}
 			c.header("WWW-Authenticate", 'Basic realm="Heimdall", Bearer realm="Heimdall"')
 			return c.json({ error: { message: "unauthorized", type: "auth_error" } }, 401)
 		}

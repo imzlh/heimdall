@@ -1,4 +1,10 @@
-import type { ChatContentPart, ChatMessage, ChatServerEvent } from "../types/chat.ts"
+import type {
+	ChatAsset,
+	ChatContentPart,
+	ChatMessage,
+	ChatServerEvent,
+	ChatTextPart,
+} from "../types/chat.ts"
 import {
 	assetDataUrl,
 	createChatAsset,
@@ -36,6 +42,7 @@ import {
 } from "../streaming/sse.ts"
 import { cancelReader } from "../streaming/pump.ts"
 import { normalizeModelId } from "../core/models/normalize.ts"
+import { getImageModels } from "../core/models/discovery.ts"
 import { boundText, log } from "../util/log.ts"
 
 export interface SendChatInput {
@@ -80,6 +87,55 @@ const RUN_DEADLINE_MS = 15 * 60_000
 const MAX_COMPLETION_TOKENS = 8192
 
 /**
+ * Tool-call rounds allowed in one text run.
+ *
+ * Each round is a fresh upstream completion whose prompt carries every previous
+ * round's text plus the tool transcript, so an unbounded loop bills a growing
+ * request over and over with nothing to show for it. Three rounds is enough for
+ * the answers this tool exists to produce — a picture, a comment on it, and a
+ * second picture — and past that the model is not making progress. Exceeding it
+ * withdraws the tool for the rest of the run rather than failing, so the reader
+ * still receives whatever the model has to say.
+ */
+const MAX_IMAGE_TOOL_ROUNDS = 3
+
+/**
+ * Images generated in one text run.
+ *
+ * Independent of the round cap because one round may request several images at
+ * once: without this, a single round of parallel tool calls could generate as
+ * many images as the model cared to ask for, each one a full upstream generation
+ * and up to MAX_CHAT_ASSET_BYTES on disk. Four is the same ceiling the history
+ * builder inlines (`MAX_INLINE_IMAGES`), so no run can produce more images than
+ * the next turn is able to show the model.
+ */
+const MAX_TOOL_GENERATED_IMAGES = 4
+
+/**
+ * Tool calls honoured from a single round.
+ *
+ * A malformed or adversarial upstream can put an arbitrary number of entries in
+ * one `tool_calls` array. The protocol requires a `tool` reply for every call id
+ * we acknowledge, so an unbounded array becomes an unbounded set of messages
+ * carried in every subsequent round's prompt. Calls past this are dropped before
+ * the transcript is built, which keeps the request shape sound.
+ */
+const MAX_TOOL_CALLS_PER_ROUND = 4
+
+/**
+ * Accumulated JSON argument characters per tool call.
+ *
+ * `function.arguments` arrives as fragments that are concatenated, so a provider
+ * that never stops sending them would grow one string without limit while the
+ * stream stays inside its idle timeout. The only argument this tool takes is an
+ * image prompt, which no honest caller writes 32k characters of.
+ */
+const MAX_TOOL_ARGUMENT_CHARS = 32_768
+
+/** Bound for a tool-failure reason handed back to the model. */
+const MAX_TOOL_ERROR_CHARS = 200
+
+/**
  * Newest messages included in the `conversation` event that opens a send.
  *
  * The event is the client's resume snapshot, not the model's prompt, so it needs
@@ -112,6 +168,12 @@ export interface ChatOrchestratorOptions {
 	/** Overridable so tests do not have to wait out the real deadline. */
 	runDeadlineMs?: number
 	bookkeeping?: ChatRunBookkeeping
+	/**
+	 * Models that can actually generate an image. Injectable so a test can state
+	 * the capability directly instead of standing up channels and capability
+	 * records to drive the cached catalog.
+	 */
+	imageModels?: (chatModel?: string) => Promise<string[]>
 }
 
 export type ChatForwarder = (
@@ -120,11 +182,25 @@ export type ChatForwarder = (
 	options?: ForwardOptions,
 ) => Promise<Response>
 
+interface OAIToolCall {
+	id: string
+	type: "function"
+	function: { name: string; arguments: string }
+}
+
+/**
+ * One prompt message. `tool_calls` and `tool_call_id` exist only for the
+ * in-memory tool transcript a run builds between rounds; nothing here is ever
+ * persisted as a chat message, because `ChatContentPart` has no shape for a tool
+ * call and inventing one would change the stored schema and every renderer.
+ */
 interface OAIMessage {
-	role: "system" | "user" | "assistant"
+	role: "system" | "user" | "assistant" | "tool"
 	content:
 		| string
 		| Array<{ type: "text"; text: string } | { type: "image_url"; image_url: { url: string } }>
+	tool_calls?: OAIToolCall[]
+	tool_call_id?: string
 }
 
 function textOf(parts: ChatContentPart[]): string {
@@ -287,15 +363,98 @@ function syntheticInbound(path: string, body: unknown) {
 }
 
 /**
+ * A tool call assembled out of streamed fragments.
+ *
+ * `id` and `name` arrive once, on the fragment that opens the call; `arguments`
+ * arrives as string pieces that concatenate into JSON. Keeping them separate
+ * from the parsed arguments means a call whose JSON never becomes valid is still
+ * identifiable, which is what lets the run answer it with an error result
+ * instead of stalling the model on a call it never hears back about.
+ */
+interface AccumulatedToolCall {
+	id: string
+	name: string
+	arguments: string
+}
+
+interface OpenAIStreamResult {
+	text: string
+	toolCalls: AccumulatedToolCall[]
+	finishReason: string | null
+}
+
+/** Fragment shape used by every OpenAI-compatible upstream for a streamed call. */
+interface StreamedToolCallFragment {
+	index?: number
+	id?: string
+	type?: string
+	function?: { name?: string; arguments?: string }
+}
+
+/**
+ * Merge one streamed `delta.tool_calls` array into the run's accumulator.
+ *
+ * Fragments are keyed by `index` rather than by array position: a provider may
+ * send only the entries that changed in a given chunk, so position within the
+ * delta says nothing about which call is being extended. Dropping the key and
+ * appending would splice two parallel calls' arguments into one unparseable
+ * string.
+ */
+function accumulateToolCallFragments(
+	into: Map<number, AccumulatedToolCall>,
+	fragments: StreamedToolCallFragment[],
+): void {
+	for (const fragment of fragments) {
+		const index = typeof fragment.index === "number" && Number.isInteger(fragment.index)
+			? fragment.index
+			: 0
+		let entry = into.get(index)
+		if (!entry) {
+			// Bounded so a provider cannot open unlimited parallel calls; the round
+			// cap below trims what survives, and this keeps the map itself finite.
+			if (into.size >= MAX_TOOL_CALLS_PER_ROUND) continue
+			entry = { id: "", name: "", arguments: "" }
+			into.set(index, entry)
+		}
+		if (typeof fragment.id === "string" && fragment.id && !entry.id) entry.id = fragment.id
+		const name = fragment.function?.name
+		if (typeof name === "string" && name && !entry.name) entry.name = name
+		const args = fragment.function?.arguments
+		if (typeof args === "string" && args) {
+			// Truncating rather than throwing keeps a runaway argument stream from
+			// failing a run that has already produced usable text and images; the
+			// resulting JSON simply fails to parse and the call gets an error result.
+			if (entry.arguments.length < MAX_TOOL_ARGUMENT_CHARS) {
+				entry.arguments += args.slice(0, MAX_TOOL_ARGUMENT_CHARS - entry.arguments.length)
+			}
+		}
+	}
+}
+
+/** Order calls by their provider-assigned index so the transcript is stable. */
+function orderedToolCalls(calls: Map<number, AccumulatedToolCall>): AccumulatedToolCall[] {
+	return [...calls.entries()]
+		.sort((a, b) => a[0] - b[0])
+		.map(([, call]) => call)
+		.filter((call) => call.name)
+		.slice(0, MAX_TOOL_CALLS_PER_ROUND)
+}
+
+/**
  * Parse an OpenAI chat SSE body. Accumulates assistant text once in `full` and
- * invokes `onDelta(delta, fullSoFar)` for each content delta. The returned
- * string is the sole source of truth for the final completion text.
+ * invokes `onDelta(delta, fullSoFar)` for each content delta. The returned text
+ * is the sole source of truth for the round's completion text.
+ *
+ * Tool calls are accumulated alongside the text: a stream that carries them and
+ * is read for `delta.content` alone looks like an empty completion, so the model's
+ * request for an image would be silently discarded and the run would fail on text
+ * it never actually sent.
  */
 async function parseOpenAIStream(
 	res: Response,
 	onDelta: (delta: string, fullSoFar: string) => void | Promise<void>,
 	signal?: AbortSignal,
-): Promise<string> {
+): Promise<OpenAIStreamResult> {
 	if (!res.body) throw new Error("upstream returned empty stream")
 	const reader = res.body.getReader()
 	const abort = () => void reader.cancel().catch(() => {})
@@ -304,6 +463,8 @@ async function parseOpenAIStream(
 	const decoder = new TextDecoder()
 	const parser = new SseParser()
 	let full = ""
+	const toolCalls = new Map<number, AccumulatedToolCall>()
+	let finishReason: string | null = null
 	let terminal = false
 	let readerDone = false
 	const consume = async (event: SseEvent): Promise<void> => {
@@ -319,11 +480,18 @@ async function parseOpenAIStream(
 		if (protocolError) throw protocolError
 		try {
 			const chunk = JSON.parse(data)
-			const delta = chunk.choices?.[0]?.delta?.content
+			const choice = chunk.choices?.[0]
+			const delta = choice?.delta?.content
 			if (typeof delta === "string" && delta.length > 0) {
 				full += delta
 				await onDelta(delta, full)
 			}
+			const fragments = choice?.delta?.tool_calls
+			if (Array.isArray(fragments)) {
+				accumulateToolCallFragments(toolCalls, fragments as StreamedToolCallFragment[])
+			}
+			const finish = choice?.finish_reason
+			if (typeof finish === "string" && finish) finishReason = finish
 		} catch (err) {
 			// JSON validity was checked above; only unexpected payload access errors
 			// reach here and must fail the run rather than persist a false success.
@@ -362,7 +530,7 @@ async function parseOpenAIStream(
 			}
 		}
 		if (signal?.aborted) throw new DOMException("Aborted", "AbortError")
-		return full
+		return { text: full, toolCalls: orderedToolCalls(toolCalls), finishReason }
 	} finally {
 		signal?.removeEventListener("abort", abort)
 		if (!readerDone) await cancelReader(reader)
@@ -380,6 +548,35 @@ function extractTextCompletion(data: unknown): string {
 			.join("")
 	}
 	return ""
+}
+
+/**
+ * Tool calls from a non-streamed completion body.
+ *
+ * A run always asks for `stream: true`, but an upstream is free to answer with a
+ * single JSON body anyway (and the gateway's own protocol conversion may produce
+ * one). Reading calls only from the streaming path would make the tool work or
+ * not depending on how the provider chose to frame its reply.
+ */
+function extractToolCalls(data: unknown): AccumulatedToolCall[] {
+	const obj = data as {
+		choices?: Array<{ message?: { tool_calls?: unknown } }>
+	} | null
+	const raw = obj?.choices?.[0]?.message?.tool_calls
+	if (!Array.isArray(raw)) return []
+	const out: AccumulatedToolCall[] = []
+	for (const entry of raw.slice(0, MAX_TOOL_CALLS_PER_ROUND)) {
+		const call = entry as { id?: unknown; function?: { name?: unknown; arguments?: unknown } }
+		const name = call.function?.name
+		if (typeof name !== "string" || !name) continue
+		const args = call.function?.arguments
+		out.push({
+			id: typeof call.id === "string" ? call.id : "",
+			name,
+			arguments: typeof args === "string" ? args.slice(0, MAX_TOOL_ARGUMENT_CHARS) : "",
+		})
+	}
+	return out
 }
 
 function isAbortError(err: unknown): boolean {
@@ -448,64 +645,399 @@ async function chatFailureMessage(res: Response): Promise<string> {
 	return fallback
 }
 
-async function runTextCompletion(
-	conversationId: string,
-	assistant: ChatMessage,
-	model: string,
-	emit: EmitChatEvent,
-	options: ChatRunOptions,
-	forwarder: ChatForwarder,
-): Promise<ChatMessage> {
-	const messages = await buildOpenAIMessages(conversationId)
-	const path = "/api/chat/message"
-	const started = Date.now()
-	const resultRecorded = { value: false }
-	// Stats are advisory; never let a stalled KV write delay upstream selection.
-	void recordInferenceStart(model).catch(() => {})
-	const res = await forwarder(
-		syntheticInbound("/v1/chat/completions", {
-			model,
-			messages,
-			stream: true,
-			max_tokens: MAX_COMPLETION_TOKENS,
-		}),
-		chatStatsHooks(model, path, started, resultRecorded),
-		{ signal: options.signal },
-	)
-	if (!res.ok) {
-		void recordInferenceGatewayFailure(model, {
-			started,
-			method: "POST",
-			path,
-			status: res.status,
-			consoleLog: false,
-			skip: resultRecorded.value,
-		}).catch(() => {})
-		throw new Error(await chatFailureMessage(res))
+/** Name the model calls; also the key the tool result is matched back on. */
+const GENERATE_IMAGE_TOOL = "generate_image"
+
+/**
+ * The `generate_image` tool as the model sees it.
+ *
+ * The description states that the image is already displayed, because a model
+ * told only that generation succeeded writes its follow-up prose as if the
+ * reader cannot see the result — describing the picture in words, offering to
+ * send it, or asking whether it arrived. It also has no way to attach an image
+ * itself, so a model that believes delivery is still its job will try to emit a
+ * URL or base64 blob into the answer text.
+ */
+const generateImageTool = {
+	type: "function" as const,
+	function: {
+		name: GENERATE_IMAGE_TOOL,
+		description:
+			"Generate an image from a text prompt and place it inline in your reply at this point. " +
+			"The image is rendered for the user as soon as it is generated, so it is already " +
+			"visible to them: do not describe it as if they cannot see it, do not restate its " +
+			"contents at length, and never attempt to send image data or a link yourself. " +
+			// Left to itself a model will write a markdown image around whatever
+			// identifier it can find. That renders as a real <img> against a host it
+			// invented, so the reader gets a broken image where one already worked.
+			"Do not write markdown image syntax, a URL, or any reference to the image: it is " +
+			"already in place and writing one produces a second, broken image. " +
+			"Continue your reply normally after calling this. " +
+			// A model that invents a placeholder such as "[image generated: ...]" after a
+			// failure reads as success to the user, who then sees prose describing a
+			// picture that is not there and has no way to tell why.
+			"If the result reports ok:false, no image exists: say plainly that the image " +
+			"could not be generated and why, and never write a placeholder or a description " +
+			"standing in for one. " +
+			// Without this a model that wants to revise tends to resend its whole answer,
+			// and the reply is stored twice over with the image stranded in the middle.
+			"Text you already wrote before this call is kept, so continue from where you " +
+			"left off rather than repeating it.",
+		parameters: {
+			type: "object",
+			properties: {
+				prompt: {
+					type: "string",
+					description: "A detailed, self-contained description of the image to generate. " +
+						"It is used verbatim and has no access to the conversation, so include " +
+						"every relevant subject, style and composition detail.",
+				},
+			},
+			required: ["prompt"],
+			additionalProperties: false,
+		},
+	},
+}
+
+/**
+ * Models that answered 4xx to a request carrying `tools`.
+ *
+ * The cap exists because the key is a client-supplied model id: without it, a
+ * caller sending a fresh random model on every request would grow this set for
+ * the lifetime of the process. 64 is far more distinct models than a deployment
+ * routes through chat, so in practice nothing is ever evicted; when it is, the
+ * only cost is one wasted tools attempt that the fallback already handles.
+ */
+const MAX_TOOL_REJECTING_MODELS = 64
+
+class ToolRejectingModels {
+	#models = new Set<string>()
+
+	has(model: string): boolean {
+		return this.#models.has(model)
 	}
+
+	record(model: string): void {
+		if (this.#models.has(model)) return
+		if (this.#models.size >= MAX_TOOL_REJECTING_MODELS) {
+			const oldest = this.#models.values().next().value
+			if (oldest !== undefined) this.#models.delete(oldest)
+		}
+		this.#models.add(model)
+		log.info("model rejected the image tool; future chat runs will omit it", { model })
+	}
+}
+
+/** Everything a text run needs that does not change between its rounds. */
+interface TextRunContext {
+	conversationId: string
+	assistant: ChatMessage
+	/** The model holding the conversation; it is not the one that draws. */
+	model: string
+	/** Resolved image-capable model, or undefined when nothing can generate. */
+	imageModel?: string
+	emit: EmitChatEvent
+	options: ChatRunOptions
+	forwarder: ChatForwarder
+	toolRejecting: ToolRejectingModels
+}
+
+interface CompletionRound {
+	text: string
+	toolCalls: AccumulatedToolCall[]
+}
+
+/**
+ * Issue one upstream completion, optionally offering the image tool.
+ *
+ * `allowToolRetry` guards the one-shot fallback for an upstream that rejects an
+ * unexpected `tools` field. Without it a model that 400s on `tools` would lose
+ * ordinary text chat entirely the moment an image endpoint became available,
+ * which is a far worse regression than not offering the tool.
+ */
+async function requestCompletionRound(
+	ctx: TextRunContext,
+	messages: OAIMessage[],
+	offerTools: boolean,
+	allowToolRetry: boolean,
+	onDelta: (delta: string, fullSoFar: string) => void | Promise<void>,
+): Promise<CompletionRound> {
+	const path = "/api/chat/message"
+	const send = async (withTools: boolean): Promise<{ res: Response; started: number }> => {
+		const started = Date.now()
+		const resultRecorded = { value: false }
+		// Stats are advisory; never let a stalled KV write delay upstream selection.
+		void recordInferenceStart(ctx.model).catch(() => {})
+		const res = await ctx.forwarder(
+			syntheticInbound("/v1/chat/completions", {
+				model: ctx.model,
+				messages,
+				stream: true,
+				max_tokens: MAX_COMPLETION_TOKENS,
+				...(withTools ? { tools: [generateImageTool] } : {}),
+			}),
+			chatStatsHooks(ctx.model, path, started, resultRecorded),
+			{ signal: ctx.options.signal },
+		)
+		if (!res.ok) {
+			void recordInferenceGatewayFailure(ctx.model, {
+				started,
+				method: "POST",
+				path,
+				status: res.status,
+				consoleLog: false,
+				skip: resultRecorded.value,
+			}).catch(() => {})
+		}
+		return { res, started }
+	}
+
+	let { res } = await send(offerTools)
+	if (!res.ok && offerTools && allowToolRetry && res.status >= 400 && res.status < 500) {
+		// The body is abandoned deliberately: the retry's answer replaces it, and
+		// leaving it unread holds the upstream connection open.
+		await res.body?.cancel().catch(() => {})
+		ctx.toolRejecting.record(ctx.model)
+		res = (await send(false)).res
+	}
+	if (!res.ok) throw new Error(await chatFailureMessage(res))
+
 	const contentType = res.headers.get("content-type") ?? ""
-	let text = ""
 	if (contentType.includes("text/event-stream")) {
 		// parseOpenAIStream is the only place that concatenates deltas.
-		text = await parseOpenAIStream(res, async (delta, fullSoFar) => {
-			updateChatMessage(assistant.id, {
-				status: "streaming",
-				content: [{ type: "text", text: fullSoFar }],
-				model,
-			})
-			await emit({ type: "delta", messageId: assistant.id, text: delta })
-		}, options.signal)
-	} else {
-		const data = await res.json().catch(() => null)
-		text = extractTextCompletion(data)
-		if (text) await emit({ type: "delta", messageId: assistant.id, text })
+		const result = await parseOpenAIStream(res, onDelta, ctx.options.signal)
+		return { text: result.text, toolCalls: result.toolCalls }
 	}
-	if (!text.trim()) throw new Error("empty completion response")
-	return updateChatMessage(assistant.id, {
-		status: "complete",
-		content: [{ type: "text", text }],
-		model,
-	})!
+	const data = await res.json().catch(() => null)
+	const text = extractTextCompletion(data)
+	if (text) await onDelta(text, text)
+	return { text, toolCalls: extractToolCalls(data) }
+}
+
+/**
+ * Run the model's image request and report the outcome back to it.
+ *
+ * A failure is returned as a tool result rather than thrown: the model asked for
+ * an image inside an answer it is still writing, so failing the run would
+ * discard text the reader can already see and replace it with an error. Handing
+ * back `{"ok":false}` lets the model say the picture could not be made.
+ */
+async function executeImageTool(
+	ctx: TextRunContext,
+	call: AccumulatedToolCall,
+	remainingImages: number,
+): Promise<{ result: string; asset?: ChatAsset }> {
+	if (call.name !== GENERATE_IMAGE_TOOL) {
+		return { result: JSON.stringify({ ok: false, error: "unknown tool" }) }
+	}
+	if (!ctx.imageModel) {
+		return { result: JSON.stringify({ ok: false, error: "image generation is unavailable" }) }
+	}
+	if (remainingImages <= 0) {
+		return {
+			result: JSON.stringify({ ok: false, error: "image limit for this reply was reached" }),
+		}
+	}
+	let prompt: string
+	try {
+		const parsed = JSON.parse(call.arguments || "{}") as { prompt?: unknown }
+		prompt = typeof parsed.prompt === "string" ? parsed.prompt.trim() : ""
+	} catch {
+		return { result: JSON.stringify({ ok: false, error: "arguments were not valid JSON" }) }
+	}
+	if (!prompt) return { result: JSON.stringify({ ok: false, error: "prompt is required" }) }
+	try {
+		const asset = await generateImageAsset(prompt, ctx.imageModel, ctx.options, ctx.forwarder)
+		// Emitted the moment it exists so the page can show the image while the
+		// model is still writing the prose that follows it.
+		await ctx.emit({ type: "asset", asset, messageId: ctx.assistant.id })
+		// Deliberately nothing identifying the image goes back — not the bytes, not
+		// a URL, and not the asset id. The bytes would consume the context window
+		// for something the model has been told the reader can already see, and an
+		// id is worse than useless: given one, a model will invent a URL around it
+		// and emit a markdown image. That renders as a real <img> pointing at a
+		// third-party host, so the reader gets a broken image and the request leaks
+		// the id off-origin. The gateway has already placed the image; the model
+		// only needs to know it worked.
+		return { result: JSON.stringify({ ok: true, placed: true }), asset }
+	} catch (err) {
+		// An abort is the run ending, not a tool failure; it must not be reported to
+		// the model as one and then answered around.
+		if (isAbortError(err) || ctx.options.signal?.aborted) throw err
+		const message = err instanceof Error ? err.message : String(err)
+		return {
+			result: JSON.stringify({ ok: false, error: boundText(message, MAX_TOOL_ERROR_CHARS) }),
+		}
+	}
+}
+
+/**
+ * Strip markdown images from prose written after a generation already succeeded.
+ *
+ * The tool result deliberately carries no URL and no id, so an image reference in
+ * later text was invented by the model. `isSafeUrl` in the page admits any https
+ * URL as an `<img src>`, so a fabricated one renders as a real image element: the
+ * reader sees a broken image beside the working one, and the browser makes a
+ * request to a host that does not exist. The alt text is kept because it is
+ * usually a caption worth reading.
+ *
+ * Scoped to runs that have already produced an image. Before that, a markdown
+ * image can only have come from the conversation and is the model's to write.
+ */
+function stripFabricatedImageMarkdown(text: string): string {
+	return text.replace(/!\[([^\]]*)\]\([^)\s]*\s*[^)]*\)/g, (_match, alt: string) => alt)
+}
+
+function assetPart(asset: ChatAsset): ChatContentPart {
+	return {
+		type: "asset",
+		assetId: asset.id,
+		kind: asset.kind,
+		mime: asset.mime,
+		name: asset.name,
+		url: asset.url,
+	}
+}
+
+async function runTextCompletion(ctx: TextRunContext): Promise<ChatMessage> {
+	const messages = await buildOpenAIMessages(ctx.conversationId)
+	/**
+	 * Parts already finished, in the order they were produced: text runs and the
+	 * images generated between them.
+	 *
+	 * Writing `[{ type: "text", text: fullSoFar }]` on each delta — replacing the
+	 * whole content array — would erase any image generated earlier in the same
+	 * turn, and because `updateChatMessage` rebuilds `message_assets` from the
+	 * content it writes, it would also unlink that asset and leave it eligible for
+	 * reclamation. The image would vanish from the transcript and its file would
+	 * be deleted out from under the page still displaying it.
+	 */
+	const completed: ChatContentPart[] = []
+	let roundText = ""
+
+	const persist = (status: "streaming" | "complete"): ChatMessage | null => {
+		const parts = roundText ? [...completed, { type: "text", text: roundText } as ChatTextPart] : [
+			...completed,
+		]
+		return updateChatMessage(ctx.assistant.id, {
+			status,
+			// The assistant row keeps the chat model: it holds the conversation even
+			// when an image inside the answer came from a different one.
+			model: ctx.model,
+			content: parts.length > 0 ? parts : [{ type: "text", text: "" }],
+		})
+	}
+
+	// A model that cannot be served an image, or that has already refused a
+	// request carrying `tools`, is never offered one.
+	let offerTools = Boolean(ctx.imageModel) && !ctx.toolRejecting.has(ctx.model)
+	// Only the first request of a run may fall back: a later 4xx is about this
+	// conversation's content, and retrying it without tools would drop the
+	// transcript the model is mid-way through using.
+	let allowToolRetry = true
+	let imagesRemaining = MAX_TOOL_GENERATED_IMAGES
+	/** Set once a generation succeeds, which is when invented image markup starts. */
+	let generatedAny = false
+
+	for (let round = 0;; round++) {
+		roundText = ""
+		const completion = await requestCompletionRound(
+			ctx,
+			messages,
+			offerTools,
+			allowToolRetry,
+			async (delta, fullSoFar) => {
+				roundText = fullSoFar
+				persist("streaming")
+				await ctx.emit({ type: "delta", messageId: ctx.assistant.id, text: delta })
+			},
+		)
+		allowToolRetry = false
+		// Once an image exists in this reply, the gateway has given the model no URL
+		// to cite, so any image markup here is fabricated and would render as a
+		// second, broken image.
+		roundText = generatedAny ? stripFabricatedImageMarkdown(completion.text) : completion.text
+		// Close the round's text before anything else is appended, so an image
+		// generated next lands after the prose that introduced it.
+		//
+		// A model asked to continue often restates everything it has already
+		// written and appends the rest. Storing that verbatim repeats the prose,
+		// with any image generated in between stranded between the two copies. Only
+		// the portion that is genuinely new is kept, which leaves each sentence
+		// once and every image where the model chose to put it.
+		if (roundText) {
+			// The comparison is against the last text part, provided only assets
+			// follow it: those are already visible to the reader and must not move.
+			let lastTextAt = -1
+			for (let i = completed.length - 1; i >= 0; i--) {
+				const part = completed[i]
+				if (part.type === "text") {
+					lastTextAt = i
+					break
+				}
+				if (part.type !== "asset") break
+			}
+			const previous = lastTextAt >= 0 ? completed[lastTextAt] as ChatTextPart : undefined
+			if (previous?.text && roundText.startsWith(previous.text)) {
+				const addition = roundText.slice(previous.text.length)
+				if (lastTextAt === completed.length - 1) {
+					// Nothing between them, so the two runs are one paragraph.
+					completed[lastTextAt] = { type: "text", text: roundText }
+				} else if (addition) {
+					completed.push({ type: "text", text: addition })
+				}
+			} else {
+				completed.push({ type: "text", text: roundText })
+			}
+		}
+		roundText = ""
+
+		// Tool calls returned when the tool was not offered are ignored rather than
+		// executed: honouring them would reopen the loop the caps just closed, so
+		// the run would have no bound at all.
+		if (!offerTools || completion.toolCalls.length === 0) break
+
+		messages.push({
+			role: "assistant",
+			content: completion.text,
+			tool_calls: completion.toolCalls.map((call, index) => ({
+				// A provider that omits the id still needs one the tool reply can
+				// reference, or the transcript is unmatched and the next round 400s.
+				id: call.id || `call_${round}_${index}`,
+				type: "function" as const,
+				function: { name: call.name, arguments: call.arguments },
+			})),
+		})
+		for (const [index, call] of completion.toolCalls.entries()) {
+			const { result, asset } = await executeImageTool(ctx, call, imagesRemaining)
+			if (asset) {
+				imagesRemaining--
+				generatedAny = true
+				completed.push(assetPart(asset))
+				// Durable before the next round begins: a failure mid-loop must not
+				// lose an image whose asset row already exists.
+				persist("streaming")
+			}
+			messages.push({
+				role: "tool",
+				tool_call_id: call.id || `call_${round}_${index}`,
+				content: result,
+			})
+		}
+
+		// Either cap withdraws the tool and lets the model finish in prose. Failing
+		// here instead would throw away an answer that is already part-written and
+		// part-illustrated, which is a worse outcome than one fewer picture.
+		if (round + 1 >= MAX_IMAGE_TOOL_ROUNDS || imagesRemaining <= 0) offerTools = false
+	}
+
+	// A run that produced an image and no prose is a complete answer; requiring
+	// text would fail it and discard the image.
+	const hasContent = completed.some((part) =>
+		part.type === "asset" || (part.type === "text" && part.text.trim())
+	)
+	if (!hasContent) throw new Error("empty completion response")
+	return persist("complete")!
 }
 
 async function downloadGeneratedImage(
@@ -1013,14 +1545,20 @@ export function downloadGeneratedImageUrlForTesting(
 	return downloadGeneratedImageUrl(raw, signal, deps)
 }
 
-async function runImageGeneration(
+/**
+ * Generate one image and store it as an asset.
+ *
+ * Shared by the explicit image mode and the `generate_image` tool so both reach
+ * the provider with the same request shape and the same size/host validation on
+ * the way back. A second, tool-only generation path would let the two disagree
+ * about which providers and responses are acceptable.
+ */
+async function generateImageAsset(
 	prompt: string,
-	assistant: ChatMessage,
 	model: string,
-	emit: EmitChatEvent,
 	options: ChatRunOptions,
 	forwarder: ChatForwarder,
-): Promise<ChatMessage> {
+): Promise<ChatAsset> {
 	const path = "/api/chat/message"
 	const started = Date.now()
 	const resultRecorded = { value: false }
@@ -1058,21 +1596,25 @@ async function runImageGeneration(
 	const first = data?.data?.[0]
 	if (!first) throw new Error("empty image generation response")
 	const img = await downloadGeneratedImage(first, options.signal)
-	const asset = await createChatAsset({ ...img, kind: "generated_image" })
+	return await createChatAsset({ ...img, kind: "generated_image" })
+}
+
+async function runImageGeneration(
+	prompt: string,
+	assistant: ChatMessage,
+	model: string,
+	emit: EmitChatEvent,
+	options: ChatRunOptions,
+	forwarder: ChatForwarder,
+): Promise<ChatMessage> {
+	const asset = await generateImageAsset(prompt, model, options, forwarder)
 	await emit({ type: "asset", asset, messageId: assistant.id })
 	return updateChatMessage(assistant.id, {
 		status: "complete",
 		model,
 		content: [
 			{ type: "text", text: prompt },
-			{
-				type: "asset",
-				assetId: asset.id,
-				kind: asset.kind,
-				mime: asset.mime,
-				name: asset.name,
-				url: asset.url,
-			},
+			assetPart(asset),
 		],
 	})!
 }
@@ -1089,11 +1631,49 @@ export class ChatOrchestrator {
 	#forwarder: ChatForwarder
 	#runDeadlineMs: number
 	#bookkeeping: ChatRunBookkeeping
+	#imageModels: (chatModel?: string) => Promise<string[]>
+	/**
+	 * Held on the orchestrator rather than at module scope so the memory of a
+	 * tools-rejecting model lives exactly as long as the process that observed it,
+	 * and so one test's fake upstream cannot teach another test's orchestrator to
+	 * stop sending tools.
+	 */
+	#toolRejecting = new ToolRejectingModels()
 
 	constructor(forwarder: ChatForwarder = forwardInference, options: ChatOrchestratorOptions = {}) {
 		this.#forwarder = forwarder
 		this.#runDeadlineMs = options.runDeadlineMs ?? RUN_DEADLINE_MS
 		this.#bookkeeping = options.bookkeeping ?? defaultBookkeeping
+		this.#imageModels = options.imageModels ?? getImageModels
+	}
+
+	/**
+	 * Pick the model that will execute `generate_image`, or undefined when the
+	 * tool must not be offered at all.
+	 *
+	 * The conversation's own choice wins when it can genuinely generate; otherwise
+	 * the first capable model is used. Returning undefined for an empty catalog is
+	 * the point: offering a tool the gateway cannot execute invites the model to
+	 * promise the reader an image that can never arrive.
+	 *
+	 * A discovery failure is treated as "no image model" rather than as a run
+	 * failure — the conversation still works, it just has no tool.
+	 */
+	async #resolveToolImageModel(
+		preferred: string,
+		chatModel: string,
+	): Promise<string | undefined> {
+		let available: string[]
+		try {
+			available = await this.#imageModels(chatModel)
+		} catch (err) {
+			log.warn("image model discovery failed; chat runs will not offer the image tool", {
+				error: err instanceof Error ? err.message : String(err),
+			})
+			return undefined
+		}
+		if (available.length === 0) return undefined
+		return available.includes(preferred) ? preferred : available[0]
 	}
 
 	/**
@@ -1233,7 +1813,19 @@ export class ChatOrchestrator {
 					options,
 					this.#forwarder,
 				)
-				: await runTextCompletion(conversation.id, assistant, model, emit, options, this.#forwarder)
+				: await runTextCompletion({
+					conversationId: conversation.id,
+					assistant,
+					model,
+					// Resolved per run, not per conversation: the catalog changes as
+					// channels are enabled and probed, so a conversation started
+					// without image capability gains the tool as soon as one appears.
+					imageModel: await this.#resolveToolImageModel(imageModel, model),
+					emit,
+					options,
+					forwarder: this.#forwarder,
+					toolRejecting: this.#toolRejecting,
+				})
 			// The completion is durable from here. Claim the terminal before any
 			// bookkeeping so a failure while recording it cannot fall into the error
 			// branch and overwrite the answer that was already written.

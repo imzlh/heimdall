@@ -23,6 +23,7 @@ import { relayWithUsage } from "../streaming/pump.ts"
 
 async function freshStore(): Promise<{ dir: string; kv: Deno.Kv }> {
 	const { initChatStore, resetChatStoreForTesting } = await import("../store/chat.ts")
+	const { invalidateModelCatalog } = await import("../core/models/discovery.ts")
 	resetChatStoreForTesting()
 	const dir = await Deno.makeTempDir()
 	await initChatStore({
@@ -31,6 +32,9 @@ async function freshStore(): Promise<{ dir: string; kv: Deno.Kv }> {
 	})
 	const kv = await Deno.openKv(":memory:")
 	setKvForTesting(kv)
+	// The model catalog is a process-wide TTL cache, so a catalog another test
+	// built would otherwise decide whether this run is offered the image tool.
+	invalidateModelCatalog()
 	clearRecentRequests()
 	return { dir, kv }
 }
@@ -79,6 +83,59 @@ function sseResponse(chunks: string[]): Response {
 	return new Response(body, {
 		headers: { "content-type": "text/event-stream" },
 	})
+}
+
+/** Raw SSE frames, for bodies that carry tool-call fragments as well as text. */
+function sseFrames(frames: unknown[]): Response {
+	const body = frames.map((frame) => `data: ${JSON.stringify(frame)}\n\n`).join("") +
+		"data: [DONE]\n\n"
+	return new Response(body, { headers: { "content-type": "text/event-stream" } })
+}
+
+function textFrame(text: string): unknown {
+	return { choices: [{ delta: { content: text } }] }
+}
+
+/**
+ * A `generate_image` call split across fragments, the way a provider streams one:
+ * the opening fragment names the call and each later one carries a slice of the
+ * JSON arguments.
+ */
+function toolCallFrames(prompt: string, id = "call_1", index = 0): unknown[] {
+	const args = JSON.stringify({ prompt })
+	const half = Math.ceil(args.length / 2)
+	return [
+		{
+			choices: [{
+				delta: {
+					tool_calls: [{
+						index,
+						id,
+						type: "function",
+						function: { name: "generate_image", arguments: "" },
+					}],
+				},
+			}],
+		},
+		{
+			choices: [{
+				delta: { tool_calls: [{ index, function: { arguments: args.slice(0, half) } }] },
+			}],
+		},
+		{
+			choices: [{
+				delta: { tool_calls: [{ index, function: { arguments: args.slice(half) } }] },
+			}],
+		},
+		{ choices: [{ delta: {}, finish_reason: "tool_calls" }] },
+	]
+}
+
+/** A 4-byte PNG stand-in; the store only needs bytes it can hash and write. */
+const PNG_B64 = btoa(String.fromCharCode(...new Uint8Array([137, 80, 78, 71])))
+
+function imageGenerationResponse(): Response {
+	return jsonResponse({ data: [{ b64_json: PNG_B64 }] })
 }
 
 /** Fake upstream that relays SSE through `relayWithUsage` and fires forward hooks (real stats path). */
@@ -1630,6 +1687,756 @@ Deno.test({
 		} finally {
 			await cleanupStore(dir, kv)
 		}
+	},
+})
+
+Deno.test({
+	name: "the image tool is offered only when a model can actually generate one",
+	permissions: { env: true, ffi: true, read: true, write: true },
+	fn: async () => {
+		const { ChatOrchestrator } = await import("./orchestrator.ts")
+		const { dir, kv } = await freshStore()
+		try {
+			const bodies: Array<Record<string, unknown>> = []
+			const forwarder: ChatForwarder = (inbound) => {
+				bodies.push(bodyJson(inbound))
+				return Promise.resolve(sseResponse(["ok"]))
+			}
+
+			// Nothing can generate: offering a tool the gateway cannot execute would
+			// invite the model to promise an image that never arrives.
+			const withoutImages = new ChatOrchestrator(forwarder, {
+				imageModels: () => Promise.resolve([]),
+			})
+			await withoutImages.send({ model: "m", text: "hi" }, () => {})
+			assertEquals("tools" in bodies[0], false)
+
+			const withImages = new ChatOrchestrator(forwarder, {
+				imageModels: () => Promise.resolve(["img-m"]),
+			})
+			await withImages.send({ model: "m", text: "hi" }, () => {})
+			const tools = bodies[1].tools as Array<{ type: string; function: { name: string } }>
+			assertEquals(Array.isArray(tools), true)
+			assertEquals(tools.length, 1)
+			assertEquals(tools[0].type, "function")
+			assertEquals(tools[0].function.name, "generate_image")
+		} finally {
+			await cleanupStore(dir, kv)
+		}
+	},
+})
+
+Deno.test({
+	name: "a tool call interleaves text, image and text in the persisted content",
+	permissions: { env: true, ffi: true, read: true, write: true },
+	fn: async () => {
+		const { ChatOrchestrator } = await import("./orchestrator.ts")
+		const { getChatConversationDetail } = await import("../store/chat.ts")
+		const { dir, kv } = await freshStore()
+		try {
+			const events: ChatServerEvent[] = []
+			let round = 0
+			let generationBody: Record<string, unknown> | undefined
+			const orchestrator = new ChatOrchestrator((inbound) => {
+				if (inbound.endpoint === "openai.images") {
+					generationBody = bodyJson(inbound)
+					return Promise.resolve(imageGenerationResponse())
+				}
+				round++
+				if (round === 1) {
+					return Promise.resolve(
+						sseFrames([textFrame("Here it is: "), ...toolCallFrames("a red bicycle")]),
+					)
+				}
+				return Promise.resolve(sseResponse(["and that ", "is the bicycle."]))
+			}, { imageModels: () => Promise.resolve(["img-m"]) })
+
+			await orchestrator.send({ model: "m", text: "draw a bike" }, (event) => {
+				events.push(event)
+			})
+
+			// The tool runs against the image-capable model, not the chat model.
+			assertExists(generationBody)
+			assertEquals(generationBody.model, "img-m")
+			assertEquals(generationBody.prompt, "a red bicycle")
+
+			const conv = eventsOfType(events, "conversation")[0]?.conversation
+			assertExists(conv)
+			const assistant = getChatConversationDetail(conv.id)?.messages[1]
+			assertExists(assistant)
+			assertEquals(assistant.status, "complete")
+			assertEquals(assistant.content.map((part) => part.type), ["text", "asset", "text"])
+			assertEquals((assistant.content[0] as { text: string }).text, "Here it is: ")
+			assertEquals((assistant.content[2] as { text: string }).text, "and that is the bicycle.")
+			// The assistant row keeps the chat model even though the image came from
+			// another one; that model is what holds the conversation.
+			assertEquals(assistant.model, "m")
+
+			// Emitted mid-run so the page can show the image while prose still streams.
+			const assetEvent = eventsOfType(events, "asset")[0]
+			assertExists(assetEvent)
+			assertEquals(assetEvent.messageId, assistant.id)
+			const doneMessage = eventsOfType(events, "done")[0]?.message
+			assertEquals(doneMessage?.content.map((part) => part.type), ["text", "asset", "text"])
+		} finally {
+			await cleanupStore(dir, kv)
+		}
+	},
+})
+
+Deno.test({
+	name: "an image URL the model invents after generating is not rendered",
+	permissions: { env: true, ffi: true, read: true, write: true },
+	fn: async () => {
+		const { ChatOrchestrator } = await import("./orchestrator.ts")
+		const { getChatConversationDetail } = await import("../store/chat.ts")
+		const { dir, kv } = await freshStore()
+		try {
+			const events: ChatServerEvent[] = []
+			let round = 0
+			// Observed against a real upstream: handed any identifier, the model wrote
+			// a markdown image around it. The page admits any https URL as an <img
+			// src>, so that renders a broken image beside the working one and fetches
+			// a host that does not exist.
+			const orchestrator = new ChatOrchestrator((inbound) => {
+				if (inbound.endpoint === "openai.images") {
+					return Promise.resolve(imageGenerationResponse())
+				}
+				round++
+				if (round === 1) {
+					return Promise.resolve(sseFrames([...toolCallFrames("a triangle")]))
+				}
+				return Promise.resolve(
+					sseResponse([
+						"![三角形示意图](https://invented.example/a.png)",
+						"\n\nIt has three sides.",
+					]),
+				)
+			}, { imageModels: () => Promise.resolve(["img-m"]) })
+
+			await orchestrator.send({ model: "m", text: "draw" }, (event) => {
+				events.push(event)
+			})
+
+			const conv = eventsOfType(events, "conversation")[0]?.conversation
+			assertExists(conv)
+			const assistant = getChatConversationDetail(conv.id)?.messages[1]
+			assertExists(assistant)
+			const text = assistant.content.filter((part) => part.type === "text")
+				.map((part) => (part as { text: string }).text).join("")
+			// The invented URL is gone and cannot become an <img src>.
+			assertEquals(text.includes("invented.example"), false)
+			assertEquals(text.includes("]("), false)
+			// The caption it wrote is worth keeping, and so is the prose after it.
+			assertStringIncludes(text, "三角形示意图")
+			assertStringIncludes(text, "It has three sides.")
+			// The real image is still there, exactly once.
+			assertEquals(assistant.content.filter((part) => part.type === "asset").length, 1)
+		} finally {
+			await cleanupStore(dir, kv)
+		}
+	},
+})
+
+Deno.test({
+	name: "a model that restates its answer after a tool call is not stored twice",
+	permissions: { env: true, ffi: true, read: true, write: true },
+	fn: async () => {
+		const { ChatOrchestrator } = await import("./orchestrator.ts")
+		const { getChatConversationDetail } = await import("../store/chat.ts")
+		const { dir, kv } = await freshStore()
+		try {
+			const events: ChatServerEvent[] = []
+			let round = 0
+			// Observed against a real upstream: rather than continuing, the model
+			// resends everything it already wrote and appends the rest. Appending that
+			// verbatim stores the opening prose twice with the image stranded between
+			// the copies.
+			const orchestrator = new ChatOrchestrator((inbound) => {
+				if (inbound.endpoint === "openai.images") {
+					return Promise.resolve(imageGenerationResponse())
+				}
+				round++
+				if (round === 1) {
+					return Promise.resolve(
+						sseFrames([textFrame("A triangle has three sides. "), ...toolCallFrames("a triangle")]),
+					)
+				}
+				return Promise.resolve(
+					sseResponse(["A triangle has three sides. ", "All three angles are equal."]),
+				)
+			}, { imageModels: () => Promise.resolve(["img-m"]) })
+
+			await orchestrator.send({ model: "m", text: "explain and draw" }, (event) => {
+				events.push(event)
+			})
+
+			const conv = eventsOfType(events, "conversation")[0]?.conversation
+			assertExists(conv)
+			const assistant = getChatConversationDetail(conv.id)?.messages[1]
+			assertExists(assistant)
+			assertEquals(assistant.status, "complete")
+			// The restated opening was recognised, so only the genuinely new sentence
+			// was appended — and it stays after the image, where the model put it.
+			assertEquals(assistant.content.map((part) => part.type), ["text", "asset", "text"])
+			assertEquals(
+				(assistant.content[0] as { text: string }).text,
+				"A triangle has three sides. ",
+			)
+			assertEquals(
+				(assistant.content[2] as { text: string }).text,
+				"All three angles are equal.",
+			)
+			// One asset, still linked and still present.
+			assertEquals(eventsOfType(events, "asset").length, 1)
+		} finally {
+			await cleanupStore(dir, kv)
+		}
+	},
+})
+
+Deno.test({
+	name: "streaming deltas after a generated image keep the asset linked",
+	permissions: { env: true, ffi: true, read: true, write: true },
+	fn: async () => {
+		const { ChatOrchestrator } = await import("./orchestrator.ts")
+		const { getChatConversationDetail, readChatAsset } = await import("../store/chat.ts")
+		const { dir, kv } = await freshStore()
+		try {
+			const events: ChatServerEvent[] = []
+			let round = 0
+			const orchestrator = new ChatOrchestrator((inbound) => {
+				if (inbound.endpoint === "openai.images") {
+					return Promise.resolve(imageGenerationResponse())
+				}
+				round++
+				if (round === 1) return Promise.resolve(sseFrames(toolCallFrames("a cat")))
+				// Many deltas after the image: each one rewrites the message content,
+				// which is exactly the path that used to erase the asset and unlink it.
+				return Promise.resolve(sseResponse(["a", "b", "c", "d", "e", "f"]))
+			}, { imageModels: () => Promise.resolve(["img-m"]) })
+
+			await orchestrator.send({ model: "m", text: "draw a cat" }, (event) => {
+				events.push(event)
+			})
+
+			const asset = eventsOfType(events, "asset")[0]?.asset
+			assertExists(asset)
+			const conv = eventsOfType(events, "conversation")[0]?.conversation
+			assertExists(conv)
+			const assistant = getChatConversationDetail(conv.id)?.messages[1]
+			assertExists(assistant)
+			const assetParts = assistant.content.filter((part) => part.type === "asset")
+			assertEquals(assetParts.length, 1)
+			assertEquals((assetParts[0] as { assetId: string }).assetId, asset.id)
+			assertEquals((assistant.content.at(-1) as { text: string }).text, "abcdef")
+			// Still linked, so the file survives: an unlinked asset becomes eligible
+			// for reclamation and the image disappears from a delivered answer.
+			assertExists(await readChatAsset(asset.id))
+		} finally {
+			await cleanupStore(dir, kv)
+		}
+	},
+})
+
+Deno.test({
+	name: "the tool-round cap withdraws the tool and still finishes the run",
+	permissions: { env: true, ffi: true, read: true, write: true },
+	fn: async () => {
+		const { ChatOrchestrator } = await import("./orchestrator.ts")
+		const { getChatConversationDetail } = await import("../store/chat.ts")
+		const { dir, kv } = await freshStore()
+		try {
+			const events: ChatServerEvent[] = []
+			const offered: boolean[] = []
+			let generations = 0
+			// Always asks for another image; only the cap can end this.
+			const orchestrator = new ChatOrchestrator((inbound) => {
+				if (inbound.endpoint === "openai.images") {
+					generations++
+					return Promise.resolve(imageGenerationResponse())
+				}
+				const body = bodyJson(inbound)
+				offered.push("tools" in body)
+				if (!("tools" in body)) return Promise.resolve(sseResponse(["done drawing."]))
+				return Promise.resolve(
+					sseFrames(toolCallFrames("again", `call_${offered.length}`)),
+				)
+			}, { imageModels: () => Promise.resolve(["img-m"]) })
+
+			await orchestrator.send({ model: "m", text: "draw" }, (event) => {
+				events.push(event)
+			})
+
+			// Three rounds carry the tool, then it is withdrawn and the model is left
+			// to finish in prose rather than the run being failed.
+			assertEquals(offered, [true, true, true, false])
+			assertEquals(generations, 3)
+			const conv = eventsOfType(events, "conversation")[0]?.conversation
+			assertExists(conv)
+			const assistant = getChatConversationDetail(conv.id)?.messages[1]
+			assertEquals(assistant?.status, "complete")
+			assertEquals(eventsOfType(events, "error").length, 0)
+			assertEquals((assistant?.content.at(-1) as { text: string }).text, "done drawing.")
+		} finally {
+			await cleanupStore(dir, kv)
+		}
+	},
+})
+
+Deno.test({
+	name: "the per-run image cap bounds generations even across parallel tool calls",
+	permissions: { env: true, ffi: true, read: true, write: true },
+	fn: async () => {
+		const { ChatOrchestrator } = await import("./orchestrator.ts")
+		const { getChatConversationDetail } = await import("../store/chat.ts")
+		const { dir, kv } = await freshStore()
+		try {
+			const events: ChatServerEvent[] = []
+			let generations = 0
+			let round = 0
+			const orchestrator = new ChatOrchestrator((inbound) => {
+				if (inbound.endpoint === "openai.images") {
+					generations++
+					return Promise.resolve(imageGenerationResponse())
+				}
+				const body = bodyJson(inbound)
+				if (!("tools" in body)) return Promise.resolve(sseResponse(["that is all."]))
+				round++
+				// Four calls in one round: the round cap alone would not bound this.
+				return Promise.resolve(sseFrames([
+					...toolCallFrames("one", `r${round}-a`, 0),
+					...toolCallFrames("two", `r${round}-b`, 1),
+					...toolCallFrames("three", `r${round}-c`, 2),
+					...toolCallFrames("four", `r${round}-d`, 3),
+				]))
+			}, { imageModels: () => Promise.resolve(["img-m"]) })
+
+			await orchestrator.send({ model: "m", text: "draw lots" }, (event) => {
+				events.push(event)
+			})
+
+			assertEquals(generations, 4)
+			assertEquals(eventsOfType(events, "asset").length, 4)
+			const conv = eventsOfType(events, "conversation")[0]?.conversation
+			assertExists(conv)
+			const assistant = getChatConversationDetail(conv.id)?.messages[1]
+			assertEquals(assistant?.status, "complete")
+			assertEquals(eventsOfType(events, "error").length, 0)
+			assertEquals(assistant?.content.filter((part) => part.type === "asset").length, 4)
+		} finally {
+			await cleanupStore(dir, kv)
+		}
+	},
+})
+
+Deno.test({
+	name: "a failed generation is reported to the model and does not fail the run",
+	permissions: { env: true, ffi: true, read: true, write: true },
+	fn: async () => {
+		const { ChatOrchestrator } = await import("./orchestrator.ts")
+		const { getChatConversationDetail } = await import("../store/chat.ts")
+		const { dir, kv } = await freshStore()
+		try {
+			const events: ChatServerEvent[] = []
+			let round = 0
+			let toolResult: string | undefined
+			const orchestrator = new ChatOrchestrator((inbound) => {
+				if (inbound.endpoint === "openai.images") {
+					return Promise.resolve(
+						jsonResponse({ error: { message: "image model is overloaded" } }, 503),
+					)
+				}
+				round++
+				if (round === 1) return Promise.resolve(sseFrames(toolCallFrames("a dog")))
+				const messages = bodyJson(inbound).messages as Array<
+					{ role: string; content: string }
+				>
+				toolResult = messages.find((message) => message.role === "tool")?.content
+				return Promise.resolve(sseResponse(["Sorry, the image failed."]))
+			}, { imageModels: () => Promise.resolve(["img-m"]) })
+
+			await orchestrator.send({ model: "m", text: "draw a dog" }, (event) => {
+				events.push(event)
+			})
+
+			// The model is told, so it can tell the user, instead of the run dying and
+			// discarding an answer that is already part-written.
+			assertExists(toolResult)
+			const parsed = JSON.parse(toolResult) as { ok: boolean; error: string }
+			assertEquals(parsed.ok, false)
+			assertStringIncludes(parsed.error, "overloaded")
+			assertEquals(eventsOfType(events, "asset").length, 0)
+			assertEquals(eventsOfType(events, "error").length, 0)
+			const conv = eventsOfType(events, "conversation")[0]?.conversation
+			assertExists(conv)
+			const assistant = getChatConversationDetail(conv.id)?.messages[1]
+			assertEquals(assistant?.status, "complete")
+			assertEquals(assistant?.content, [{ type: "text", text: "Sorry, the image failed." }])
+		} finally {
+			await cleanupStore(dir, kv)
+		}
+	},
+})
+
+Deno.test({
+	name: "a tool result never carries image bytes or a data URL back to the model",
+	permissions: { env: true, ffi: true, read: true, write: true },
+	fn: async () => {
+		const { ChatOrchestrator } = await import("./orchestrator.ts")
+		const { dir, kv } = await freshStore()
+		try {
+			let round = 0
+			let toolResult: string | undefined
+			const orchestrator = new ChatOrchestrator((inbound) => {
+				if (inbound.endpoint === "openai.images") {
+					return Promise.resolve(imageGenerationResponse())
+				}
+				round++
+				if (round === 1) return Promise.resolve(sseFrames(toolCallFrames("a tree")))
+				const messages = bodyJson(inbound).messages as Array<
+					{ role: string; content: string }
+				>
+				toolResult = messages.find((message) => message.role === "tool")?.content
+				return Promise.resolve(sseResponse(["there."]))
+			}, { imageModels: () => Promise.resolve(["img-m"]) })
+
+			await orchestrator.send({ model: "m", text: "draw a tree" }, () => {})
+
+			assertExists(toolResult)
+			const parsed = JSON.parse(toolResult) as { ok: boolean; placed: boolean }
+			assertEquals(parsed.ok, true)
+			assertEquals(parsed.placed, true)
+			// Bytes or a data URL here would consume the model's context window for an
+			// image it has already been told the reader can see.
+			assertEquals(toolResult.includes("data:image/"), false)
+			assertEquals(toolResult.includes(PNG_B64), false)
+			// Nor any identifier: given one, a model writes a markdown image around it
+			// and the reader gets a broken image pointing at an invented host.
+			assertEquals(/asset_[0-9a-f]/.test(toolResult), false)
+			assertEquals(toolResult.includes("http"), false)
+		} finally {
+			await cleanupStore(dir, kv)
+		}
+	},
+})
+
+Deno.test({
+	name: "a model that rejects tools falls back once and is remembered afterwards",
+	permissions: { env: true, ffi: true, read: true, write: true },
+	fn: async () => {
+		const { ChatOrchestrator } = await import("./orchestrator.ts")
+		const { getChatConversationDetail } = await import("../store/chat.ts")
+		const { dir, kv } = await freshStore()
+		try {
+			const carriedTools: boolean[] = []
+			const orchestrator = new ChatOrchestrator((inbound) => {
+				const body = bodyJson(inbound)
+				const withTools = "tools" in body
+				carriedTools.push(withTools)
+				// The upstream refuses an unexpected `tools` field outright. Without the
+				// fallback this would take ordinary text chat down for this model.
+				if (withTools) {
+					return Promise.resolve(
+						jsonResponse({ error: { message: "unrecognized request argument: tools" } }, 400),
+					)
+				}
+				return Promise.resolve(sseResponse(["plain answer"]))
+			}, { imageModels: () => Promise.resolve(["img-m"]) })
+
+			const events: ChatServerEvent[] = []
+			await orchestrator.send({ model: "picky", text: "hi" }, (event) => {
+				events.push(event)
+			})
+
+			assertEquals(carriedTools, [true, false])
+			const conv = eventsOfType(events, "conversation")[0]?.conversation
+			assertExists(conv)
+			const assistant = getChatConversationDetail(conv.id)?.messages[1]
+			assertEquals(assistant?.status, "complete")
+			assertEquals(assistant?.content, [{ type: "text", text: "plain answer" }])
+			assertEquals(eventsOfType(events, "error").length, 0)
+
+			// The rejection is remembered, so the next run does not spend a round trip
+			// rediscovering it.
+			await orchestrator.send({ conversationId: conv.id, model: "picky", text: "again" }, () => {})
+			assertEquals(carriedTools, [true, false, false])
+		} finally {
+			await cleanupStore(dir, kv)
+		}
+	},
+})
+
+Deno.test({
+	name: "a 4xx on a later tool round is surfaced rather than retried without tools",
+	permissions: { env: true, ffi: true, read: true, write: true },
+	fn: async () => {
+		const { ChatOrchestrator } = await import("./orchestrator.ts")
+		const { getChatConversationDetail } = await import("../store/chat.ts")
+		const { dir, kv } = await freshStore()
+		try {
+			let round = 0
+			const orchestrator = new ChatOrchestrator((inbound) => {
+				if (inbound.endpoint === "openai.images") {
+					return Promise.resolve(imageGenerationResponse())
+				}
+				round++
+				if (round === 1) return Promise.resolve(sseFrames(toolCallFrames("a house")))
+				// A 4xx here is about this conversation's content. Retrying it without
+				// tools would drop the transcript the model is mid-way through using.
+				return Promise.resolve(jsonResponse({ error: { message: "context too long" } }, 400))
+			}, { imageModels: () => Promise.resolve(["img-m"]) })
+
+			const events: ChatServerEvent[] = []
+			await orchestrator.send({ model: "m", text: "draw a house" }, (event) => {
+				events.push(event)
+			})
+
+			assertEquals(round, 2)
+			const failure = eventsOfType(events, "error")[0]
+			assertExists(failure)
+			assertStringIncludes(failure.message, "context too long")
+			const conv = eventsOfType(events, "conversation")[0]?.conversation
+			assertExists(conv)
+			assertEquals(getChatConversationDetail(conv.id)?.messages[1].status, "error")
+		} finally {
+			await cleanupStore(dir, kv)
+		}
+	},
+})
+
+Deno.test({
+	name: "the tool transcript is sent upstream but never persisted as chat messages",
+	permissions: { env: true, ffi: true, read: true, write: true },
+	fn: async () => {
+		const { ChatOrchestrator } = await import("./orchestrator.ts")
+		const { getChatConversationDetail } = await import("../store/chat.ts")
+		const { dir, kv } = await freshStore()
+		try {
+			let round = 0
+			let secondRound: Array<{ role: string; tool_calls?: unknown; tool_call_id?: string }> = []
+			const orchestrator = new ChatOrchestrator((inbound) => {
+				if (inbound.endpoint === "openai.images") {
+					return Promise.resolve(imageGenerationResponse())
+				}
+				round++
+				if (round === 1) {
+					return Promise.resolve(sseFrames([textFrame("one moment "), ...toolCallFrames("a ship")]))
+				}
+				secondRound = bodyJson(inbound).messages as typeof secondRound
+				return Promise.resolve(sseResponse(["done."]))
+			}, { imageModels: () => Promise.resolve(["img-m"]) })
+
+			const events: ChatServerEvent[] = []
+			await orchestrator.send({ model: "m", text: "draw a ship" }, (event) => {
+				events.push(event)
+			})
+
+			// Upstream sees the assistant(tool_calls) / tool(result) exchange.
+			const assistantWithCalls = secondRound.find((message) => message.tool_calls !== undefined)
+			assertExists(assistantWithCalls)
+			assertEquals(assistantWithCalls.role, "assistant")
+			const toolReply = secondRound.find((message) => message.role === "tool")
+			assertExists(toolReply)
+			assertEquals(toolReply.tool_call_id, "call_1")
+
+			// The store keeps only the resulting text and asset parts: ChatContentPart
+			// has no shape for a tool call, and inventing one would change the stored
+			// schema and every renderer.
+			const conv = eventsOfType(events, "conversation")[0]?.conversation
+			assertExists(conv)
+			const detail = getChatConversationDetail(conv.id)
+			assertEquals(detail?.messages.map((message) => message.role), ["user", "assistant"])
+			assertEquals(
+				detail?.messages[1].content.map((part) => part.type),
+				["text", "asset", "text"],
+			)
+		} finally {
+			await cleanupStore(dir, kv)
+		}
+	},
+})
+
+Deno.test({
+	name: "an image-only answer is a complete run, not an empty completion",
+	permissions: { env: true, ffi: true, read: true, write: true },
+	fn: async () => {
+		const { ChatOrchestrator } = await import("./orchestrator.ts")
+		const { getChatConversationDetail } = await import("../store/chat.ts")
+		const { dir, kv } = await freshStore()
+		try {
+			let round = 0
+			const orchestrator = new ChatOrchestrator((inbound) => {
+				if (inbound.endpoint === "openai.images") {
+					return Promise.resolve(imageGenerationResponse())
+				}
+				round++
+				// A call with no prose, then a round that adds none either.
+				if (round === 1) return Promise.resolve(sseFrames(toolCallFrames("a moon")))
+				return Promise.resolve(sseFrames([]))
+			}, { imageModels: () => Promise.resolve(["img-m"]) })
+
+			const events: ChatServerEvent[] = []
+			await orchestrator.send({ model: "m", text: "draw the moon" }, (event) => {
+				events.push(event)
+			})
+
+			// Requiring text would fail this run and discard the image it produced.
+			assertEquals(eventsOfType(events, "error").length, 0)
+			const conv = eventsOfType(events, "conversation")[0]?.conversation
+			assertExists(conv)
+			const assistant = getChatConversationDetail(conv.id)?.messages[1]
+			assertEquals(assistant?.status, "complete")
+			assertEquals(assistant?.content.map((part) => part.type), ["asset"])
+		} finally {
+			await cleanupStore(dir, kv)
+		}
+	},
+})
+
+Deno.test({
+	name: "the tool executes against a capable model when the conversation's cannot generate",
+	permissions: { env: true, ffi: true, read: true, write: true },
+	fn: async () => {
+		const { ChatOrchestrator } = await import("./orchestrator.ts")
+		const { dir, kv } = await freshStore()
+		try {
+			let generationModel: unknown
+			let round = 0
+			const orchestrator = new ChatOrchestrator((inbound) => {
+				if (inbound.endpoint === "openai.images") {
+					generationModel = bodyJson(inbound).model
+					return Promise.resolve(imageGenerationResponse())
+				}
+				round++
+				// Odd rounds open a run and request an image; even rounds close it.
+				if (round % 2 === 1) return Promise.resolve(sseFrames(toolCallFrames("a lake")))
+				return Promise.resolve(sseResponse(["there."]))
+			}, { imageModels: () => Promise.resolve(["capable-a", "capable-b"]) })
+
+			// The requested image model cannot generate, so the first capable model is
+			// used instead of sending a request that comes back "model is not found".
+			await orchestrator.send(
+				{ model: "m", imageModel: "text-only", text: "draw a lake" },
+				() => {},
+			)
+			assertEquals(generationModel, "capable-a")
+
+			// An explicit choice that IS capable is honoured.
+			await orchestrator.send(
+				{ model: "m", imageModel: "capable-b", text: "draw a lake" },
+				() => {},
+			)
+			assertEquals(generationModel, "capable-b")
+		} finally {
+			await cleanupStore(dir, kv)
+		}
+	},
+})
+
+Deno.test({
+	name: "explicit image mode still performs a single direct generation",
+	permissions: { env: true, ffi: true, read: true, write: true },
+	fn: async () => {
+		const { ChatOrchestrator } = await import("./orchestrator.ts")
+		const { getChatConversationDetail } = await import("../store/chat.ts")
+		const { dir, kv } = await freshStore()
+		try {
+			const endpoints: string[] = []
+			// The tool is the additional path, not a replacement: a user who picks
+			// image mode gets one generation and no completion at all.
+			const orchestrator = new ChatOrchestrator((inbound) => {
+				endpoints.push(inbound.endpoint)
+				return Promise.resolve(imageGenerationResponse())
+			}, { imageModels: () => Promise.resolve(["img-m"]) })
+
+			const events: ChatServerEvent[] = []
+			await orchestrator.send(
+				{ model: "m", mode: "image", imageModel: "img-m", text: "draw" },
+				(event) => {
+					events.push(event)
+				},
+			)
+
+			assertEquals(endpoints, ["openai.images"])
+			const conv = eventsOfType(events, "conversation")[0]?.conversation
+			assertExists(conv)
+			const assistant = getChatConversationDetail(conv.id)?.messages[1]
+			assertEquals(assistant?.status, "complete")
+			assertEquals(assistant?.content.map((part) => part.type), ["text", "asset"])
+		} finally {
+			await cleanupStore(dir, kv)
+		}
+	},
+})
+
+Deno.test({
+	name: "a non-streamed tool call is honoured the same as a streamed one",
+	permissions: { env: true, ffi: true, read: true, write: true },
+	fn: async () => {
+		const { ChatOrchestrator } = await import("./orchestrator.ts")
+		const { getChatConversationDetail } = await import("../store/chat.ts")
+		const { dir, kv } = await freshStore()
+		try {
+			let round = 0
+			const orchestrator = new ChatOrchestrator((inbound) => {
+				if (inbound.endpoint === "openai.images") {
+					return Promise.resolve(imageGenerationResponse())
+				}
+				round++
+				// An upstream may answer a stream request with one JSON body; whether
+				// the tool works must not depend on how the reply was framed.
+				if (round === 1) {
+					return Promise.resolve(jsonResponse({
+						choices: [{
+							message: {
+								content: "one sec ",
+								tool_calls: [{
+									id: "call_json",
+									type: "function",
+									function: {
+										name: "generate_image",
+										arguments: JSON.stringify({ prompt: "a river" }),
+									},
+								}],
+							},
+							finish_reason: "tool_calls",
+						}],
+					}))
+				}
+				return Promise.resolve(sseResponse(["all done."]))
+			}, { imageModels: () => Promise.resolve(["img-m"]) })
+
+			const events: ChatServerEvent[] = []
+			await orchestrator.send({ model: "m", text: "draw a river" }, (event) => {
+				events.push(event)
+			})
+
+			const conv = eventsOfType(events, "conversation")[0]?.conversation
+			assertExists(conv)
+			const assistant = getChatConversationDetail(conv.id)?.messages[1]
+			assertEquals(assistant?.content.map((part) => part.type), ["text", "asset", "text"])
+			assertEquals(eventsOfType(events, "asset").length, 1)
+		} finally {
+			await cleanupStore(dir, kv)
+		}
+	},
+})
+
+Deno.test({
+	name: "ui/chat.js: streamed text is appended after an inline image, not before it",
+	fn: async () => {
+		const source = await Deno.readTextFile(new URL("../../ui/chat.js", import.meta.url))
+		// Appending to the first text part would render prose that follows a
+		// generated image above it, so the buffer must extend the trailing part.
+		assertStringIncludes(source, "msg.content[msg.content.length - 1]")
+		assert(
+			!/let textPart = msg\.content\.find\(\(p\) => p\.type === "text"\)/.test(source),
+			"delta flushing must not target the first text part",
+		)
+		// An asset arriving mid-answer is placed in the message, not just toasted.
+		assertStringIncludes(source, "appendAssetPart(event.messageId, event.asset)")
+		assertStringIncludes(source, 'part.type === "asset" && part.assetId === asset.id')
 	},
 })
 

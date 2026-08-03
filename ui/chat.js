@@ -368,14 +368,18 @@ function chat() {
 		/**
 		 * Label for the "no explicit image model" option.
 		 *
-		 * Leaving it blank falls back to the chat model, which is only a valid
-		 * choice when that model can generate images. Saying so up front is what
-		 * keeps the empty selection from being the same trap the capability list
-		 * exists to close: a request sent to a text-only model comes back "model
-		 * is not found" after a full round trip.
+		 * The two modes resolve an empty selection differently, so one label cannot
+		 * describe both. In image mode it falls back to the chat model, which is
+		 * only a valid choice when that model can generate images; saying so up
+		 * front is what keeps the empty selection from being the same trap the
+		 * capability list exists to close, because a request sent to a text-only
+		 * model comes back "model is not found" after a full round trip. In text
+		 * mode the server picks a capable model for the image tool on its own, so
+		 * an empty selection is always safe there.
 		 */
 		imageModelPlaceholder() {
 			if (this.imageModelList.length === 0) return "暂无可用图片模型"
+			if (this.mode !== "image") return "配图模型：自动选择"
 			if (this.model && !this.canGenerateImages(this.model)) {
 				return "图片模型：请选择（当前模型不支持生成图片）"
 			}
@@ -1090,9 +1094,41 @@ function chat() {
 				this.streaming = false
 				this.cancelReconnect()
 			} else if (event.type === "asset") {
-				this.toast("图片已保存")
+				this.appendAssetPart(event.messageId, event.asset)
 			}
 			this.autoScrollIfSticky()
+		},
+
+		/**
+		 * Place a generated image into the message that is still being written.
+		 *
+		 * The model may call the image tool part-way through an answer, so the asset
+		 * has to land between the text that precedes it and the text that follows.
+		 * Waiting for the terminal frame instead would leave the reader watching
+		 * prose that refers to a picture which is not on screen yet.
+		 *
+		 * Buffered deltas are flushed first so the text generated before the image
+		 * is committed ahead of it; anything that arrives afterwards starts a new
+		 * text run, because `flushDeltas` extends only the trailing part.
+		 */
+		appendAssetPart(messageId, asset) {
+			if (!asset) return
+			this.toast("图片已生成")
+			if (!messageId) return
+			this.flushDeltas()
+			const msg = this.currentMessages.find((m) => m.id === messageId)
+			if (!msg || !Array.isArray(msg.content)) return
+			// The terminal frame re-sends the whole content, so this must be
+			// idempotent or a resumed run would show the same image twice.
+			if (msg.content.some((part) => part.type === "asset" && part.assetId === asset.id)) return
+			msg.content.push({
+				type: "asset",
+				assetId: asset.id,
+				kind: asset.kind,
+				mime: asset.mime,
+				name: asset.name,
+				url: asset.url,
+			})
 		},
 
 		queueDelta(messageId, text) {
@@ -1114,7 +1150,11 @@ function chat() {
 			for (const [messageId, text] of batch) {
 				const msg = this.currentMessages.find((m) => m.id === messageId)
 				if (!msg) continue
-				let textPart = msg.content.find((p) => p.type === "text")
+				// Appended to the LAST part, not the first: an answer may already
+				// contain an image generated mid-reply, and growing the leading text
+				// run would render the prose that follows the image above it instead.
+				const tail = msg.content[msg.content.length - 1]
+				let textPart = tail && tail.type === "text" ? tail : null
 				if (!textPart) {
 					textPart = { type: "text", text: "" }
 					msg.content.push(textPart)

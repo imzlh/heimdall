@@ -332,7 +332,7 @@
 					aria-label="系统提示词"
 				></textarea>
 				<select
-					x-show="mode === 'image'"
+					x-show="mode === 'image' || imageModelList.length > 0"
 					x-model="imageModel"
 					@change="saveSettings()"
 					class="image-model-input"

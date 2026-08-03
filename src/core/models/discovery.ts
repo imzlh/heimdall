@@ -8,6 +8,7 @@ import {
 	effectiveModels,
 	isProtocolReachable,
 	mapRequestedModel,
+	modelSupportsOutputModality,
 	protocolSupportsEndpoint,
 } from "../compat.ts"
 import { log } from "../../util/log.ts"
@@ -37,6 +38,17 @@ export interface ProtocolFilter {
 	requireReachable?: boolean
 	/** Only count protocols exposing this endpoint (e.g. `images`). */
 	requireEndpoint?: keyof EndpointSupport
+	/**
+	 * Drop individual models the upstream declared incapable of producing this
+	 * output modality (e.g. `image`).
+	 *
+	 * Endpoint support is channel-wide and therefore too coarse on its own: an
+	 * upstream can expose `/images/generations` while only one of the models it
+	 * serves can generate an image, and offering the others costs the user a
+	 * round trip to be told no. Models the upstream said nothing about are kept —
+	 * see `modelOutputModalitySupport`.
+	 */
+	requireOutputModality?: string
 }
 
 function protocolAllowed(
@@ -70,7 +82,19 @@ export function channelModels(
 		if (!protocolAllowed(channel, protocol, caps, filter)) continue
 		for (const raw of effectiveModels(channel, protocol, caps)) {
 			const model = normalizeModelId(raw)
-			if (model) upstreamModels.add(model)
+			if (!model) continue
+			// Checked against the upstream id, which is what the listing described.
+			if (
+				filter.requireOutputModality &&
+				!modelSupportsOutputModality(
+					channel,
+					protocol,
+					model,
+					filter.requireOutputModality,
+					caps,
+				)
+			) continue
+			upstreamModels.add(model)
 		}
 	}
 
@@ -91,7 +115,10 @@ export interface ModelCatalog {
 	public: string[]
 	/** Every known model across ALL channels (admin view), enabled or not. */
 	admin: string[]
-	/** Subset of `public` served by a channel that exposes image generation. */
+	/**
+	 * Subset of `public` that can generate images: served by a channel exposing
+	 * image generation, and not declared text-only by the upstream.
+	 */
 	images: string[]
 }
 
@@ -137,10 +164,15 @@ export function buildModelCatalog(
 		// Image support is never inferred from the chat catalogue: offering a
 		// text-only model as an image model costs the user a full round trip to
 		// discover, so an unprobed or non-image channel contributes nothing here.
+		// The channel-level endpoint bit is the floor, not the whole answer — an
+		// upstream can advertise image generation for the channel while serving
+		// mostly text-only models, so per-model modality data narrows it further
+		// wherever the upstream published any.
 		for (
 			const model of channelModels(channel, caps, {
 				requireReachable: true,
 				requireEndpoint: "images",
+				requireOutputModality: "image",
 			})
 		) {
 			images.add(model)
@@ -187,7 +219,10 @@ export async function getAdminModels(): Promise<string[]> {
 	return (await catalog.get()).admin
 }
 
-/** Models a channel exposing image generation can actually serve. */
+/**
+ * Models that can actually generate an image: served by a channel exposing image
+ * generation, minus any the upstream declared text-only.
+ */
 export async function getImageModels(): Promise<string[]> {
 	return (await catalog.get()).images
 }

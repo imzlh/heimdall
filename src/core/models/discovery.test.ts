@@ -236,6 +236,154 @@ Deno.test("aliases of an image-capable channel are offered as image models", () 
 	assertEquals(catalog.images, ["dall-e-3", "my-image-model"])
 })
 
+// --- per-model modality -----------------------------------------------------
+
+/**
+ * The live SenseNova shape: one channel advertising `images` for the whole
+ * upstream, whose listing describes only one model as producing images.
+ */
+function sensenovaChannel(): { channel: Channel; caps: ChannelCapabilities } {
+	return openaiChannel(
+		"sensenova",
+		["sensenova-u1-fast", "deepseek-v4-flash", "sensenova-6.7-flash-lite"],
+		{
+			endpoints: { models: true, chat: true, images: true },
+			modelModalities: {
+				"sensenova-u1-fast": { input: ["text"], output: ["image"] },
+				"deepseek-v4-flash": { input: ["text"], output: ["text"] },
+				"sensenova-6.7-flash-lite": { input: ["text", "image"], output: ["text"] },
+			},
+		},
+	)
+}
+
+Deno.test("declared image output puts a model in the image list", () => {
+	const catalog = catalogOf([sensenovaChannel()])
+	assertEquals(catalog.images, ["sensenova-u1-fast"])
+})
+
+Deno.test("declared text-only output excludes a model the channel advertises images for", () => {
+	const catalog = catalogOf([sensenovaChannel()])
+	// The channel-level bit says the upstream can generate images, and it can —
+	// with one of its four models. The other three answer an image request with a
+	// rejection, so offering them spends a round trip to learn nothing.
+	assertEquals(catalog.images.includes("deepseek-v4-flash"), false)
+	// Accepting IMAGE INPUT is not producing image output; a vision model must
+	// not be mistaken for a generator.
+	assertEquals(catalog.images.includes("sensenova-6.7-flash-lite"), false)
+})
+
+Deno.test("absent modality data falls back to channel-level image capability", () => {
+	// The shape of every upstream that follows the OpenAI listing spec, which
+	// defines no modality fields at all. Absence must not read as a denial, or
+	// these channels would present an empty picker despite working.
+	const catalog = catalogOf([openaiChannel("plain", ["dall-e-3", "gpt-image-1"], {
+		endpoints: { models: true, chat: true, images: true },
+	})])
+	assertEquals(catalog.images, ["dall-e-3", "gpt-image-1"])
+})
+
+Deno.test("modality data narrows the image list without overriding a missing endpoint", () => {
+	// The upstream calls this model an image generator, but no images endpoint was
+	// ever confirmed on the channel, so there is nowhere to send the request.
+	const catalog = catalogOf([openaiChannel("no-endpoint", ["claims-images"], {
+		endpoints: { models: true, chat: true },
+		modelModalities: { "claims-images": { output: ["image"] } },
+	})])
+	assertEquals(catalog.public, ["claims-images"])
+	assertEquals(catalog.images, [])
+})
+
+Deno.test("partial modality data denies only the models it describes", () => {
+	// A listing that describes some entries and not others is the realistic
+	// middle case: the described text-only model goes, the silent one stays.
+	const catalog = catalogOf([openaiChannel("mixed", ["described-text", "silent"], {
+		endpoints: { models: true, chat: true, images: true },
+		modelModalities: { "described-text": { output: ["text"] } },
+	})])
+	assertEquals(catalog.images, ["silent"])
+})
+
+Deno.test("the chat catalog is unchanged by the presence of modality data", () => {
+	const withModalities = catalogOf([sensenovaChannel()])
+	const stripped = sensenovaChannel()
+	delete stripped.caps.openai?.modelModalities
+	const withoutModalities = catalogOf([stripped])
+
+	// Chattability is decided by the endpoint map, not by modality. An image-only
+	// model staying in the chat list is deliberate: dropping models on modality
+	// evidence alone would shrink what the gateway serves on the strength of a
+	// vendor field it cannot verify.
+	assertEquals(withModalities.public, withoutModalities.public)
+	assertEquals(withModalities.admin, withoutModalities.admin)
+	assertEquals(withModalities.public, [
+		"deepseek-v4-flash",
+		"sensenova-6.7-flash-lite",
+		"sensenova-u1-fast",
+	])
+})
+
+Deno.test("case and junk in modality values cannot throw or drop a capable model", () => {
+	const catalog = catalogOf([openaiChannel("messy", ["shouty", "junk", "empty"], {
+		endpoints: { models: true, chat: true, images: true },
+		modelModalities: {
+			shouty: { output: [" IMAGE "] },
+			junk: { output: [null, 7, {}] as unknown as string[] },
+			empty: { output: [] },
+		},
+	})])
+	// Casing is presentation, so the capable model is kept. Junk and empty
+	// declarations said nothing usable, which is unknown, not denied — so they
+	// fall back to the channel's confirmed images endpoint.
+	assertEquals(catalog.images, ["empty", "junk", "shouty"])
+})
+
+Deno.test("modality data on an unreachable channel still yields no image models", () => {
+	const catalog = catalogOf([openaiChannel("broken", ["gen"], {
+		reachable: false,
+		endpoints: { models: true, chat: true, images: true },
+		modelModalities: { gen: { output: ["image"] } },
+	})])
+	// A model declared image-capable on a channel routing refuses is still
+	// unusable; modality data cannot promote an unreachable channel.
+	assertEquals(catalog.images, [])
+})
+
+Deno.test("an alias inherits the modality verdict of the model it maps to", () => {
+	const ch = channel({
+		id: "sensenova",
+		compat: { openai: { baseUrl: "https://sensenova.example" } },
+		modelMap: { "my-generator": "sensenova-u1-fast", "my-chatter": "deepseek-v4-flash" },
+	})
+	const catalog = catalogOf([{
+		channel: ch,
+		caps: caps({
+			openai: probed({
+				endpoints: { models: true, chat: true, images: true },
+				models: ["sensenova-u1-fast", "deepseek-v4-flash"],
+				modelModalities: {
+					"sensenova-u1-fast": { output: ["image"] },
+					"deepseek-v4-flash": { output: ["text"] },
+				},
+			}),
+		}),
+	}])
+	// An alias is only a name for an upstream model, so it must inherit that
+	// model's verdict rather than bypassing the filter.
+	assertEquals(catalog.images, ["my-generator", "sensenova-u1-fast"])
+})
+
+Deno.test("channelModels leaves the model list alone when no modality is required", () => {
+	const { channel: ch, caps: c } = sensenovaChannel()
+	// The default filter is the admin/unrestricted view; a modality filter must
+	// be asked for explicitly and never apply by default.
+	assertEquals(channelModels(ch, c).sort(), [
+		"deepseek-v4-flash",
+		"sensenova-6.7-flash-lite",
+		"sensenova-u1-fast",
+	])
+})
+
 Deno.test("toOpenAIModelList emits the OpenAI catalog shape", () => {
 	assertEquals(toOpenAIModelList(["a", "b"]), {
 		object: "list",

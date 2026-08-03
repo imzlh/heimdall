@@ -1,6 +1,7 @@
 import { assert, assertEquals, assertLess, assertMatch } from "@std/assert"
 import type { Channel } from "../../types/channel.ts"
 import { effectiveModels, validateChannel } from "../compat.ts"
+import { buildModelCatalog } from "../models/discovery.ts"
 import { probeChannel } from "./capability.ts"
 
 function testChannel(partial: Partial<Channel> = {}): Channel {
@@ -708,6 +709,214 @@ Deno.test({
 			assertEquals(error.includes("authentication rejected"), false)
 			// The upstream's own explanation is the actionable part.
 			assertMatch(error, /未接入/)
+		} finally {
+			globalThis.fetch = originalFetch
+		}
+	},
+})
+
+// --- per-model modality capture ---------------------------------------------
+
+/**
+ * Serve a models listing and accept every inference endpoint, so a probe reduces
+ * to "what did the listing say about each model".
+ */
+function listingFetch(listing: unknown): typeof fetch {
+	return ((input: string | URL | Request) => {
+		const url = String(input instanceof Request ? input.url : input)
+		if (url.includes("/models")) return Promise.resolve(Response.json(listing))
+		return Promise.resolve(Response.json({ error: { message: "missing model" } }, { status: 400 }))
+	}) as typeof fetch
+}
+
+Deno.test({
+	name: "capability probe captures per-model modalities from an OpenRouter-shaped listing",
+	permissions: { env: true, read: true },
+	fn: async () => {
+		const originalFetch = globalThis.fetch
+		// The live SenseNova listing shape, including the `openrouter.slug` marker
+		// that identifies the convention these modality fields come from.
+		globalThis.fetch = listingFetch({
+			object: "list",
+			data: [
+				{
+					id: "sensenova-u1-fast",
+					input_modalities: ["text"],
+					output_modalities: ["image"],
+					"openrouter.slug": "sensenova/u1-fast",
+				},
+				{ id: "deepseek-v4-flash", input_modalities: ["text"], output_modalities: ["text"] },
+				{
+					id: "sensenova-6.7-flash-lite",
+					input_modalities: ["text", "image"],
+					output_modalities: ["text"],
+				},
+			],
+		})
+		try {
+			const caps = await probeChannel(testChannel())
+			// The id list keeps its shape: every existing consumer reads string[].
+			assertEquals(caps.openai?.models, [
+				"sensenova-u1-fast",
+				"deepseek-v4-flash",
+				"sensenova-6.7-flash-lite",
+			])
+			assertEquals(caps.openai?.modelModalities, {
+				"sensenova-u1-fast": { input: ["text"], output: ["image"] },
+				"deepseek-v4-flash": { input: ["text"], output: ["text"] },
+				"sensenova-6.7-flash-lite": { input: ["text", "image"], output: ["text"] },
+			})
+		} finally {
+			globalThis.fetch = originalFetch
+		}
+	},
+})
+
+Deno.test({
+	name: "capability probe records no modality data for a plain OpenAI listing",
+	permissions: { env: true, read: true },
+	fn: async () => {
+		const originalFetch = globalThis.fetch
+		// Exactly what OpenAI's spec defines. Inventing an empty modality map here
+		// would let a reader mistake "nothing was said" for "nothing is supported".
+		globalThis.fetch = listingFetch({
+			object: "list",
+			data: [
+				{ id: "gpt-4o", object: "model", created: 1, owned_by: "openai" },
+				{ id: "dall-e-3", object: "model", created: 2, owned_by: "openai" },
+			],
+		})
+		try {
+			const caps = await probeChannel(testChannel())
+			assertEquals(caps.openai?.models, ["gpt-4o", "dall-e-3"])
+			assertEquals(caps.openai?.modelModalities, undefined)
+		} finally {
+			globalThis.fetch = originalFetch
+		}
+	},
+})
+
+Deno.test({
+	name: "capability probe keeps modality data only for models it recorded",
+	permissions: { env: true, read: true },
+	fn: async () => {
+		const originalFetch = globalThis.fetch
+		globalThis.fetch = listingFetch({
+			data: [
+				{ id: "kept", output_modalities: ["image"] },
+				// Dropped by id normalization, so describing it would claim modality
+				// data for a model this snapshot does not say it serves.
+				{ id: "   ", output_modalities: ["image"] },
+				{ id: 42, output_modalities: ["image"] },
+				{ output_modalities: ["image"] },
+			],
+		})
+		try {
+			const caps = await probeChannel(testChannel())
+			assertEquals(caps.openai?.models, ["kept"])
+			assertEquals(caps.openai?.modelModalities, { kept: { output: ["image"] } })
+			for (const model of Object.keys(caps.openai?.modelModalities ?? {})) {
+				assertEquals(caps.openai?.models?.includes(model), true)
+			}
+		} finally {
+			globalThis.fetch = originalFetch
+		}
+	},
+})
+
+Deno.test({
+	name: "capability probe survives malformed modality fields",
+	permissions: { env: true, read: true },
+	fn: async () => {
+		const originalFetch = globalThis.fetch
+		// An upstream is free to send anything; a listing must never be able to
+		// crash the probe and mark an otherwise healthy channel unreachable.
+		globalThis.fetch = listingFetch({
+			data: [
+				{ id: "string-instead-of-array", output_modalities: "image" },
+				{ id: "nulls", output_modalities: [null, "image", 7] },
+				{ id: "empty", output_modalities: [] },
+				{ id: "nested", output_modalities: [["image"]] },
+				{ id: "cased", output_modalities: ["IMAGE"] },
+			],
+		})
+		try {
+			const caps = await probeChannel(testChannel())
+			assertEquals(caps.openai?.reachable, true)
+			const modalities = caps.openai?.modelModalities ?? {}
+			// A non-array field is not a declaration at all, so no entry is made.
+			assertEquals(Object.hasOwn(modalities, "string-instead-of-array"), false)
+			// Unusable entries are filtered; the array itself was still published.
+			assertEquals(modalities["nulls"], { output: ["image"] })
+			assertEquals(modalities["empty"], { output: [] })
+			assertEquals(modalities["nested"], { output: [] })
+			// Casing is preserved as sent; comparison normalizes at read time.
+			assertEquals(modalities["cased"], { output: ["IMAGE"] })
+		} finally {
+			globalThis.fetch = originalFetch
+		}
+	},
+})
+
+Deno.test({
+	name: "capability probe bounds the modality values it persists",
+	permissions: { env: true, read: true },
+	fn: async () => {
+		const originalFetch = globalThis.fetch
+		// The listing is untrusted input that lands in a persisted record, so a
+		// flood of values must not be able to grow that record without limit.
+		globalThis.fetch = listingFetch({
+			data: [{
+				id: "flood",
+				output_modalities: [
+					...Array.from({ length: 200 }, (_, i) => `modality-${i}`),
+					"x".repeat(500),
+				],
+			}],
+		})
+		try {
+			const caps = await probeChannel(testChannel())
+			const output = caps.openai?.modelModalities?.["flood"]?.output ?? []
+			assertLess(output.length, 20)
+			for (const modality of output) assertLess(modality.length, 65)
+		} finally {
+			globalThis.fetch = originalFetch
+		}
+	},
+})
+
+Deno.test({
+	name: "modality data flows from the probe into the image catalog",
+	permissions: { env: true, read: true },
+	fn: async () => {
+		const originalFetch = globalThis.fetch
+		globalThis.fetch = ((input: string | URL | Request) => {
+			const url = String(input instanceof Request ? input.url : input)
+			if (url.includes("/models")) {
+				return Promise.resolve(Response.json({
+					data: [
+						{ id: "u1-fast", output_modalities: ["image"] },
+						{ id: "v4-flash", output_modalities: ["text"] },
+						{ id: "undescribed" },
+					],
+				}))
+			}
+			// Every inference endpoint validates, so the channel advertises images.
+			return Promise.resolve(
+				Response.json({ error: { message: "missing model" } }, { status: 400 }),
+			)
+		}) as typeof fetch
+		try {
+			const channel = testChannel()
+			const caps = await probeChannel(channel)
+			assertEquals(caps.openai?.endpoints.images, true)
+			const catalog = buildModelCatalog([channel], new Map([[channel.id, caps]]))
+			// The probe-to-picker path end to end: the text-only model is excluded
+			// despite the channel advertising images, and the model the upstream
+			// never described falls back to that channel-level capability.
+			assertEquals(catalog.images, ["u1-fast", "undescribed"])
+			// The chat list is untouched by any of it.
+			assertEquals(catalog.public, ["u1-fast", "undescribed", "v4-flash"])
 		} finally {
 			globalThis.fetch = originalFetch
 		}

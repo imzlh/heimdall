@@ -6,6 +6,8 @@ import {
 	effectiveModels,
 	isEnumerable,
 	isProtocolReachable,
+	modelOutputModalitySupport,
+	modelSupportsOutputModality,
 	normalizeBaseUrl,
 	protocolSupportsEndpoint,
 	resolveRoute,
@@ -319,4 +321,133 @@ Deno.test("protocolSupportsEndpoint honours a manual onlyEndpoint override", () 
 		false,
 	)
 	assertEquals(protocolSupportsEndpoint(ch, "openai", "chat", undefined), true)
+})
+
+// --- per-model output modality ----------------------------------------------
+
+Deno.test("modelOutputModalitySupport distinguishes declared, denied, and absent", () => {
+	const snapshot = probed({
+		models: ["u1-fast", "v4-flash", "no-data"],
+		modelModalities: {
+			"u1-fast": { input: ["text"], output: ["image"] },
+			"v4-flash": { input: ["text"], output: ["text"] },
+		},
+	})
+
+	assertEquals(modelOutputModalitySupport(snapshot, "u1-fast", "image"), "supported")
+	// A published list that omits "image" is a positive statement of absence.
+	assertEquals(modelOutputModalitySupport(snapshot, "v4-flash", "image"), "unsupported")
+	// Listed in `models` but never described: the upstream said nothing about it.
+	assertEquals(modelOutputModalitySupport(snapshot, "no-data", "image"), "unknown")
+	assertEquals(modelOutputModalitySupport(snapshot, "never-heard-of", "image"), "unknown")
+})
+
+Deno.test("modelOutputModalitySupport treats a snapshot with no modality data as unknown", () => {
+	// The shape every OpenAI-spec upstream produces. Reading absence as a denial
+	// would empty the image picker for an upstream that generates images fine.
+	assertEquals(
+		modelOutputModalitySupport(probed({ models: ["gpt-image-1"] }), "gpt-image-1", "image"),
+		"unknown",
+	)
+	assertEquals(modelOutputModalitySupport(undefined, "gpt-image-1", "image"), "unknown")
+})
+
+Deno.test("modelOutputModalitySupport compares modalities case-insensitively", () => {
+	const snapshot = probed({
+		models: ["shouty", "mixed"],
+		modelModalities: {
+			shouty: { output: ["IMAGE"] },
+			mixed: { output: ["Text", " Image "] },
+		},
+	})
+	// Vendors differ on casing and whitespace; a working model must not be
+	// dropped over presentation of the same word.
+	assertEquals(modelOutputModalitySupport(snapshot, "shouty", "image"), "supported")
+	assertEquals(modelOutputModalitySupport(snapshot, "mixed", "IMAGE"), "supported")
+})
+
+Deno.test("modelOutputModalitySupport tolerates junk modality values without throwing", () => {
+	const snapshot = probed({
+		models: ["junk", "partial", "empty", "wrong-type"],
+		modelModalities: {
+			// A record can arrive from an older build, a hand-edited store, or an
+			// upstream that changed its schema, so no value here can be trusted.
+			junk: { output: [null, 42, {}, []] as unknown as string[] },
+			partial: { output: [null, "image"] as unknown as string[] },
+			empty: { output: [] },
+			"wrong-type": { output: "image" as unknown as string[] },
+		},
+	})
+	// Nothing usable was said, so nothing is denied.
+	assertEquals(modelOutputModalitySupport(snapshot, "junk", "image"), "unknown")
+	assertEquals(modelOutputModalitySupport(snapshot, "empty", "image"), "unknown")
+	assertEquals(modelOutputModalitySupport(snapshot, "wrong-type", "image"), "unknown")
+	// One good value among junk is still a real declaration.
+	assertEquals(modelOutputModalitySupport(snapshot, "partial", "image"), "supported")
+})
+
+Deno.test("modelSupportsOutputModality only excludes an explicit denial", () => {
+	const ch = channel({ compat: { openai: { baseUrl: "https://o" } } })
+	const c = caps({
+		openai: probed({
+			endpoints: { models: true, chat: true, images: true },
+			models: ["u1-fast", "v4-flash", "quiet"],
+			modelModalities: {
+				"u1-fast": { output: ["image"] },
+				"v4-flash": { output: ["text"] },
+			},
+		}),
+	})
+
+	assertEquals(modelSupportsOutputModality(ch, "openai", "u1-fast", "image", c), true)
+	assertEquals(modelSupportsOutputModality(ch, "openai", "v4-flash", "image", c), false)
+	// Undescribed models defer to channel capability rather than being dropped.
+	assertEquals(modelSupportsOutputModality(ch, "openai", "quiet", "image", c), true)
+	assertEquals(modelSupportsOutputModality(ch, "openai", "u1-fast", "image", undefined), true)
+})
+
+Deno.test("modality data inherited by anthropic comes from the snapshot it serves", () => {
+	const ch = channel({
+		compat: {
+			openai: { baseUrl: "https://o" },
+			anthropic: { baseUrl: "https://a" },
+		},
+	})
+	const c = caps({
+		openai: probed({
+			endpoints: { models: true, chat: true },
+			models: ["u1-fast", "v4-flash"],
+			modelModalities: {
+				"u1-fast": { output: ["image"] },
+				"v4-flash": { output: ["text"] },
+			},
+		}),
+		anthropic: probed({ endpoints: { messages: true } }),
+	})
+
+	// Anthropic serves OpenAI's list here, so the ids and the modalities that
+	// describe them have to be read from the same snapshot.
+	assertEquals(effectiveModels(ch, "anthropic", c), ["u1-fast", "v4-flash"])
+	assertEquals(modelSupportsOutputModality(ch, "anthropic", "v4-flash", "image", c), false)
+	assertEquals(modelSupportsOutputModality(ch, "anthropic", "u1-fast", "image", c), true)
+})
+
+Deno.test("modality data never changes which models a channel serves", () => {
+	const ch = channel({ compat: { openai: { baseUrl: "https://o" } } })
+	const c = caps({
+		openai: probed({
+			endpoints: { models: true, chat: true, images: true },
+			models: ["u1-fast", "v4-flash"],
+			modelModalities: {
+				"u1-fast": { output: ["image"] },
+				"v4-flash": { output: ["text"] },
+			},
+		}),
+	})
+	// An image-only model is still enumerated and still routable: chattability is
+	// decided by the endpoint map, and narrowing it here on modality alone would
+	// silently shrink what routing accepts.
+	assertEquals(effectiveModels(ch, "openai", c), ["u1-fast", "v4-flash"])
+	assertEquals(canServeModel(ch, "openai", "u1-fast", c), true)
+	assertEquals(resolveRoute(ch, "openai.chat", "u1-fast", c)?.upstreamProtocol, "openai")
 })

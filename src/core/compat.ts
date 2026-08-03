@@ -137,6 +137,92 @@ export function effectiveModels(
 	return []
 }
 
+/**
+ * Whether a model is known to support a modality.
+ *
+ *   - `supported`   — the upstream published modalities and this one is listed.
+ *   - `unsupported` — the upstream published modalities and this one is NOT
+ *     listed. A positive statement of absence, and strong enough to override the
+ *     channel-level endpoint bit: a channel whose `/images/generations` route
+ *     exists still cannot render an image with a text-only model.
+ *   - `unknown`     — the upstream published nothing. Almost every OpenAI-spec
+ *     upstream lands here, so this must defer to channel-level capability.
+ */
+export type ModalitySupport = "supported" | "unsupported" | "unknown"
+
+/** Modality strings are compared case-insensitively; vendors differ on casing. */
+function normalizeModalities(values: unknown): string[] | undefined {
+	if (!Array.isArray(values)) return undefined
+	const modalities: string[] = []
+	for (const value of values) {
+		// A non-string or blank entry is junk from an untrusted listing. Skipping it
+		// keeps the rest of the array usable instead of discarding a real verdict.
+		if (typeof value !== "string") continue
+		const modality = value.trim().toLowerCase()
+		if (modality) modalities.push(modality)
+	}
+	return modalities
+}
+
+/**
+ * Resolve one model's support for an output modality from a probe snapshot.
+ *
+ * The absent case is the one that matters in production: an upstream that
+ * publishes no modality data at all must fall through to channel capability, or
+ * every such upstream would present an empty image picker despite generating
+ * images perfectly well. Only a published list that omits the modality is
+ * allowed to say "no".
+ */
+export function modelOutputModalitySupport(
+	probed: ProbedProtocol | undefined,
+	model: string,
+	modality: string,
+): ModalitySupport {
+	const declared = normalizeModalities(probed?.modelModalities?.[model]?.output)
+	// No entry, or an entry whose `output` the upstream never sent.
+	if (!declared) return "unknown"
+	// An entry present but describing nothing usable (empty, or all junk values)
+	// is not a denial — it is an upstream that answered without saying anything.
+	if (declared.length === 0) return "unknown"
+	return declared.includes(modality.trim().toLowerCase()) ? "supported" : "unsupported"
+}
+
+/**
+ * Does the modality data a channel published leave `model` able to produce
+ * `modality` over `protocol`?
+ *
+ * Only an explicit denial excludes the model. Everything else defers, so this
+ * can be combined with a channel-level endpoint check without ever narrowing a
+ * list that has no modality data behind it.
+ */
+export function modelSupportsOutputModality(
+	channel: Channel,
+	protocol: WireProtocol,
+	model: string,
+	modality: string,
+	caps: ChannelCapabilities | undefined,
+): boolean {
+	return modelOutputModalitySupport(modalitySource(channel, protocol, caps), model, modality) !==
+		"unsupported"
+}
+
+/**
+ * Which probe snapshot describes the models `protocol` actually serves.
+ *
+ * Mirrors the inheritance in `effectiveModels`: an Anthropic protocol serving
+ * its OpenAI sibling's list must read that sibling's modality data too, or the
+ * ids and the modalities describing them would come from different snapshots.
+ */
+function modalitySource(
+	channel: Channel,
+	protocol: WireProtocol,
+	caps: ChannelCapabilities | undefined,
+): ProbedProtocol | undefined {
+	if (ownModels(channel, protocol, caps).length > 0) return caps?.[protocol]
+	if (protocol === "anthropic" && isServable(channel.compat.openai)) return caps?.openai
+	return caps?.[protocol]
+}
+
 /** Can the channel serve `model` over `protocol`? */
 export function canServeModel(
 	channel: Channel,

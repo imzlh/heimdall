@@ -6,13 +6,14 @@ import {
 import type {
 	ChannelCapabilities,
 	EndpointSupport,
+	ModelModality,
 	ProbedProtocol,
 } from "../../types/capability.ts"
 import type { Channel } from "../../types/channel.ts"
 import { isServable, normalizeBaseUrl } from "../compat.ts"
 import { drain, fetchWithTimeout, readResponseBody } from "../../util/http.ts"
 import { boundText, log, redactText } from "../../util/log.ts"
-import { normalizeModelIds } from "../models/normalize.ts"
+import { normalizeModelId, normalizeModelIds } from "../models/normalize.ts"
 import { discoverChannelModels, probeChannelHealth } from "../../plugins/registry.ts"
 import { resolvePluginBaseUrl } from "../../plugins/context.ts"
 import { buildUpstreamTarget, transportConfiguredModels } from "../upstream-transport.ts"
@@ -266,13 +267,99 @@ function declaresProbeRateLimit(body: Uint8Array): boolean {
 	return typeof code === "string" && /rate[_-]?limit|quota|exhaust/i.test(code)
 }
 
-function extractModelIds(data: unknown): string[] | undefined {
+/**
+ * Modality fields a models listing may carry, in the OpenRouter-shaped
+ * convention some OpenAI-compatible upstreams follow. These are not part of
+ * OpenAI's `/v1/models` contract, so they are read opportunistically and their
+ * absence is recorded as absence rather than as a denial.
+ */
+const MODALITY_FIELDS = { input: "input_modalities", output: "output_modalities" } as const
+/**
+ * Bounds on captured modality data. The listing is untrusted input persisted
+ * into a capability record, so a hostile or broken upstream must not be able to
+ * grow that record without limit.
+ */
+const MAX_MODALITIES_PER_MODEL = 16
+const MAX_MODALITY_CHARS = 64
+
+/**
+ * Read one modality array out of a listing entry.
+ *
+ * Returns undefined when the field is missing or is not an array, which keeps
+ * "the upstream published nothing" distinct from "the upstream published a list
+ * that does not include this modality". Only the second is evidence of absent
+ * support; conflating them would let a plain OpenAI-spec listing read as a
+ * declaration that no model can do anything.
+ *
+ * A present-but-unusable array (all entries junk) still yields an empty array
+ * rather than undefined: the upstream did answer, and an entry it chose not to
+ * describe in usable terms is not the same as an entry it never described.
+ */
+function extractModalityList(entry: Record<string, unknown>, field: string): string[] | undefined {
+	const raw = entry[field]
+	if (!Array.isArray(raw)) return undefined
+	const values: string[] = []
+	for (const value of raw) {
+		if (typeof value !== "string") continue
+		const modality = value.trim()
+		if (!modality || modality.length > MAX_MODALITY_CHARS) continue
+		if (!values.includes(modality)) values.push(modality)
+		if (values.length >= MAX_MODALITIES_PER_MODEL) break
+	}
+	return values
+}
+
+/** Modality data for one listing entry, or undefined when it declares none. */
+function extractModelModality(entry: unknown): ModelModality | undefined {
+	if (!entry || typeof entry !== "object") return undefined
+	const record = entry as Record<string, unknown>
+	const input = extractModalityList(record, MODALITY_FIELDS.input)
+	const output = extractModalityList(record, MODALITY_FIELDS.output)
+	if (!input && !output) return undefined
+	const modality: ModelModality = {}
+	if (input) modality.input = input
+	if (output) modality.output = output
+	return modality
+}
+
+/**
+ * Parse a models listing into ids plus whatever per-model modality data the
+ * upstream volunteered.
+ *
+ * Modalities are keyed by the ids that actually survived normalization, so the
+ * two halves of the snapshot can never disagree about which models exist.
+ */
+function extractModelListing(data: unknown): {
+	models?: string[]
+	modelModalities?: Record<string, ModelModality>
+} {
 	const obj = data as { data?: unknown; models?: unknown } | null
 	const arr = (obj?.data ?? obj?.models ?? data) as unknown
-	if (!Array.isArray(arr)) return undefined
+	if (!Array.isArray(arr)) return {}
 	const ids = normalizeModelIds(arr
 		.map((m) => (typeof m === "string" ? m : (m as { id?: unknown })?.id)))
-	return ids.length > 0 ? ids : undefined
+	if (ids.length === 0) return {}
+	const known = new Set(ids)
+	const modalities: Record<string, ModelModality> = {}
+	for (const entry of arr) {
+		const id = normalizeModelId(typeof entry === "string" ? entry : (entry as { id?: unknown })?.id)
+		// An id dropped by normalization, or one past the per-channel cap, has no
+		// place in `models`, so carrying modality data for it would describe a
+		// model this snapshot does not claim to serve.
+		if (!id || !known.has(id) || modalities[id]) continue
+		const modality = extractModelModality(entry)
+		if (modality) modalities[id] = modality
+	}
+	const modelModalities = Object.keys(modalities).length > 0 ? modalities : undefined
+	return { models: ids, modelModalities }
+}
+
+/** Outcome of a models-listing probe. */
+interface ModelsProbe {
+	exists: boolean
+	authorized: boolean
+	models?: string[]
+	modelModalities?: Record<string, ModelModality>
 }
 
 /** GET a models listing. Returns existence + parsed ids when reachable. */
@@ -280,7 +367,7 @@ async function fetchModels(
 	url: string,
 	headers: HeadersInit,
 	signal?: AbortSignal,
-): Promise<{ exists: boolean; authorized: boolean; models?: string[] }> {
+): Promise<ModelsProbe> {
 	try {
 		const res = await fetchWithTimeout(
 			url,
@@ -306,7 +393,7 @@ async function fetchModels(
 			signal,
 		)
 		const data = JSON.parse(new TextDecoder().decode(bytes))
-		return { exists: true, authorized: true, models: extractModelIds(data) }
+		return { exists: true, authorized: true, ...extractModelListing(data) }
 	} catch {
 		return { exists: false, authorized: false }
 	}
@@ -329,7 +416,14 @@ async function probeOpenAI(
 	const azure = channel.compat.openai?.transport?.style === "azure"
 	const [models, deploymentResults] = await Promise.all([
 		configuredModels
-			? Promise.resolve({ exists: false, authorized: true, models: configuredModels })
+			// A configured deployment list is an operator assertion of which models
+			// exist, not a listing the upstream described, so it carries no modality
+			// data and every one of its models stays modality-unknown.
+			? Promise.resolve<ModelsProbe>({
+				exists: false,
+				authorized: true,
+				models: configuredModels,
+			})
 			: (() => {
 				const modelsTarget = target("models")
 				return fetchModels(modelsTarget.url, modelsTarget.headers, signal)
@@ -418,6 +512,7 @@ async function probeOpenAI(
 		reachable,
 		endpoints,
 		models: models.models,
+		modelModalities: models.modelModalities,
 		error: reachable ? undefined : unreachableReason(inference, upstreamMessages),
 	}
 }
@@ -454,6 +549,7 @@ async function probeAnthropic(
 		reachable,
 		endpoints,
 		models: models.models,
+		modelModalities: models.modelModalities,
 		error: reachable
 			? undefined
 			: unreachableReason([messages.existence], messages.message ? [messages.message] : []),

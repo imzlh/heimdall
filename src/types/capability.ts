@@ -23,6 +23,29 @@ export interface EndpointSupport {
 	models?: boolean
 }
 
+/**
+ * Modalities one model declares, as published by the upstream's model listing.
+ *
+ * This is a VENDOR EXTENSION. OpenAI's `/v1/models` defines only
+ * `{id, object, created, owned_by}`; the `input_modalities`/`output_modalities`
+ * pair follows the convention used by OpenRouter-shaped listings (the same
+ * responses carry an `openrouter.slug` field). Most upstreams publish neither
+ * field, so both are optional and their ABSENCE means "this upstream says
+ * nothing about modalities" — never "this model supports none". Consumers must
+ * treat absence as unknown and fall back to channel-level endpoint support, or
+ * an upstream that publishes no modality data would appear to support nothing.
+ *
+ * Values are stored as free-form strings rather than a closed union: a vendor
+ * may publish a modality this gateway has never heard of, and discarding it at
+ * probe time would lose data that a later reader could interpret.
+ */
+export interface ModelModality {
+	/** Declared input modalities, e.g. `["text", "image"]` for a vision model. */
+	input?: string[]
+	/** Declared output modalities, e.g. `["image"]` for an image generator. */
+	output?: string[]
+}
+
 /** Probe outcome for one wire protocol on a channel. */
 export interface ProbedProtocol {
 	/** True when inference checks, or a same-origin health override, make this protocol usable. */
@@ -31,6 +54,18 @@ export interface ProbedProtocol {
 	endpoints: EndpointSupport
 	/** Models discovered via `/v1/models`, when that endpoint exists. */
 	models?: string[]
+	/**
+	 * Per-model modalities, keyed by the same upstream model id that appears in
+	 * `models`. Sparse by design: only models whose listing entry actually
+	 * carried modality data get a key, so a missing key is indistinguishable
+	 * from an older snapshot taken before modalities were captured — both mean
+	 * unknown, which is the only safe reading.
+	 *
+	 * Kept alongside `models` rather than replacing it with richer objects
+	 * because routing, `effectiveModels`, and the admin surfaces all consume
+	 * that array as a plain id list.
+	 */
+	modelModalities?: Record<string, ModelModality>
 	/** Error summary when the protocol probe failed outright. */
 	error?: string
 }

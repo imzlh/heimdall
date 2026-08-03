@@ -116,10 +116,21 @@ export interface ModelCatalog {
 	/** Every known model across ALL channels (admin view), enabled or not. */
 	admin: string[]
 	/**
+	 * Subset of `public` usable for conversation: everything except models an
+	 * upstream declared as producing something other than text. A dedicated image
+	 * generator cannot hold a conversation, so offering it as a chat model is an
+	 * offer that cannot be taken.
+	 */
+	chat: string[]
+	/**
 	 * Subset of `public` that can generate images: served by a channel exposing
 	 * image generation, and not declared text-only by the upstream.
 	 */
 	images: string[]
+	/** Image models each channel serves, for same-origin preference. */
+	imagesByChannel: Map<string, string[]>
+	/** Channels serving each chat-capable model, for the same purpose. */
+	channelsByModel: Map<string, string[]>
 }
 
 /**
@@ -151,6 +162,11 @@ export function buildModelCatalog(
 	const pubUnfiltered = new Set<string>()
 	const adm = new Set<string>()
 	const images = new Set<string>()
+	const chatCapable = new Set<string>()
+	/** Which channel serves each image model, for same-origin preference below. */
+	const imagesByChannel = new Map<string, string[]>()
+	/** Which channels serve each chat-capable model, for the same reason. */
+	const channelsByModel = new Map<string, string[]>()
 	for (const channel of channels) {
 		const caps = capsMap.get(channel.id)
 		for (const model of channelModels(channel, caps)) {
@@ -176,19 +192,73 @@ export function buildModelCatalog(
 			})
 		) {
 			images.add(model)
+			imagesByChannel.set(channel.id, [...(imagesByChannel.get(channel.id) ?? []), model])
+		}
+		// A dedicated image generator is not a conversational model: asking it for
+		// a completion answers "model is not found", so listing it as a chat option
+		// is an offer that cannot be taken. Only an upstream that published
+		// modalities and omitted text can say so, which is why this collects the
+		// models that ARE chattable rather than the ones that are not — a model no
+		// upstream described stays chattable, and only an explicit denial from
+		// every channel serving it removes it.
+		//
+		// Reachability is deliberately NOT required here. This set answers the
+		// modality question alone and is intersected with the public list below,
+		// which has already resolved reachability including its empty-catalogue
+		// fallback. Filtering twice would let a probe misfire empty the chat picker
+		// through this path after the fallback had just rescued it.
+		for (
+			const model of channelModels(channel, caps, { requireOutputModality: "text" })
+		) {
+			chatCapable.add(model)
+			channelsByModel.set(model, [...(channelsByModel.get(model) ?? []), channel.id])
 		}
 	}
 	// Unlike the legacy gateway we do NOT fabricate a default "gpt-4o" entry when
 	// empty — an empty catalog honestly reflects "no channels can serve anything".
 	const publicModels = preferReachable(pub, pubUnfiltered, "public")
-	// The image list is intersected with whatever the public list ended up being
-	// so the two cannot contradict each other after a fallback.
+	// Both derived lists are intersected with whatever the public list ended up
+	// being so they cannot contradict each other after a fallback.
 	const servable = new Set(publicModels)
+	const imageModels = [...images].filter((model) => servable.has(model)).sort()
 	return {
 		public: publicModels,
 		admin: [...adm].sort(),
-		images: [...images].filter((model) => servable.has(model)).sort(),
+		chat: publicModels.filter((model) => chatCapable.has(model)),
+		images: imageModels,
+		imagesByChannel,
+		channelsByModel,
 	}
+}
+
+/**
+ * Image models ordered to prefer one served by a channel that also serves
+ * `chatModel`.
+ *
+ * Which image model runs a generation matters more than it appears. Picking any
+ * entry means picking a channel, and a channel that merely advertises an images
+ * endpoint is not necessarily one that works: a retired relay answering every
+ * request with a status envelope still advertises the endpoint, and sorting
+ * alphabetically is enough to select it for every generation. Preferring the
+ * channel already holding the conversation reuses an origin and credential just
+ * proven to answer, and keeps the image consistent with the model the reader
+ * chose.
+ *
+ * Order, not filter: a channel with no image model of its own must still be able
+ * to illustrate an answer using another channel's.
+ */
+export function orderImageModelsForChat(catalog: ModelCatalog, chatModel: string): string[] {
+	const channels = catalog.channelsByModel.get(chatModel)
+	if (!channels || channels.length === 0) return catalog.images
+	const sameOrigin = new Set<string>()
+	for (const channelId of channels) {
+		for (const model of catalog.imagesByChannel.get(channelId) ?? []) sameOrigin.add(model)
+	}
+	if (sameOrigin.size === 0) return catalog.images
+	return [
+		...catalog.images.filter((model) => sameOrigin.has(model)),
+		...catalog.images.filter((model) => !sameOrigin.has(model)),
+	]
 }
 
 async function buildCatalog(): Promise<ModelCatalog> {
@@ -220,11 +290,26 @@ export async function getAdminModels(): Promise<string[]> {
 }
 
 /**
+ * Models offered for conversation, excluding any an upstream declared as
+ * producing something other than text.
+ *
+ * Distinct from `getPublicModels`, which stays the full servable set: `/v1/models`
+ * is a catalogue of everything a client may address across every endpoint, and an
+ * image generator belongs in it. A chat model picker is a narrower question.
+ */
+export async function getChatModels(): Promise<string[]> {
+	return (await catalog.get()).chat
+}
+
+/**
  * Models that can actually generate an image: served by a channel exposing image
  * generation, minus any the upstream declared text-only.
  */
-export async function getImageModels(): Promise<string[]> {
-	return (await catalog.get()).images
+export async function getImageModels(chatModel?: string): Promise<string[]> {
+	const snapshot = await catalog.get()
+	// Ordered when the caller says which model holds the conversation, so a
+	// generation prefers the origin already answering for that conversation.
+	return chatModel ? orderImageModelsForChat(snapshot, chatModel) : snapshot.images
 }
 
 /** Call after any channel/capability mutation so the next read recomputes. */

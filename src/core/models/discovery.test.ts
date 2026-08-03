@@ -4,6 +4,7 @@ import type { ChannelCapabilities, ProbedProtocol } from "../../types/capability
 import {
 	buildModelCatalog,
 	channelModels,
+	orderImageModelsForChat,
 	toAnthropicModelList,
 	toOpenAIModelList,
 } from "./discovery.ts"
@@ -53,6 +54,34 @@ function catalogOf(
 	}
 	return buildModelCatalog(entries.map((entry) => entry.channel), map)
 }
+
+Deno.test("image models prefer a channel that also serves the chat model", () => {
+	// Two channels each expose image generation. Alphabetically the other one's
+	// generator sorts first, which is exactly how an arbitrary pick lands on a
+	// channel the conversation is not using. Modalities are declared so each model
+	// is one thing only, keeping the ordering assertion about ordering.
+	const catalog = catalogOf([
+		openaiChannel("alpha", ["aaa-painter"], {
+			endpoints: { models: true, images: true },
+			modelModalities: { "aaa-painter": { output: ["image"] } },
+		}),
+		openaiChannel("beta", ["chatty", "zzz-painter"], {
+			endpoints: { models: true, chat: true, images: true },
+			modelModalities: {
+				chatty: { output: ["text"] },
+				"zzz-painter": { output: ["image"] },
+			},
+		}),
+	])
+	assertEquals(catalog.images, ["aaa-painter", "zzz-painter"])
+	assertEquals(catalog.chat, ["chatty"])
+	// Asking on behalf of beta's chat model puts beta's generator first: the
+	// origin and credential holding the conversation are already known to answer.
+	assertEquals(orderImageModelsForChat(catalog, "chatty"), ["zzz-painter", "aaa-painter"])
+	// Ordering, never filtering — a channel with no generator of its own must
+	// still be able to illustrate an answer with another channel's.
+	assertEquals(orderImageModelsForChat(catalog, "nonexistent"), ["aaa-painter", "zzz-painter"])
+})
 
 Deno.test("channelModels exposes requestable model aliases only", () => {
 	const ch = channel({

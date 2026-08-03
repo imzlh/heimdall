@@ -136,6 +136,16 @@ const MAX_TOOL_ARGUMENT_CHARS = 32_768
 const MAX_TOOL_ERROR_CHARS = 200
 
 /**
+ * Bound for the generation prompt stored alongside a generated image.
+ *
+ * It is persisted on the asset row and replayed into every later request built
+ * from the conversation, so an unbounded prompt would grow both the store and
+ * each subsequent request without limit. Long enough to hold a genuinely
+ * detailed image description, which is what the tool asks the model for.
+ */
+const MAX_ASSET_PROMPT_CHARS = 600
+
+/**
  * Newest messages included in the `conversation` event that opens a send.
  *
  * The event is the client's resume snapshot, not the model's prompt, so it needs
@@ -293,14 +303,41 @@ async function toOpenAIContent(
 	return out.length > 0 ? out : ""
 }
 
-/** Stand-in text for asset-only assistant turns (providers often reject assistant image_url). */
-function assistantAssetPlaceholder(parts: ChatContentPart[]): string {
-	const labels: string[] = []
+/**
+ * Render an assistant turn as text, keeping its parts in order.
+ *
+ * Neither protocol lets an assistant message carry an image, so a turn that
+ * illustrated itself has to be described rather than reproduced. Describing it
+ * in place is what matters: flattening the turn to its prose alone leaves no
+ * trace that an image was ever produced, and a model reviewing its own answer
+ * then contradicts it — offering to draw what it already drew, or losing track of
+ * which paragraph the picture belonged to.
+ *
+ * A generated image carries the prompt it came from, which is the one thing that
+ * makes the marker actionable: asked to revise, the model can see what it asked
+ * for last time. An uploaded attachment has no prompt, so it is named by kind.
+ */
+function assistantTurnText(parts: ChatContentPart[]): string {
+	const chunks: string[] = []
 	for (const part of parts) {
+		if (part.type === "text") {
+			if (part.text) chunks.push(part.text)
+			continue
+		}
 		if (part.type !== "asset") continue
-		labels.push(part.kind === "generated_image" ? "[生成图片]" : `[${part.mime}]`)
+		if (part.kind === "generated_image") {
+			chunks.push(
+				part.prompt
+					? `[你在此处生成了一张图片，提示词：${part.prompt}]`
+					: "[你在此处生成了一张图片]",
+			)
+			continue
+		}
+		chunks.push(part.mime.startsWith("image/") ? "[图片]" : `[${part.mime}]`)
 	}
-	return labels.join(" ") || "[attachment]"
+	// Never empty: an assistant turn with no content at all would be dropped from
+	// the history, and the exchange would read as if the model never replied.
+	return chunks.join("\n\n").trim() || "[无内容]"
 }
 
 async function buildOpenAIMessages(conversationId: string): Promise<OAIMessage[]> {
@@ -324,7 +361,13 @@ async function buildOpenAIMessages(conversationId: string): Promise<OAIMessage[]
 	let start = usable.length > 0 ? usable.length - 1 : 0
 	let chars = 0
 	for (let i = usable.length - 1; i >= 0; i--) {
-		const size = textOf(usable[i].content).length
+		const msg = usable[i]
+		// Measured as it will actually be sent. An assistant turn that illustrated
+		// itself is rendered with a marker per image, so counting its prose alone
+		// would understate it and let the window exceed the budget it enforces.
+		const size = msg.role === "assistant" && msg.content.some((p) => p.type === "asset")
+			? assistantTurnText(msg.content).length
+			: textOf(msg.content).length
 		if (i < usable.length - 1 && chars + size > MAX_HISTORY_TEXT_CHARS) break
 		chars += size
 		start = i
@@ -335,11 +378,9 @@ async function buildOpenAIMessages(conversationId: string): Promise<OAIMessage[]
 	const inlineFrom = Math.max(0, window.length - IMAGE_INLINE_RECENT_MESSAGES)
 	for (const [index, msg] of window.entries()) {
 		if (msg.role === "assistant" && msg.content.some((p) => p.type === "asset")) {
-			const text = textOf(msg.content)
-			messages.push({
-				role: "assistant",
-				content: text || assistantAssetPlaceholder(msg.content),
-			})
+			// Rendered in place rather than reduced to its prose, so the model can see
+			// where in its own answer each image belonged and what it depicted.
+			messages.push({ role: "assistant", content: assistantTurnText(msg.content) })
 			continue
 		}
 		const content = await toOpenAIContent(msg.content, index >= inlineFrom, budget)
@@ -892,6 +933,7 @@ function assetPart(asset: ChatAsset): ChatContentPart {
 	return {
 		type: "asset",
 		assetId: asset.id,
+		...(asset.prompt ? { prompt: asset.prompt } : {}),
 		kind: asset.kind,
 		mime: asset.mime,
 		name: asset.name,
@@ -1596,7 +1638,14 @@ async function generateImageAsset(
 	const first = data?.data?.[0]
 	if (!first) throw new Error("empty image generation response")
 	const img = await downloadGeneratedImage(first, options.signal)
-	return await createChatAsset({ ...img, kind: "generated_image" })
+	// The prompt travels with the asset so a later turn can tell the model what it
+	// illustrated. Bounded because it lands in a durable row and in every
+	// subsequent request built from this conversation.
+	return await createChatAsset({
+		...img,
+		kind: "generated_image",
+		prompt: boundText(prompt, MAX_ASSET_PROMPT_CHARS),
+	})
 }
 
 async function runImageGeneration(

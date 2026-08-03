@@ -175,6 +175,104 @@ Deno.test({
 })
 
 Deno.test({
+	name: "chat store: an asset table without provenance gains it without losing rows",
+	permissions: { env: true, ffi: true, read: true, write: true },
+	fn: async () => {
+		const {
+			createChatAsset,
+			getChatConversationDetail,
+			initChatStore,
+			readChatAsset,
+			resetChatStoreForTesting,
+		} = await import("./chat.ts")
+		resetChatStoreForTesting()
+		const dir = await Deno.makeTempDir()
+		const dbPath = `${dir}/chat.sqlite3`
+		const now = Date.now()
+		const legacy = new Database(dbPath)
+		// The schema as it stood before generated images recorded their prompt.
+		legacy.exec(`
+			create table conversations (
+				id text primary key, title text not null, model text not null,
+				system_prompt text not null default '', created_at integer not null,
+				updated_at integer not null
+			);
+			create table messages (
+				id text primary key,
+				conversation_id text not null references conversations(id) on delete cascade,
+				role text not null, content_json text not null, status text not null,
+				model text, metadata_json text, created_at integer not null,
+				updated_at integer not null
+			);
+			create table assets (
+				id text primary key, kind text not null, mime text not null, name text not null,
+				size integer not null, sha256 text not null, path text not null,
+				created_at integer not null
+			);
+			create table message_assets (
+				message_id text not null references messages(id) on delete cascade,
+				asset_id text not null references assets(id) on delete cascade,
+				position integer not null, primary key (message_id, asset_id)
+			);
+		`)
+		legacy.prepare(
+			"insert into conversations (id,title,model,created_at,updated_at) values (?,?,?,?,?)",
+		).run("conv_legacy", "old", "m", now, now)
+		const content = JSON.stringify([
+			{ type: "text", text: "here you go" },
+			{
+				type: "asset",
+				assetId: "asset_legacy01",
+				kind: "generated_image",
+				mime: "image/png",
+				name: "old.png",
+				url: "/api/chat/assets/asset_legacy01",
+			},
+		])
+		legacy.prepare(
+			"insert into messages (id,conversation_id,role,content_json,status,created_at,updated_at)" +
+				" values (?,?,?,?,?,?,?)",
+		).run("msg_legacy", "conv_legacy", "assistant", content, "complete", now, now)
+		legacy.prepare(
+			"insert into assets (id,kind,mime,name,size,sha256,path,created_at)" +
+				" values (?,?,?,?,?,?,?,?)",
+		).run("asset_legacy01", "generated_image", "image/png", "old.png", 4, "abcd", "ab/old.png", now)
+		legacy.prepare("insert into message_assets (message_id,asset_id,position) values (?,?,?)")
+			.run("msg_legacy", "asset_legacy01", 0)
+		legacy.close()
+		// The file has to exist or orphan reconciliation is what the test measures.
+		await Deno.mkdir(`${dir}/files/ab`, { recursive: true })
+		await Deno.writeFile(`${dir}/files/ab/old.png`, new Uint8Array([137, 80, 78, 71]))
+		try {
+			await initChatStore({ dbPath, filesDir: `${dir}/files` })
+
+			// The turn and its image survive the migration intact.
+			const detail = getChatConversationDetail("conv_legacy")
+			assertEquals(detail?.messages.length, 1)
+			assertEquals(detail?.messages[0].content.map((part) => part.type), ["text", "asset"])
+			// No prompt is invented for it. Attributing an image to text nobody wrote
+			// would put that text in front of the model as its own instruction.
+			const stored = await readChatAsset("asset_legacy01")
+			assertExists(stored)
+			assertEquals(stored.asset.prompt, undefined)
+
+			// A new one records and returns its provenance.
+			const fresh = await createChatAsset({
+				bytes: new Uint8Array([137, 80, 78, 71, 1]),
+				mime: "image/png",
+				kind: "generated_image",
+				prompt: "a red bicycle in the rain",
+			})
+			assertEquals(fresh.prompt, "a red bicycle in the rain")
+			assertEquals((await readChatAsset(fresh.id))?.asset.prompt, "a red bicycle in the rain")
+		} finally {
+			resetChatStoreForTesting()
+			await Deno.remove(dir, { recursive: true })
+		}
+	},
+})
+
+Deno.test({
 	name: "chat store: assets are persisted and conversation delete cascades links",
 	permissions: { env: true, ffi: true, read: true, write: true },
 	fn: async () => {

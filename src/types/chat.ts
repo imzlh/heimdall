@@ -14,6 +14,15 @@ export interface ChatAssetPart {
 	mime: string
 	name?: string
 	url: string
+	/**
+	 * For a generated image, the prompt that produced it.
+	 *
+	 * Carried on the part rather than looked up so rebuilding a turn for the next
+	 * request needs no extra read per image. Without it a model reviewing its own
+	 * illustrated answer sees only that some image existed, with no way to know
+	 * what it depicted — so asked to revise, it has nothing to revise from.
+	 */
+	prompt?: string
 }
 
 export interface ChatErrorPart {
@@ -61,6 +70,8 @@ export interface ChatAsset {
 	path: string
 	url: string
 	createdAt: number
+	/** Provenance for a generated image: the prompt it was produced from. */
+	prompt?: string
 }
 
 export interface ChatConversationDetail extends ChatConversation {

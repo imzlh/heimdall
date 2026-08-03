@@ -57,6 +57,7 @@ interface AssetRow {
 	sha256: string
 	path: string
 	created_at: number
+	prompt: string | null
 }
 
 export interface ChatPagination {
@@ -116,7 +117,8 @@ export async function initChatStore(opts: InitChatStoreOptions): Promise<void> {
 			size integer not null,
 			sha256 text not null,
 			path text not null,
-			created_at integer not null
+			created_at integer not null,
+			prompt text
 		);
 		create table if not exists message_assets (
 			message_id text not null references messages(id) on delete cascade,
@@ -145,8 +147,11 @@ export async function initChatStore(opts: InitChatStoreOptions): Promise<void> {
 		-- prune pass over a backlog would degrade quadratically.
 		create index if not exists idx_events_run on events(run_id);
 	`)
-	ensureConversationColumn("mode", "text not null default 'text'")
-	ensureConversationColumn("image_model", "text not null default ''")
+	ensureColumn("conversations", "mode", "text not null default 'text'")
+	ensureColumn("conversations", "image_model", "text not null default ''")
+	// Nullable with no default: an asset stored before provenance was recorded has
+	// no prompt, and inventing one would misattribute an image to text nobody wrote.
+	ensureColumn("assets", "prompt", "text")
 	ensureRunsCascadeOnConversationDelete()
 	recoverInterruptedChatState()
 	db.exec(`
@@ -166,13 +171,23 @@ export async function initChatStore(opts: InitChatStoreOptions): Promise<void> {
 	await reconcileOrphanAssetFiles()
 }
 
-const ALLOWED_COLUMNS = new Set(["mode", "image_model"])
+/**
+ * Columns added after the original schema, per table.
+ *
+ * The allowlist is what keeps this from being a string-interpolated DDL hole:
+ * both the table and the column are checked against it before either reaches a
+ * statement, since neither can be bound as a parameter.
+ */
+const ALLOWED_COLUMNS: Record<string, ReadonlySet<string>> = {
+	conversations: new Set(["mode", "image_model"]),
+	assets: new Set(["prompt"]),
+}
 
-function ensureConversationColumn(name: string, definition: string): void {
-	if (!ALLOWED_COLUMNS.has(name)) throw new Error(`unexpected column: ${name}`)
-	const columns = database().prepare("pragma table_info(conversations)").all<{ name: string }>()
+function ensureColumn(table: string, name: string, definition: string): void {
+	if (!ALLOWED_COLUMNS[table]?.has(name)) throw new Error(`unexpected column: ${table}.${name}`)
+	const columns = database().prepare(`pragma table_info(${table})`).all<{ name: string }>()
 	if (!columns.some((column) => column.name === name)) {
-		database().exec(`alter table conversations add column ${name} ${definition}`)
+		database().exec(`alter table ${table} add column ${name} ${definition}`)
 	}
 }
 
@@ -388,6 +403,7 @@ function assetFromRow(row: AssetRow): ChatAsset {
 		path: row.path,
 		url: `/api/chat/assets/${row.id}`,
 		createdAt: row.created_at,
+		...(row.prompt ? { prompt: row.prompt } : {}),
 	}
 }
 
@@ -935,6 +951,8 @@ export async function createChatAsset(input: {
 	mime: string
 	name?: string
 	kind?: ChatAssetKind
+	/** For a generated image, the prompt it came from. Bounded by the caller. */
+	prompt?: string
 }): Promise<ChatAsset> {
 	if (input.bytes.byteLength > MAX_CHAT_ASSET_BYTES) {
 		throw new Error(`asset exceeds ${MAX_CHAT_ASSET_BYTES} bytes`)
@@ -964,11 +982,12 @@ export async function createChatAsset(input: {
 		path: rel,
 		url: `/api/chat/assets/${id}`,
 		createdAt: now,
+		...(input.prompt ? { prompt: input.prompt } : {}),
 	}
 	try {
 		database().prepare(`
-			insert into assets (id, kind, mime, name, size, sha256, path, created_at)
-			values (?, ?, ?, ?, ?, ?, ?, ?)
+			insert into assets (id, kind, mime, name, size, sha256, path, created_at, prompt)
+			values (?, ?, ?, ?, ?, ?, ?, ?, ?)
 		`).run(
 			asset.id,
 			asset.kind,
@@ -978,6 +997,7 @@ export async function createChatAsset(input: {
 			asset.sha256,
 			asset.path,
 			asset.createdAt,
+			asset.prompt ?? null,
 		)
 	} catch (err) {
 		await deleteAssetFile(asset).catch(() => {})

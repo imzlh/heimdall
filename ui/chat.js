@@ -1574,7 +1574,9 @@ function messageSignature(msg) {
 			// Length plus digest: appended deltas and in-place edits both change it.
 			sig += `|t${text.length}:${hashText(text)}`
 		} else if (part.type === "asset") {
-			sig += `|a${part.assetId || part.url || ""}:${part.mime || ""}`
+			// The prompt is rendered, so it has to key the cache: an asset gaining a
+			// description without the id changing would otherwise render stale.
+			sig += `|a${part.assetId || part.url || ""}:${part.mime || ""}:${part.prompt || ""}`
 		} else {
 			sig += `|${part.type}:${part.message || ""}`
 		}
@@ -1597,10 +1599,14 @@ function renderMessage(msg) {
 			)
 		} else if (part.type === "asset") {
 			if (part.mime?.startsWith("image/")) {
+				// A generated image carries the prompt it came from. That is a real
+				// description of the picture, so it belongs in `alt`, where a filename
+				// like "generated.png" tells a screen-reader user nothing at all.
+				const described = part.prompt || part.name || "image"
 				html.push(
 					`<figure class="asset-figure"><img src="${escAttr(part.url)}" alt="${
-						escAttr(part.name || "image")
-					}" loading="lazy"><figcaption>${escHtml(part.name || part.kind)}</figcaption></figure>`,
+						escAttr(described)
+					}" loading="lazy"><figcaption>${escHtml(described)}</figcaption></figure>`,
 				)
 			} else {
 				html.push(

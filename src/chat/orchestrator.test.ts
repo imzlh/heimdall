@@ -1332,6 +1332,69 @@ Deno.test({
 })
 
 Deno.test({
+	name: "an illustrated assistant turn is replayed in order with its prompt",
+	permissions: { env: true, ffi: true, read: true, write: true },
+	fn: async () => {
+		const { ChatOrchestrator } = await import("./orchestrator.ts")
+		const { getChatConversationDetail } = await import("../store/chat.ts")
+		const { dir, kv } = await freshStore()
+		try {
+			const events: ChatServerEvent[] = []
+			let round = 0
+			let secondTurnMessages: Array<{ role: string; content: unknown }> | undefined
+			const orchestrator = new ChatOrchestrator((inbound) => {
+				if (inbound.endpoint === "openai.images") {
+					return Promise.resolve(imageGenerationResponse())
+				}
+				round++
+				if (round === 1) {
+					return Promise.resolve(
+						sseFrames([textFrame("Here is one: "), ...toolCallFrames("a red bicycle")]),
+					)
+				}
+				if (round === 2) return Promise.resolve(sseResponse(["Hope that helps."]))
+				// The turn after the illustrated one: capture the history it is sent.
+				secondTurnMessages = bodyJson(inbound).messages as Array<
+					{ role: string; content: unknown }
+				>
+				return Promise.resolve(sseResponse(["sure."]))
+			}, { imageModels: () => Promise.resolve(["img-m"]) })
+
+			await orchestrator.send({ model: "m", text: "draw a bike" }, (event) => {
+				events.push(event)
+			})
+			const conv = eventsOfType(events, "conversation")[0]?.conversation
+			assertExists(conv)
+			const illustrated = getChatConversationDetail(conv.id)?.messages[1]
+			assertEquals(illustrated?.content.map((part) => part.type), ["text", "asset", "text"])
+
+			await orchestrator.send(
+				{ conversationId: conv.id, model: "m", text: "make it blue" },
+				() => {},
+			)
+
+			assertExists(secondTurnMessages)
+			const prior = secondTurnMessages.filter((message) => message.role === "assistant")[0]
+			assertExists(prior)
+			const text = String(prior.content)
+			// The image is described where it occurred, between the two prose runs, so
+			// the model can see which paragraph it belonged to. Flattening the turn to
+			// its prose alone left no trace an image was ever produced, and the model
+			// would then offer to draw what it had already drawn.
+			const imageAt = text.indexOf("生成了一张图片")
+			assert(imageAt > 0, `expected an image marker in: ${text}`)
+			assert(text.indexOf("Here is one: ") < imageAt, "prose before the image must come first")
+			assert(text.indexOf("Hope that helps.") > imageAt, "prose after the image must follow it")
+			// The prompt travels with it: asked to revise, the model can see what it
+			// asked for last time rather than guessing.
+			assertStringIncludes(text, "a red bicycle")
+		} finally {
+			await cleanupStore(dir, kv)
+		}
+	},
+})
+
+Deno.test({
 	name: "sendChatMessage: asset-only assistant turns stay in next-completion history",
 	permissions: { env: true, ffi: true, read: true, write: true },
 	fn: async () => {

@@ -5,7 +5,7 @@ import {
 	assertRejects,
 	assertStringIncludes,
 } from "@std/assert"
-import type { ChatServerEvent } from "../types/chat.ts"
+import type { ChatContentPart, ChatServerEvent } from "../types/chat.ts"
 import type { ForwardHooks } from "../proxy/forward.ts"
 import type { Usage } from "../types/stats.ts"
 import {
@@ -410,6 +410,74 @@ Deno.test("generated image download falls back to the next validated address", a
 	})
 	assertEquals(Array.from(result.bytes), Array.from(png))
 	assertEquals(dials, ["203.1.2.3", "203.1.2.4"])
+})
+
+Deno.test({
+	name: "a failed run reports a sentence, not the gateway's JSON envelope",
+	permissions: { env: true, ffi: true, read: true, write: true },
+	fn: async () => {
+		const { ChatOrchestrator } = await import("./orchestrator.ts")
+		const { createChatConversation, getChatConversationDetail } = await import("../store/chat.ts")
+		const { dir, kv } = await freshStore()
+		try {
+			for (
+				const [label, body, status, expected] of [
+					[
+						"gateway envelope",
+						{ error: { message: "model is not found", type: "invalid_request_error" } },
+						404,
+						"model is not found",
+					],
+					[
+						"anthropic-shaped envelope",
+						{ type: "error", error: { message: "overloaded", type: "overloaded_error" } },
+						503,
+						"overloaded",
+					],
+					["bare string error", { error: "no available upstream" }, 503, "no available upstream"],
+					["plain prose body", "upstream exploded", 502, "upstream exploded"],
+					["empty body", "", 502, "HTTP 502"],
+				] as const
+			) {
+				const conv = createChatConversation({ model: "m" })
+				const orchestrator = new ChatOrchestrator(() =>
+					Promise.resolve(
+						new Response(typeof body === "string" ? body : JSON.stringify(body), {
+							status,
+							headers: {
+								"content-type": typeof body === "string" ? "text/plain" : "application/json",
+							},
+						}),
+					)
+				)
+				const events: ChatServerEvent[] = []
+				await orchestrator.send(
+					{ conversationId: conv.id, model: "m", text: "hi" },
+					(event) => {
+						events.push(event)
+					},
+				)
+				const error = events.find((e) => e.type === "error") as { message: string } | undefined
+				assertExists(error, `${label}: expected an error event`)
+				// The reader sees the reason, not the machinery that carried it.
+				assertEquals(error.message, expected, label)
+				assertEquals(error.message.includes("{"), false, `${label}: JSON leaked into the message`)
+
+				// The persisted transcript must carry the same sentence, since that is
+				// what a reload renders.
+				const detail = getChatConversationDetail(conv.id)
+				const last = detail?.messages.at(-1)
+				assertEquals(last?.status, "error", label)
+				const errorPart = last?.content.find((p: ChatContentPart) => p.type === "error") as
+					| { message: string }
+					| undefined
+				assertExists(errorPart, `${label}: expected a persisted error part`)
+				assertEquals(errorPart.message.includes("{"), false, label)
+			}
+		} finally {
+			await cleanupStore(dir, kv)
+		}
+	},
 })
 
 Deno.test({

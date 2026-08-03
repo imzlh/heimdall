@@ -36,7 +36,7 @@ import {
 } from "../streaming/sse.ts"
 import { cancelReader } from "../streaming/pump.ts"
 import { normalizeModelId } from "../core/models/normalize.ts"
-import { log } from "../util/log.ts"
+import { boundText, log } from "../util/log.ts"
 
 export interface SendChatInput {
 	conversationId?: string
@@ -402,6 +402,52 @@ function chatStatsHooks(
 	})
 }
 
+/** Bound for a failure sentence shown in the chat transcript. */
+const MAX_CHAT_ERROR_CHARS = 400
+
+/**
+ * Turn a failed forward response into a sentence for the chat transcript.
+ *
+ * The gateway answers with a JSON error envelope, which is right for an API
+ * client and wrong for a person: relaying the body verbatim puts
+ * `{"error":{"message":"model is not found","type":"invalid_request_error"}}`
+ * into the message bubble, where the reader has to parse JSON to learn what
+ * went wrong. Every other error surface in the chat UI unwraps the envelope
+ * before displaying it, so this path is the one that leaks raw machinery.
+ *
+ * Redacted and length-capped because the text is persisted on the message and
+ * rendered in the browser, and an upstream body is not trusted input.
+ */
+async function chatFailureMessage(res: Response): Promise<string> {
+	const fallback = `HTTP ${res.status}`
+	const body = await res.text().catch(() => "")
+	if (!body.trim()) return fallback
+	let payload: unknown
+	try {
+		payload = JSON.parse(body)
+	} catch {
+		// A non-JSON body is already human-readable prose.
+		return boundText(body.trim(), MAX_CHAT_ERROR_CHARS) || fallback
+	}
+	const record = payload && typeof payload === "object"
+		? payload as Record<string, unknown>
+		: undefined
+	const error = record?.error
+	const candidates = [
+		typeof error === "object" && error !== null
+			? (error as Record<string, unknown>).message
+			: undefined,
+		typeof error === "string" ? error : undefined,
+		record?.message,
+	]
+	for (const candidate of candidates) {
+		if (typeof candidate === "string" && candidate.trim()) {
+			return boundText(candidate.trim(), MAX_CHAT_ERROR_CHARS)
+		}
+	}
+	return fallback
+}
+
 async function runTextCompletion(
 	conversationId: string,
 	assistant: ChatMessage,
@@ -435,7 +481,7 @@ async function runTextCompletion(
 			consoleLog: false,
 			skip: resultRecorded.value,
 		}).catch(() => {})
-		throw new Error(await res.text().catch(() => `HTTP ${res.status}`))
+		throw new Error(await chatFailureMessage(res))
 	}
 	const contentType = res.headers.get("content-type") ?? ""
 	let text = ""
@@ -1000,7 +1046,7 @@ async function runImageGeneration(
 			consoleLog: false,
 			skip: resultRecorded.value,
 		}).catch(() => {})
-		throw new Error(await res.text().catch(() => `HTTP ${res.status}`))
+		throw new Error(await chatFailureMessage(res))
 	}
 	const data = await res.json().catch(() => null) as { data?: unknown[] } | null
 	const first = data?.data?.[0]

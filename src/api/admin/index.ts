@@ -5,6 +5,7 @@ import { createStatsApp } from "./stats.ts"
 import { createSettingsApp } from "./settings.ts"
 import { createPluginsApp } from "./plugins.ts"
 import { createLogsApp } from "./logs.ts"
+import { createMemoryApp } from "./memory.ts"
 import { checkReadiness } from "../../services/readiness.ts"
 import { newId } from "../../util/id.ts"
 import { log, summarizeError } from "../../util/log.ts"
@@ -92,6 +93,7 @@ export function createAdminApp(opts: { adminToken?: string } = {}): Hono {
 	app.route("/settings", createSettingsApp())
 	app.route("/plugins", createPluginsApp())
 	app.route("/logs", createLogsApp())
+	app.route("/memory", createMemoryApp())
 
 	// Unknown admin path. A sub-app `notFound` handler is ignored once the router
 	// is mounted via `route()`, so this is a real catch-all route instead — it

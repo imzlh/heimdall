@@ -2046,9 +2046,13 @@ function toolActivityDetail(name: ChatToolActivityPart["name"], raw: string): st
 		: name === "remember"
 		? "content"
 		: name === "forget"
-		? "id"
+		? "number"
 		: undefined
 	const value = key ? args?.[key] : undefined
+	// A note's number is what `forget` takes, so the argument is not always a
+	// string. Rendered anyway: a reader watching a note be dropped is owed which
+	// one, and a bare "forgetting…" says less than nothing.
+	if (typeof value === "number" && Number.isFinite(value)) return `#${value}`
 	return typeof value === "string" && value.trim() ? boundText(value.trim(), 240) : undefined
 }
 
@@ -2384,7 +2388,9 @@ async function runTextCompletion(ctx: TextRunContext): Promise<ChatMessage> {
 		// appear in the next round for that id to be usable at all.
 		tools.push(...createMemoryTools({
 			enabled: true,
-			hasNotes: () => ctx.webTools.memoryNotes.length > 0,
+			// The same list the prompt section was numbered from, so a number the model
+			// answers with resolves to the note it was shown under that number.
+			notes: ctx.webTools.memoryNotes,
 		}))
 	}
 	tools.push(currentTimeTool())

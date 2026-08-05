@@ -6056,7 +6056,10 @@ Deno.test({
 			assertEquals(systems.length, 2)
 			assertEquals(systems[0].content, "You are terse.")
 			assertStringIncludes(systems[1].content, "prefers TypeScript over Python")
-			assertStringIncludes(systems[1].content, "note-1")
+			// Numbered rather than carrying the stored id: a UUID per note costs more
+			// than most notes do, in a section resent with every request forever.
+			assertStringIncludes(systems[1].content, "1. prefers TypeScript over Python")
+			assert(!systems[1].content.includes("note-1"))
 			assertEquals(hasTool(bodies[0], "remember"), true)
 			assertEquals(hasTool(bodies[0], "forget"), true)
 		} finally {

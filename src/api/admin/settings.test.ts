@@ -406,3 +406,84 @@ Deno.test({
 		}
 	},
 })
+
+Deno.test({
+	name: "the chat tool switches persist, and each is independent of the others",
+	permissions: { env: true, read: true, write: true },
+	fn: async () => {
+		const kv = await Deno.openKv(":memory:")
+		setKvForTesting(kv)
+		try {
+			const app = createSettingsApp()
+
+			// Page reading defaults on; durable notes default off, because notes are
+			// global and permanent and an operator should opt into that.
+			const initial = await getSettings()
+			assertEquals(initial.fetchUrlEnabled, true)
+			assertEquals(initial.memoryEnabled, false)
+			// Search is deliberately absent rather than false: unset means "on if a
+			// search key is configured", which false would destroy.
+			assertEquals(initial.webSearchEnabled, undefined)
+
+			const saved = await app.request("/", {
+				method: "PUT",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({
+					webSearchEnabled: true,
+					fetchUrlEnabled: false,
+					memoryEnabled: true,
+				}),
+			})
+			assertEquals(saved.status, 200)
+			const after = await getSettings()
+			assertEquals(after.webSearchEnabled, true)
+			assertEquals(after.fetchUrlEnabled, false)
+			assertEquals(after.memoryEnabled, true)
+
+			// Absent leaves a stored value alone, so a client that knows about only
+			// one switch cannot reset the others by omitting them.
+			const partial = await app.request("/", {
+				method: "PUT",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ memoryEnabled: false }),
+			})
+			assertEquals(partial.status, 200)
+			const partialResult = await getSettings()
+			assertEquals(partialResult.memoryEnabled, false)
+			assertEquals(partialResult.webSearchEnabled, true)
+			assertEquals(partialResult.fetchUrlEnabled, false)
+		} finally {
+			closeKv()
+		}
+	},
+})
+
+Deno.test({
+	name: "a non-boolean tool switch is refused rather than coerced",
+	permissions: { env: true, read: true, write: true },
+	fn: async () => {
+		const kv = await Deno.openKv(":memory:")
+		setKvForTesting(kv)
+		try {
+			const app = createSettingsApp()
+			for (const key of ["webSearchEnabled", "fetchUrlEnabled", "memoryEnabled"]) {
+				for (const value of ["true", 1, null]) {
+					const response = await app.request("/", {
+						method: "PUT",
+						headers: { "content-type": "application/json" },
+						body: JSON.stringify({ [key]: value }),
+					})
+					assertEquals(response.status, 400)
+					const body = await response.json() as { error: { message: string } }
+					assert(body.error.message.includes(key))
+				}
+			}
+			// Nothing was written by any of the refusals.
+			const settings = await getSettings()
+			assertEquals(settings.webSearchEnabled, undefined)
+			assertEquals(settings.memoryEnabled, false)
+		} finally {
+			closeKv()
+		}
+	},
+})

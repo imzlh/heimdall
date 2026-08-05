@@ -30,6 +30,12 @@ export const KV_KEYS = {
 	/** Last display-safe balance query state for a channel. */
 	balance: (channelId: string) => ["balance", channelId] as const,
 	balancePrefix: () => ["balance"] as const,
+	/**
+	 * Durable assistant notes about the user, one row per note. Global: the chat
+	 * surface has no user identity to scope by, so there is no per-user variant.
+	 */
+	memory: (id: string) => ["memory", id] as const,
+	memoryPrefix: () => ["memory"] as const,
 } as const
 
 type KvOpener = (path: string) => Promise<Deno.Kv>

@@ -62,6 +62,9 @@ import {
 import { getSettings } from "../store/settings.ts"
 import { boundText, log } from "../util/log.ts"
 import { type ChatTool, offerTools, toolFailure, type ToolSchema } from "./tools/registry.ts"
+import { currentTimeTool, fetchUrlTool, webSearchTool } from "./tools/web-tools.ts"
+import { forgetTool, formatMemoryForPrompt, rememberTool } from "./tools/memory-tools.ts"
+import { listMemoryNotes, type MemoryNote } from "../store/memory.ts"
 
 export interface SendChatInput {
 	conversationId?: string
@@ -216,6 +219,32 @@ const MAX_IMAGE_TOOL_SOURCES = 4
 const MAX_SOURCE_LABEL_CHARS = 80
 
 /**
+ * How much of a user's message is scanned for URLs a page fetch may use.
+ *
+ * A reader who pastes a whole document should not turn every send into a long
+ * scan, and the addresses worth fetching are the ones they wrote deliberately
+ * rather than the hundredth link in an appendix.
+ */
+const MAX_URL_SCAN_CHARS = 20_000
+
+/**
+ * URLs one message may contribute.
+ *
+ * The list is checked on each fetch and kept for the run, so an unbounded one
+ * would let a single pasted page grow the run's state without limit.
+ */
+const MAX_HARVESTED_URLS = 32
+
+/**
+ * How long a run waits for the tool configuration before going without.
+ *
+ * The tools are an enhancement; the reply is the product. A store that has
+ * stalled must cost the reader a search, not their answer. Matches the ceiling
+ * the image tool's own settings lookup uses.
+ */
+const WEB_TOOL_SETTINGS_TIMEOUT_MS = 100
+
+/**
  * Newest messages included in the `conversation` event that opens a send.
  *
  * The event is the client's resume snapshot, not the model's prompt, so it needs
@@ -324,6 +353,13 @@ export interface ChatOrchestratorOptions {
 		model: string,
 	) => Promise<boolean> /** Resolve a stored asset to a Chat Completions data URL. */
 	assetDataUrl?: (assetId: string) => Promise<string>
+	/**
+	 * Which outward-facing tools a run may offer.
+	 *
+	 * Injected so a test states the capability directly instead of standing up
+	 * settings, an environment variable and a memory store to imply it.
+	 */
+	webTools?: () => Promise<WebToolAvailability>
 }
 
 export type ChatForwarder = (
@@ -743,11 +779,42 @@ interface PromptBuild {
 	messages: OAIMessage[]
 	/** Newest first, so index 1 is always "the image we were just talking about". */
 	sources: ImageSource[]
+	/**
+	 * URLs the user themselves put into the conversation.
+	 *
+	 * Collected so a page fetch can be checked against something the reader
+	 * actually named. A model asked to read "the documentation" will otherwise
+	 * assemble a plausible address and report on whatever answers it, which the
+	 * reader has no way to distinguish from a reading of the page they meant.
+	 */
+	userUrls: string[]
+}
+
+/**
+ * https URLs written in a user's own message.
+ *
+ * Deliberately only https and only from user turns. A URL the assistant produced
+ * is either one of these echoed back or one it invented, and there is no way to
+ * tell which by the time it reaches a tool call.
+ */
+function harvestUserUrls(text: string): string[] {
+	const found: string[] = []
+	// Bounded on both the scan and the yield: a pasted document should cost a
+	// bounded amount of work and contribute a bounded number of candidates.
+	const pattern = /https:\/\/[^\s<>"'`\])}]{3,2048}/g
+	for (const match of text.slice(0, MAX_URL_SCAN_CHARS).matchAll(pattern)) {
+		// Trailing punctuation is almost always the sentence's, not the URL's.
+		const trimmed = match[0].replace(/[.,;:!?'")\]}]+$/, "")
+		if (trimmed.length > 0) found.push(trimmed)
+		if (found.length >= MAX_HARVESTED_URLS) break
+	}
+	return found
 }
 
 async function buildOpenAIMessages(
 	conversationId: string,
 	resolveAssetDataUrl: (assetId: string) => Promise<string>,
+	memoryNotes: MemoryNote[] = [],
 ): Promise<PromptBuild> {
 	// Bounded read: the store returns the newest `limit` rows in ascending order,
 	// so an old conversation never pulls its whole history into memory.
@@ -759,6 +826,12 @@ async function buildOpenAIMessages(
 	if (detail.systemPrompt.trim()) {
 		messages.push({ role: "system", content: detail.systemPrompt.trim() })
 	}
+	// Recorded notes ride in their own system turn rather than being folded into
+	// the conversation's prompt. Keeping them separate means an operator reading
+	// the conversation's own instructions sees what they wrote, and a note can
+	// never appear to be part of them.
+	const memorySection = formatMemoryForPrompt(memoryNotes)
+	if (memorySection) messages.push({ role: "system", content: memorySection })
 	// After finalize-on-read, streaming should be rare; still skip true open streams
 	// (e.g. the in-flight assistant created after this snapshot) and hard errors.
 	const usable = detail.messages.filter((msg) =>
@@ -782,6 +855,7 @@ async function buildOpenAIMessages(
 		start = i
 	}
 	const window = usable.slice(start)
+	const userUrls: string[] = []
 	const pairedAskRequests = new Set<string>()
 	for (const [index, message] of window.entries()) {
 		if (message.role !== "user") continue
@@ -861,6 +935,14 @@ async function buildOpenAIMessages(
 		)
 		if (content === "") continue
 		messages.push({ role: msg.role === "user" ? "user" : "assistant", content })
+		// Harvested from the same window the model is shown, so a fetch can only be
+		// checked against a URL the model could actually have read here.
+		if (msg.role === "user" && userUrls.length < MAX_HARVESTED_URLS) {
+			for (const url of harvestUserUrls(textOf(msg.content))) {
+				if (!userUrls.includes(url)) userUrls.push(url)
+				if (userUrls.length >= MAX_HARVESTED_URLS) break
+			}
+		}
 	}
 	// Collected over the same window, newest message first, so index 1 is the image
 	// most recently in play. A turn dropped by the character budget contributes
@@ -908,7 +990,7 @@ async function buildOpenAIMessages(
 		budget,
 		resolveAssetDataUrl,
 	)
-	return { messages, sources }
+	return { messages, sources, userUrls }
 }
 
 function syntheticInbound(
@@ -1609,6 +1691,25 @@ interface TextRunContext {
 	resolveAssetDataUrl: (assetId: string) => Promise<string>
 	/** Data URLs already placed in this run's ephemeral upstream transcript. */
 	visualDataUrlCache: Map<string, string>
+	/**
+	 * Which optional tools this run may offer, resolved once before it starts.
+	 *
+	 * Read ahead of the first request rather than per round: a settings change
+	 * mid-reply would otherwise withdraw a tool the model has already been told it
+	 * has, and the transcript would carry a call the run then refuses.
+	 */
+	webTools: WebToolAvailability
+}
+
+/** What the deployment has configured for the tools that reach outside it. */
+interface WebToolAvailability {
+	search: boolean
+	fetch: boolean
+	memory: boolean
+	/** Absent means the search fallback is the only backend. */
+	tavilyApiKey?: string
+	/** Notes already loaded for this run's system prompt. */
+	memoryNotes: MemoryNote[]
 }
 
 interface CompletionRound {
@@ -1903,9 +2004,10 @@ async function replaceGeneratedSourceImages(
 }
 
 async function runTextCompletion(ctx: TextRunContext): Promise<ChatMessage> {
-	const { messages, sources } = await buildOpenAIMessages(
+	const { messages, sources, userUrls } = await buildOpenAIMessages(
 		ctx.conversationId,
 		ctx.resolveAssetDataUrl,
+		ctx.webTools.memoryNotes,
 	)
 	// Editing is a separate upstream endpoint. With none reachable, the tool is
 	// generation-only: emptying the source list removes `source_image` from the
@@ -2080,7 +2182,41 @@ async function runTextCompletion(ctx: TextRunContext): Promise<ChatMessage> {
 	}
 
 	// Order is the order the model reads them in.
+	/**
+	 * URLs a page fetch may accept, growing as searches produce results.
+	 *
+	 * A search result is as good a provenance as a user's own link: the model read
+	 * the address here rather than composing it. What is excluded is the third
+	 * case — an address the model assembled from a name — because a page fetched
+	 * that way is reported to the reader as though it were the page they meant.
+	 */
+	const fetchableUrls = new Set(userUrls)
+
 	const tools: ChatTool[] = [askTool, imageTool]
+	if (ctx.webTools.search) {
+		tools.push(webSearchTool({
+			tavilyApiKey: ctx.webTools.tavilyApiKey,
+			signal: ctx.options.signal,
+			onResults: (urls) => {
+				for (const url of urls) fetchableUrls.add(url)
+			},
+		}))
+	}
+	if (ctx.webTools.fetch) {
+		tools.push(fetchUrlTool({
+			signal: ctx.options.signal,
+			isKnownUrl: (url) => fetchableUrls.has(url),
+			// Offered from the moment a search exists that could produce one, since a
+			// model that must search first would otherwise be told mid-reply that the
+			// tool it was about to use is not there.
+			hasAnyUrl: () => fetchableUrls.size > 0 || ctx.webTools.search,
+		}))
+	}
+	if (ctx.webTools.memory) {
+		tools.push(rememberTool({ enabled: true }))
+		tools.push(forgetTool({ enabled: true, hasNotes: () => ctx.webTools.memoryNotes.length > 0 }))
+	}
+	tools.push(currentTimeTool())
 
 	for (;; round++) {
 		roundText = ""
@@ -2787,6 +2923,59 @@ async function generateConversationTitle(
 	}
 }
 
+/**
+ * Which outward-facing tools this deployment has configured.
+ *
+ * Every failure degrades to "not available" rather than failing the run. A
+ * settings read that cannot complete, or a memory store that cannot be listed,
+ * must not cost the reader an ordinary text answer — the tools are an
+ * enhancement, and a reply without them is still a reply.
+ *
+ * Bounded by the same short race the image tool uses, for the same reason: a
+ * wedged store would otherwise hold every send hostage.
+ */
+async function configuredWebTools(): Promise<WebToolAvailability> {
+	const unavailable: WebToolAvailability = {
+		search: false,
+		fetch: false,
+		memory: false,
+		memoryNotes: [],
+	}
+	let timer: ReturnType<typeof setTimeout> | undefined
+	try {
+		return await Promise.race([
+			(async (): Promise<WebToolAvailability> => {
+				const settings = await getSettings()
+				const tavilyApiKey = Deno.env.get("TAVILY_API_KEY")?.trim() || undefined
+				// A keyless deployment gets the scraped fallback only if an operator
+				// asked for it. Left on by default it would answer "no results" for
+				// most queries, which reads as the model declining to look rather than
+				// as a backend that is not really there.
+				const search = settings.webSearchEnabled === true ||
+					(Boolean(tavilyApiKey) && settings.webSearchEnabled !== false)
+				const memory = settings.memoryEnabled === true
+				return {
+					search,
+					fetch: settings.fetchUrlEnabled !== false,
+					memory,
+					tavilyApiKey,
+					memoryNotes: memory ? await listMemoryNotes() : [],
+				}
+			})(),
+			new Promise<undefined>((resolve) => {
+				timer = setTimeout(() => resolve(undefined), WEB_TOOL_SETTINGS_TIMEOUT_MS)
+			}),
+		]).then((resolved) => resolved ?? unavailable)
+	} catch (err) {
+		log.warn("web tool settings unavailable; continuing without them", {
+			error: err instanceof Error ? err.message : String(err),
+		})
+		return unavailable
+	} finally {
+		if (timer !== undefined) clearTimeout(timer)
+	}
+}
+
 export class ChatOrchestrator {
 	#forwarder: ChatForwarder
 	#runDeadlineMs: number
@@ -2801,6 +2990,7 @@ export class ChatOrchestrator {
 	 * stop sending tools.
 	 */
 	#toolRejecting = new ToolRejectingModels()
+	#webTools: () => Promise<WebToolAvailability>
 
 	constructor(forwarder: ChatForwarder = forwardInference, options: ChatOrchestratorOptions = {}) {
 		this.#forwarder = forwarder
@@ -2814,6 +3004,7 @@ export class ChatOrchestrator {
 				generationModel && await options.imageEditing!(generationModel) ? [generationModel] : []
 			: getImageEditModels
 		this.#assetDataUrl = options.assetDataUrl ?? assetDataUrl
+		this.#webTools = options.webTools ?? configuredWebTools
 	}
 
 	/**
@@ -3086,6 +3277,7 @@ export class ChatOrchestrator {
 			await emit({ type: "message", message: assistant })
 			const toolImageModel = await this.#resolveToolImageModel(model)
 			const toolImageEditModel = await this.#resolveToolImageEditModel(model, toolImageModel)
+			const webTools = await this.#webTools()
 			const done = await runTextCompletion({
 				conversationId: conversation.id,
 				assistant,
@@ -3102,6 +3294,7 @@ export class ChatOrchestrator {
 				toolRejecting: this.#toolRejecting,
 				resolveAssetDataUrl: this.#assetDataUrl,
 				visualDataUrlCache: new Map(),
+				webTools,
 			})
 			// The completion is durable from here. Claim the terminal before any
 			// bookkeeping so a failure while recording it cannot fall into the error

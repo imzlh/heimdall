@@ -2068,7 +2068,12 @@ Deno.test({
 			await withImages.send({ model: "m", text: "hi" }, () => {})
 			const tools = bodies[1].tools as Array<{ type: string; function: { name: string } }>
 			assertEquals(Array.isArray(tools), true)
-			assertEquals(tools.length, 2)
+			// Named rather than counted: the point is which tools a plain run offers,
+			// and a count silently passes when one is swapped for another.
+			assertEquals(
+				tools.map((tool) => tool.function.name),
+				["ask_user", "generate_image", "current_time"],
+			)
 			assertEquals(hasTool(bodies[1], "ask_user"), true)
 			assertEquals(hasTool(bodies[1], "generate_image"), true)
 		} finally {
@@ -4984,7 +4989,7 @@ Deno.test({
 
 			// The tool was offered with nothing configured, and executed by the
 			// model the catalog says can draw.
-			assertEquals(toolNames[0], ["ask_user", "generate_image"])
+			assertEquals(toolNames[0], ["ask_user", "generate_image", "current_time"])
 			assertEquals(imageModels, ["painter"])
 		} finally {
 			await cleanupStore(dir, kv)
@@ -5892,6 +5897,218 @@ Deno.test({
 
 			assertEquals(generations, 0)
 			assertEquals(toolReplies, [])
+		} finally {
+			await cleanupStore(dir, kv)
+		}
+	},
+})
+
+Deno.test({
+	name: "web tools are withheld when the deployment has not configured them",
+	permissions: { env: true, ffi: true, read: true, write: true },
+	fn: async () => {
+		const { dir, kv } = await freshStore()
+		try {
+			const bodies: Array<Record<string, unknown>> = []
+			const orchestrator = untitledOrchestrator((inbound) => {
+				bodies.push(bodyJson(inbound))
+				return Promise.resolve(sseResponse(["ok"]))
+			}, {
+				imageModels: () => Promise.resolve([]),
+				webTools: () =>
+					Promise.resolve({ search: false, fetch: false, memory: false, memoryNotes: [] }),
+			})
+			await orchestrator.send({ model: "m", text: "hi" }, () => {})
+			assertEquals(hasTool(bodies[0], "web_search"), false)
+			assertEquals(hasTool(bodies[0], "fetch_url"), false)
+			assertEquals(hasTool(bodies[0], "remember"), false)
+			assertEquals(hasTool(bodies[0], "current_time"), true)
+		} finally {
+			await cleanupStore(dir, kv)
+		}
+	},
+})
+
+// A URL the user wrote is the provenance that makes a fetch legitimate. Without
+// one, and with no search to produce one, the tool describes a capability whose
+// every use would be refused.
+Deno.test({
+	name: "fetch_url is offered once the user has written a URL",
+	permissions: { env: true, ffi: true, read: true, write: true },
+	fn: async () => {
+		const { dir, kv } = await freshStore()
+		try {
+			const bodies: Array<Record<string, unknown>> = []
+			const orchestrator = untitledOrchestrator((inbound) => {
+				bodies.push(bodyJson(inbound))
+				return Promise.resolve(sseResponse(["ok"]))
+			}, {
+				imageModels: () => Promise.resolve([]),
+				webTools: () =>
+					Promise.resolve({ search: false, fetch: true, memory: false, memoryNotes: [] }),
+			})
+			await orchestrator.send({ model: "m", text: "plain question" }, () => {})
+			assertEquals(hasTool(bodies[0], "fetch_url"), false)
+
+			await orchestrator.send({
+				model: "m",
+				text: "read https://example.com/docs and summarise it",
+			}, () => {})
+			assertEquals(hasTool(bodies[1], "fetch_url"), true)
+		} finally {
+			await cleanupStore(dir, kv)
+		}
+	},
+})
+
+// Search can produce a URL mid-reply, so withdrawing the fetcher until one
+// exists would tell a model the tool it was about to use is not there.
+Deno.test({
+	name: "fetch_url is offered alongside search before any URL exists",
+	permissions: { env: true, ffi: true, read: true, write: true },
+	fn: async () => {
+		const { dir, kv } = await freshStore()
+		try {
+			const bodies: Array<Record<string, unknown>> = []
+			const orchestrator = untitledOrchestrator((inbound) => {
+				bodies.push(bodyJson(inbound))
+				return Promise.resolve(sseResponse(["ok"]))
+			}, {
+				imageModels: () => Promise.resolve([]),
+				webTools: () =>
+					Promise.resolve({ search: true, fetch: true, memory: false, memoryNotes: [] }),
+			})
+			await orchestrator.send({ model: "m", text: "what is new" }, () => {})
+			assertEquals(hasTool(bodies[0], "web_search"), true)
+			assertEquals(hasTool(bodies[0], "fetch_url"), true)
+		} finally {
+			await cleanupStore(dir, kv)
+		}
+	},
+})
+
+// Notes reach the model as their own system turn, framed as context. Folding
+// them into the conversation's own prompt would let a recorded note read as
+// something the operator wrote.
+Deno.test({
+	name: "recorded notes are injected as a separate system turn, framed as data",
+	permissions: { env: true, ffi: true, read: true, write: true },
+	fn: async () => {
+		const { dir, kv } = await freshStore()
+		try {
+			const bodies: Array<Record<string, unknown>> = []
+			const orchestrator = untitledOrchestrator((inbound) => {
+				bodies.push(bodyJson(inbound))
+				return Promise.resolve(sseResponse(["ok"]))
+			}, {
+				imageModels: () => Promise.resolve([]),
+				webTools: () =>
+					Promise.resolve({
+						search: false,
+						fetch: false,
+						memory: true,
+						memoryNotes: [{
+							id: "note-1",
+							content: "prefers TypeScript over Python",
+							createdAt: Date.now(),
+						}],
+					}),
+			})
+			await orchestrator.send({
+				model: "m",
+				systemPrompt: "You are terse.",
+				text: "hi",
+			}, () => {})
+
+			const messages = bodies[0].messages as Array<{ role: string; content: string }>
+			const systems = messages.filter((message) => message.role === "system")
+			assertEquals(systems.length, 2)
+			assertEquals(systems[0].content, "You are terse.")
+			assertStringIncludes(systems[1].content, "prefers TypeScript over Python")
+			assertStringIncludes(systems[1].content, "note-1")
+			assertEquals(hasTool(bodies[0], "remember"), true)
+			assertEquals(hasTool(bodies[0], "forget"), true)
+		} finally {
+			await cleanupStore(dir, kv)
+		}
+	},
+})
+
+Deno.test({
+	name: "forget is withheld until a note exists to name",
+	permissions: { env: true, ffi: true, read: true, write: true },
+	fn: async () => {
+		const { dir, kv } = await freshStore()
+		try {
+			const bodies: Array<Record<string, unknown>> = []
+			const orchestrator = untitledOrchestrator((inbound) => {
+				bodies.push(bodyJson(inbound))
+				return Promise.resolve(sseResponse(["ok"]))
+			}, {
+				imageModels: () => Promise.resolve([]),
+				webTools: () =>
+					Promise.resolve({ search: false, fetch: false, memory: true, memoryNotes: [] }),
+			})
+			await orchestrator.send({ model: "m", text: "hi" }, () => {})
+			assertEquals(hasTool(bodies[0], "remember"), true)
+			assertEquals(hasTool(bodies[0], "forget"), false)
+			const messages = bodies[0].messages as Array<{ role: string }>
+			assertEquals(messages.filter((message) => message.role === "system").length, 0)
+		} finally {
+			await cleanupStore(dir, kv)
+		}
+	},
+})
+
+// A page fetched from an address the model composed is reported to the reader as
+// though it were the page they named.
+Deno.test({
+	name: "a URL the model invents is refused rather than fetched",
+	permissions: { env: true, ffi: true, read: true, write: true },
+	fn: async () => {
+		const { dir, kv } = await freshStore()
+		try {
+			const toolReplies: string[] = []
+			let round = 0
+			const orchestrator = untitledOrchestrator((inbound) => {
+				const body = bodyJson(inbound)
+				for (const message of (body.messages ?? []) as Array<Record<string, unknown>>) {
+					if (message.role === "tool" && typeof message.content === "string") {
+						toolReplies.push(message.content)
+					}
+				}
+				round++
+				if (round > 1) return Promise.resolve(sseResponse(["I could not read it."]))
+				return Promise.resolve(sseFrames([
+					{
+						choices: [{
+							delta: {
+								tool_calls: [{
+									index: 0,
+									id: "call_f",
+									type: "function",
+									function: {
+										name: "fetch_url",
+										arguments: JSON.stringify({ url: "https://example.com/invented" }),
+									},
+								}],
+							},
+						}],
+					},
+					{ choices: [{ delta: {}, finish_reason: "tool_calls" }] },
+				]))
+			}, {
+				imageModels: () => Promise.resolve([]),
+				webTools: () =>
+					Promise.resolve({ search: true, fetch: true, memory: false, memoryNotes: [] }),
+			})
+
+			await orchestrator.send({ model: "m", text: "look something up" }, () => {})
+
+			assertEquals(toolReplies.length, 1)
+			const reply = JSON.parse(toolReplies[0]) as { ok: boolean; error?: string }
+			assertEquals(reply.ok, false)
+			assertStringIncludes(String(reply.error), "did not appear in this conversation")
 		} finally {
 			await cleanupStore(dir, kv)
 		}

@@ -71,6 +71,15 @@ function settingsInputError(value: unknown): string | null {
 	) {
 		return "imageGenerationEnabled must be a boolean"
 	}
+	// Each of these is tri-state on the wire: absent leaves the stored value
+	// alone, and for search absent also carries its own meaning — on when a key
+	// is configured. Rejecting null rather than coercing it keeps a client that
+	// sends one from silently getting the default it did not ask for.
+	for (const key of ["webSearchEnabled", "fetchUrlEnabled", "memoryEnabled"] as const) {
+		if (value[key] !== undefined && typeof value[key] !== "boolean") {
+			return `${key} must be a boolean`
+		}
+	}
 	if (value.email !== undefined) {
 		if (!isRecord(value.email)) return "email must be an object"
 		if (typeof value.email.enabled !== "boolean") return "email.enabled must be a boolean"
@@ -129,6 +138,9 @@ const SETTINGS_KEYS = [
 	"defaultCooldownMs",
 	"imageGenerationModel",
 	"imageGenerationEnabled",
+	"webSearchEnabled",
+	"fetchUrlEnabled",
+	"memoryEnabled",
 	"email",
 	"checkinSchedulerEnabled",
 	"checkinHour",
@@ -271,6 +283,13 @@ export function createSettingsApp(): Hono {
 					type: "invalid_request_error",
 				},
 			}, 400)
+		}
+		for (const key of ["webSearchEnabled", "fetchUrlEnabled", "memoryEnabled"] as const) {
+			if (patch[key] !== undefined && typeof patch[key] !== "boolean") {
+				return c.json({
+					error: { message: `${key} must be a boolean`, type: "invalid_request_error" },
+				}, 400)
+			}
 		}
 		if (
 			Object.hasOwn(patch, "proxyApiKey") && patch.proxyApiKey !== undefined &&

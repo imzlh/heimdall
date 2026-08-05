@@ -32,6 +32,34 @@ export interface Settings {
 	 * say exactly that.
 	 */
 	imageGenerationEnabled?: boolean
+	/**
+	 * Whether a conversational model may search the web.
+	 *
+	 * Absent means "on if a search key is configured". Set true to run on the
+	 * scraped fallback alone, which is best-effort: a datacentre address is
+	 * frequently served a challenge page rather than results, so a keyless
+	 * deployment mostly gets "no results" and a reader sees a model that appears
+	 * not to have looked. Set false to withhold search even where a key exists.
+	 */
+	webSearchEnabled?: boolean
+	/**
+	 * Whether a conversational model may read a web page. Defaults to true.
+	 *
+	 * Only ever fetches an address that already reached the conversation, from a
+	 * user's own message or a search result, so the tool is inert until one does.
+	 */
+	fetchUrlEnabled?: boolean
+	/**
+	 * Whether a conversational model may keep durable notes. Defaults to false.
+	 *
+	 * Off by default because notes are global and permanent, and because they are
+	 * the one place a single prompt injection becomes a lasting one: a page the
+	 * model reads can suggest something worth remembering, and every later
+	 * conversation then carries it. The notes are framed as data rather than
+	 * instructions wherever they are injected, but an operator should choose to
+	 * accept that exposure rather than inherit it.
+	 */
+	memoryEnabled?: boolean
 	/** SMTP/email notification config. */
 	email?: {
 		enabled: boolean
@@ -65,6 +93,8 @@ const DEFAULTS: Settings = {
 	rateLimitPerMin: 120,
 	logMaxMb: 10,
 	imageGenerationEnabled: true,
+	fetchUrlEnabled: true,
+	memoryEnabled: false,
 	email: { enabled: false },
 }
 

@@ -554,10 +554,113 @@ Deno.test("scraped rows pass the same URL gate as API rows", () => {
 		${bingResult("http://192.168.1.1/router", "Private host", "dropped")}
 		${bingResult("https://good.example.com/x", "Public host", "kept")}
 	</ol>`
-	// The scanner itself keeps the private row; the gate in searchBing drops it.
-	assertEquals(parseBingResults(html, 5).length, 2)
+	// The scanner applies the gate itself, so the export is safe on its own rather
+	// than only when piped through searchBing.
+	assertEquals(parseBingResults(html, 5).map((row) => row.url), ["https://good.example.com/x"])
 	const stub = stubFetch([["bing.com", () => bingPage(`<html><body>${html}</body></html>`)]])
 	return searchBing("deno", { fetch: stub.fetch }).then((out) => {
 		assertEquals(out.results.map((row) => row.url), ["https://good.example.com/x"])
 	})
+})
+
+Deno.test("parseBingResults gates unsafe hosts and schemes without a caller's help", () => {
+	// The trap this closes: the parser is exported, and a future caller that does
+	// not pipe it through finalizeResults would otherwise hand a model a private
+	// address that its own page fetcher would then be asked for.
+	for (
+		const href of [
+			"https://10.0.0.1/x",
+			"http://127.0.0.1:8080/admin",
+			"https://localhost/",
+			"https://169.254.169.254/latest/meta-data/",
+			"https://[::1]/",
+			"https://user:pass@evil.example.com/",
+			"javascript:alert(1)",
+			"data:text/html,<h1>x</h1>",
+			"file:///etc/passwd",
+		]
+	) {
+		const html = `<ol>${bingResult(href, "Unsafe row", "must not surface")}</ol>`
+		assertEquals(parseBingResults(html, 5), [], `${href} must be dropped by the parser`)
+	}
+})
+
+Deno.test("an over-long result URL is dropped rather than truncated", async () => {
+	// A truncated URL is a different URL that may still be fetchable, so a row past
+	// the bound is refused outright instead of being cut down to a plausible one.
+	const long = `https://example.com/${"a".repeat(2_100)}`
+	assert(long.length > 2_048, "fixture must exceed the bound")
+	const stub = stubFetch([[
+		"api.tavily.com",
+		() =>
+			tavilyBody({
+				results: [
+					{ title: "Overlong", url: long, content: "dropped" },
+					{ title: "Fine", url: "https://example.com/short", content: "kept" },
+				],
+			}),
+	]])
+	const out = await searchTavily("deno", KEY, { fetch: stub.fetch, maxResults: 10 })
+	assertEquals(out.results.map((row) => row.url), ["https://example.com/short"])
+	// No fragment of the refused URL survives anywhere in the returned rows.
+	for (const row of out.results) assert(row.url.length <= 2_048, `${row.url.length} chars`)
+})
+
+Deno.test("a URL at the bound survives while one character more does not", async () => {
+	const prefix = "https://example.com/"
+	const atLimit = `${prefix}${"a".repeat(2_048 - prefix.length)}`
+	const overLimit = `${prefix}${"b".repeat(2_048 - prefix.length + 1)}`
+	assertEquals(atLimit.length, 2_048)
+	assertEquals(overLimit.length, 2_049)
+	const stub = stubFetch([[
+		"api.tavily.com",
+		() =>
+			tavilyBody({
+				results: [
+					{ title: "Over", url: overLimit, content: "" },
+					{ title: "At", url: atLimit, content: "" },
+				],
+			}),
+	]])
+	const out = await searchTavily("deno", KEY, { fetch: stub.fetch, maxResults: 10 })
+	assertEquals(out.results.map((row) => row.url), [atLimit])
+})
+
+Deno.test("a half-megabyte tavily URL never reaches the caller", async () => {
+	// The shape the response byte ceiling alone permits: one row whose URL fills
+	// most of the 512 KiB Tavily budget, which would then be resent with the whole
+	// transcript on every later round of the same reply.
+	const huge = `https://example.com/${"x".repeat(400 * 1024)}`
+	const stub = stubFetch([[
+		"api.tavily.com",
+		() => tavilyBody({ results: [{ title: "Huge", url: huge, content: "" }] }),
+	]])
+	const out = await searchTavily("deno", KEY, { fetch: stub.fetch })
+	assertEquals(out.results, [])
+})
+
+Deno.test("an over-long scraped URL is dropped by the scanner", () => {
+	const long = `https://example.com/${"a".repeat(2_100)}`
+	const html = `<ol>
+		${bingResult(long, "Overlong scraped", "dropped")}
+		${bingResult("https://good.example.com/x", "Fine", "kept")}
+	</ol>`
+	assertEquals(parseBingResults(html, 5).map((row) => row.url), ["https://good.example.com/x"])
+})
+
+Deno.test("percent-encoding is measured on the URL a caller receives", async () => {
+	// Parsing escapes each non-ASCII character to three bytes of `%XX`, so a string
+	// well inside the bound leaves it once normalised — 720 characters of CJK become
+	// 6320. Bounding the input rather than the `href` would let the longer form
+	// through, which is the form that is actually resent with every later round.
+	const raw = `https://example.com/${"\u4e2d".repeat(700)}`
+	assert(raw.length < 2_048, `the raw string must be inside the bound, was ${raw.length}`)
+	const normalized = new URL(raw).href
+	assert(normalized.length > 2_048, `the normalised form must exceed it, was ${normalized.length}`)
+	const stub = stubFetch([[
+		"api.tavily.com",
+		() => tavilyBody({ results: [{ title: "Encoded", url: raw, content: "" }] }),
+	]])
+	const out = await searchTavily("deno", KEY, { fetch: stub.fetch })
+	assertEquals(out.results, [])
 })

@@ -12,6 +12,12 @@
  *   the cloud metadata endpoint.
  * - Bounded work: one wall-clock deadline covers every hop and the body read, a
  *   byte ceiling covers the response, and a character ceiling covers the text.
+ *   Extraction is bounded by the size of its input rather than by that clock,
+ *   because it is synchronous and cannot be interrupted once entered; see
+ *   {@linkcode MAX_EXTRACT_INPUT_CHARS}.
+ * - A body that does not decode to text is refused rather than summarised, so a
+ *   binary an origin mislabelled — or never labelled — cannot reach a model as
+ *   mojibake it will reason about as content.
  * - Every rejection path with a response in hand cancels that response's body.
  *
  * What this does NOT do, stated plainly because callers will otherwise assume
@@ -44,6 +50,7 @@ import {
 	drain,
 	readResponseBody,
 } from "../../util/http.ts"
+import { log } from "../../util/log.ts"
 import { decodeTextResponse, extractPlainText, extractReadableText } from "./html-text.ts"
 
 /**
@@ -82,6 +89,39 @@ const DEFAULT_MAX_BYTES = 5 * 1024 * 1024
 const DEFAULT_MAX_CHARS = 20_000
 
 /**
+ * Ceiling on the characters of markup handed to the extractor.
+ *
+ * Extraction is synchronous, so once it is entered nothing can cut it short —
+ * not the deadline, not the caller's signal. The only lever available before the
+ * call is how much input it is given, so this bound is what keeps extraction
+ * cost bounded, and it is deliberately independent of `maxBytes`: raising the
+ * byte ceiling to admit a large response must not also raise the amount of
+ * uninterruptible work that response can buy.
+ *
+ * One mebibyte is measured, not guessed. Across article markup and the shapes
+ * that stress a scanner — unterminated quoted attributes, deeply nested `<div>`,
+ * repeated dropped elements, entity soup — a mebibyte of input extracts in
+ * roughly 200 ms, some seventy times inside `DEFAULT_TIMEOUT_MS`. It also costs
+ * nothing in practice: markup outweighs the prose it carries several times over,
+ * so a mebibyte of HTML yields far more than `DEFAULT_MAX_CHARS` of text and the
+ * character ceiling, not this one, is what a real page meets first. Input cut
+ * here is reported as truncated, so a caller is never told it received a whole
+ * page when it did not.
+ */
+const MAX_EXTRACT_INPUT_CHARS = 1024 * 1024
+
+/**
+ * Extraction time past which an operator is told which page was slow.
+ *
+ * A tool call that stalls a reply is otherwise indistinguishable from a hung
+ * gateway, and the URL is the one detail that turns "the assistant froze" into a
+ * reproducible report. This sits far above the ~200 ms a full
+ * `MAX_EXTRACT_INPUT_CHARS` of hostile markup measures, so an ordinary page
+ * never logs and a line here means the extractor met a shape worth looking at.
+ */
+const SLOW_EXTRACT_WARN_MS = 2_000
+
+/**
  * How many redirects are followed before the chain is refused.
  *
  * Every hop costs a request and a slice of the deadline, and a chain longer than
@@ -100,7 +140,9 @@ const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308])
  * Everything here is either markup that the extractor understands or a format
  * whose bytes already are the text. A type outside this set is refused before
  * its body is read: handing a model the UTF-8 decode of a PDF, an archive or a
- * font produces plausible-looking rubbish that it will then reason about.
+ * font produces plausible-looking rubbish that it will then reason about. This
+ * screens what an origin declares; a body that arrives under one of these types
+ * and is not text is caught by `isProbablyText` after the read.
  */
 const READABLE_CONTENT_TYPES = new Set([
 	"text/html",
@@ -121,13 +163,78 @@ const HTML_CONTENT_TYPES = new Set(["text/html", "application/xhtml+xml"])
  * What a response with no `content-type` is treated as.
  *
  * Plenty of servers omit the header entirely, and refusing those would fail on
- * pages a browser renders. Assuming markup is safe because the header is not
- * what protects us here: the byte decode downstream is non-fatal and produces
- * best-effort text for any input, and the type only selects which extractor
- * runs. A binary body assumed to be HTML yields text that fails the
- * empty-result check below rather than anything dangerous.
+ * pages a browser renders. Assuming markup is safe only because the bytes are
+ * checked as well: the content-type allowlist screens *declared* binaries, and
+ * `isProbablyText` screens the undeclared ones that this default would otherwise
+ * wave through, so the header is not the only thing standing between a binary
+ * body and a model.
  */
 const ASSUMED_CONTENT_TYPE = "text/html"
+
+/**
+ * Leading bytes that identify a format whose content is not text.
+ *
+ * A `content-type` is the origin's claim; the bytes are the fact. The claim is
+ * missing exactly when it matters most — an object store serving a PDF with no
+ * header at all — and it is wrong often enough that a `text/html` label over a
+ * PDF is an ordinary occurrence rather than an attack.
+ *
+ * This is a fast, certain path for the handful of formats a link in prose
+ * actually points at, not a census of binary formats: the statistical check is
+ * what covers everything else, and it covers these too. Because a match here
+ * refuses a page outright, an entry only earns its place if it cannot fire on
+ * prose. Most begin with a byte no text document contains. The printable ones are
+ * held to more: `%PDF-` carries punctuation no sentence opens with, and `RIFF` is
+ * only trusted alongside the container ID four bytes later.
+ *
+ * A signature is deliberately absent where those two conditions cannot both be
+ * met. `GIF89a` is the clear case — it is exactly what a page documenting the
+ * format opens by quoting, so matching it would lose that page, while a real GIF
+ * is already refused by its NUL bytes and by a replacement ratio of 0.37 or
+ * above. Losing a readable page is the worse error, because the statistical check
+ * is still there to catch the binary.
+ */
+const BINARY_SIGNATURES: ReadonlyArray<{
+	label: string
+	prefix: readonly number[]
+	/** A second run of required bytes at an offset, for prefixes that are prose. */
+	at?: readonly [number, readonly number[]]
+}> = [
+	{ label: "PDF", prefix: [0x25, 0x50, 0x44, 0x46, 0x2d] },
+	{ label: "gzip", prefix: [0x1f, 0x8b] },
+	{ label: "zip", prefix: [0x50, 0x4b, 0x03, 0x04] },
+	{ label: "PNG", prefix: [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a] },
+	{ label: "JPEG", prefix: [0xff, 0xd8, 0xff] },
+	{ label: "ELF", prefix: [0x7f, 0x45, 0x4c, 0x46] },
+	// RIFF carries WebP, WAV and AVI; the container ID is what makes it certain.
+	{ label: "WebP", prefix: [0x52, 0x49, 0x46, 0x46], at: [8, [0x57, 0x45, 0x42, 0x50]] },
+	{ label: "WAVE", prefix: [0x52, 0x49, 0x46, 0x46], at: [8, [0x57, 0x41, 0x56, 0x45]] },
+	{ label: "AVI", prefix: [0x52, 0x49, 0x46, 0x46], at: [8, [0x41, 0x56, 0x49, 0x20]] },
+]
+
+/**
+ * Shortest decoded body the replacement-character ratio is trusted on.
+ *
+ * On a handful of characters one malformed sequence swamps the proportion, and a
+ * short page that mentions U+FFFD, or a truncated multi-byte character at the
+ * end of a legitimate body, would read as binary. Below this the signature and
+ * NUL checks still apply.
+ */
+const MIN_TEXT_SAMPLE_CHARS = 64
+
+/**
+ * Share of a decoded body that may be replacement characters before it is
+ * refused as non-text.
+ *
+ * Measured rather than chosen. Arbitrary bytes decoded as UTF-8 land at
+ * 0.43–0.49 — random data, PDF streams, gzip, zip and image payloads all sit in
+ * that band, because most non-ASCII byte pairs are not a valid sequence. Real
+ * prose in an undeclared single-byte encoding tops out around 0.27, the worst
+ * case being punctuation-heavy windows-1252. This sits between the two with
+ * comparable margin either side, so neither a legitimate page nor a binary lands
+ * near the line by accident.
+ */
+const MAX_REPLACEMENT_RATIO = 0.35
 
 /** Why a fetch was refused, in terms a model can act on. */
 export type PageFetchErrorKind =
@@ -175,7 +282,7 @@ export interface FetchPageDeps {
 	fetch?: typeof fetch
 	/** The run's signal. Its abort propagates as an abort, not as a failure. */
 	signal?: AbortSignal
-	/** Wall-clock budget for the whole operation. */
+	/** Wall-clock budget for the network work: every hop and the body read. */
 	timeoutMs?: number
 	/** Ceiling on bytes read from the response body. */
 	maxBytes?: number
@@ -239,6 +346,91 @@ function statusKind(status: number): PageFetchErrorKind {
 /** The bare type from a `content-type` header value, lowercased. */
 function bareContentType(header: string | null): string {
 	return (header ?? "").split(";", 1)[0].trim().toLowerCase()
+}
+
+/** Does the body open with the signature of a format that is not text? */
+function binarySignature(bytes: Uint8Array): string | undefined {
+	for (const { label, prefix, at } of BINARY_SIGNATURES) {
+		if (bytes.length < prefix.length) continue
+		if (!prefix.every((byte, index) => bytes[index] === byte)) continue
+		if (at) {
+			const [offset, expected] = at
+			if (bytes.length < offset + expected.length) continue
+			if (!expected.every((byte, index) => bytes[offset + index] === byte)) continue
+		}
+		return label
+	}
+	return undefined
+}
+
+/**
+ * Is this decoded body plausibly a text document?
+ *
+ * The decision is made on the decoded string rather than on the raw bytes, and
+ * the order is what makes legitimately non-UTF-8 text safe. `decodeTextResponse`
+ * has already honoured a BOM, the header's `charset`, or a `<meta charset>`, so a
+ * GBK, Shift_JIS or Latin-1 page that says which encoding it is arrives here as
+ * ordinary characters with no replacement characters in it at all — measured at
+ * exactly zero for every declared legacy encoding tried. A strict UTF-8 decode of
+ * those same raw bytes would fail, so testing the bytes would reject precisely
+ * the pages the charset handling exists to rescue.
+ *
+ * What is left after that decode is either text or it is not, and two properties
+ * separate them. A NUL appears in no text document in any encoding, while it is
+ * unavoidable in a compiled object, a compressed stream or a UTF-16 body nobody
+ * declared. And a body of arbitrary bytes decodes to a high proportion of U+FFFD,
+ * because most non-ASCII byte pairs are not a valid UTF-8 sequence, whereas prose
+ * — even prose whose encoding was never declared — stays well below that.
+ *
+ * The consequence of getting this wrong in the permissive direction is not a
+ * crash: it is thousands of characters of plausible-looking rubbish in a model's
+ * context, which it will summarise as though the page had said it, with nothing
+ * in the output to tell the reader the page said something else.
+ */
+function isProbablyText(bytes: Uint8Array, text: string): boolean {
+	if (binarySignature(bytes) !== undefined) return false
+	let replacements = 0
+	for (let i = 0; i < text.length; i++) {
+		const code = text.charCodeAt(i)
+		if (code === 0) return false
+		if (code === 0xfffd) replacements++
+	}
+	if (text.length < MIN_TEXT_SAMPLE_CHARS) return true
+	return replacements / text.length <= MAX_REPLACEMENT_RATIO
+}
+
+/**
+ * Reduce a decoded body to bounded text, refusing to spend unbounded time on it.
+ *
+ * The input is cut to `MAX_EXTRACT_INPUT_CHARS` before the extractor is entered
+ * because extraction is synchronous: the deadline cannot reach inside it, so the
+ * only way to bound it is to bound what it is given. A cut is reported as
+ * truncation so the caller never presents a partial page as a whole one.
+ */
+function extractBounded(
+	text: string,
+	contentType: string,
+	maxChars: number,
+	url: string,
+): { title?: string; text: string; truncated: boolean } {
+	const overLimit = text.length > MAX_EXTRACT_INPUT_CHARS
+	const source = overLimit ? text.slice(0, MAX_EXTRACT_INPUT_CHARS) : text
+	const started = performance.now()
+	const page = HTML_CONTENT_TYPES.has(contentType)
+		? extractReadableText(source, maxChars)
+		: extractPlainText(source, maxChars)
+	const elapsed = performance.now() - started
+	if (elapsed > SLOW_EXTRACT_WARN_MS) {
+		// Without this line a slow page is invisible: the reader sees a stalled
+		// reply and an operator has no way to tell which URL caused it.
+		log.warn("page text extraction was slow", {
+			url,
+			contentType,
+			inputChars: source.length,
+			elapsedMs: Math.round(elapsed),
+		})
+	}
+	return { title: page.title, text: page.text, truncated: page.truncated || overLimit }
 }
 
 /**
@@ -329,6 +521,11 @@ function resolveRedirect(location: string, from: string, allowLoopback: boolean)
  * gateway to `http://`, to loopback or to the metadata endpoint with nothing in
  * the path to notice.
  *
+ * `timeoutMs` bounds the network work — every hop and the body read. It does not
+ * reach into extraction, which is synchronous and therefore not interruptible;
+ * that work is bounded by the size of its input instead, and a slow extraction is
+ * logged rather than cut.
+ *
  * Throws only {@linkcode PageFetchError}, or the caller's abort reason when
  * `deps.signal` fires.
  */
@@ -337,17 +534,25 @@ export async function fetchPage(rawUrl: string, deps: FetchPageDeps = {}): Promi
 	const maxBytes = deps.maxBytes ?? DEFAULT_MAX_BYTES
 	const maxChars = deps.maxChars ?? DEFAULT_MAX_CHARS
 	const allowLoopback = deps.allowLoopbackForTesting === true
-	// One deadline for the whole operation, captured before the first gate check.
-	// Per-hop timeouts would multiply: five slow hops each inside their own budget
-	// hold the model's turn for five times as long as the caller allowed.
+	// One deadline for all of the network work, captured before the first gate
+	// check. Per-hop timeouts would multiply: five slow hops each inside their own
+	// budget hold the model's turn for five times as long as the caller allowed.
+	// Extraction sits outside it and is bounded by input size instead.
 	const deadline = Date.now() + (deps.timeoutMs ?? DEFAULT_TIMEOUT_MS)
 	let current = rawUrl
+	// Every URL already requested. A chain that returns to one of them cannot
+	// terminate anywhere new, so continuing spends the rest of the hop budget —
+	// six requests against an origin — to reach the same refusal the first repeat
+	// already proves. The hop cap still stands behind this for a chain that never
+	// repeats a URL but never arrives either.
+	const visited = new Set<string>()
 
 	for (let redirects = 0;; redirects++) {
 		throwIfCallerAborted(deps.signal)
 		if (!isFetchableUrl(current, allowLoopback)) {
 			throw new PageFetchError(`refused to fetch ${current}`, "blocked")
 		}
+		visited.add(current)
 		const remaining = deadline - Date.now()
 		if (remaining <= 0) throw new PageFetchError(`fetching ${current} timed out`, "timeout")
 		const res = await fetchHop(fetchImpl, current, remaining, deps.signal)
@@ -367,7 +572,13 @@ export async function fetchPage(rawUrl: string, deps: FetchPageDeps = {}): Promi
 			if (redirects >= MAX_REDIRECTS) {
 				throw new PageFetchError(`${rawUrl} redirected more than ${MAX_REDIRECTS} times`, "blocked")
 			}
-			current = resolveRedirect(location, current, allowLoopback)
+			const next = resolveRedirect(location, current, allowLoopback)
+			if (visited.has(next)) {
+				// The URL is named because it is the one thing a reader may recognise:
+				// a link that loops is usually a site's own misconfiguration.
+				throw new PageFetchError(`redirect from ${current} loops back to ${next}`, "blocked")
+			}
+			current = next
 			continue
 		}
 
@@ -415,9 +626,16 @@ export async function fetchPage(rawUrl: string, deps: FetchPageDeps = {}): Promi
 		// parameter is what keeps a GBK or Shift_JIS page from arriving as mojibake
 		// the model would summarise as though it were content.
 		const text = decodeTextResponse(bytes, header)
-		const page = HTML_CONTENT_TYPES.has(contentType)
-			? extractReadableText(text, maxChars)
-			: extractPlainText(text, maxChars)
+		// Checked before extraction, so a binary costs neither the extractor's time
+		// nor a place in the model's context. The allowlist above screened what the
+		// origin declared; this screens what it actually sent.
+		if (!isProbablyText(bytes, text)) {
+			throw new PageFetchError(
+				`${current} did not carry a text body and cannot be read`,
+				"unsupported",
+			)
+		}
+		const page = extractBounded(text, contentType, maxChars, current)
 		if (page.text.trim().length === 0) {
 			// A model handed an empty string does not report an empty page; it fills
 			// the gap with what the URL suggested the page said. Failing here makes

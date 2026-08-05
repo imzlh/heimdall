@@ -254,6 +254,27 @@ export const MAX_SEARCH_QUERY_CHARS = 400
 export const MAX_WEB_SEARCH_RESULTS = 5
 /** A URL long enough for any real address, short enough not to be a payload. */
 export const MAX_FETCH_URL_CHARS = 2_048
+
+/**
+ * Searches one reply may issue.
+ *
+ * A search is billed by whoever answers it, and the tool-round cap alone permits
+ * four per round across three rounds — twelve paid lookups for one message, on a
+ * question the reader expected to cost one or two. Three is enough for a model to
+ * check a claim, follow it up, and confirm a detail, and it bounds the bill
+ * whatever the model decides to do with the rounds it has.
+ */
+export const MAX_WEB_SEARCHES_PER_RUN = 3
+
+/**
+ * Pages one reply may read.
+ *
+ * Each page costs bandwidth, a share of the run's deadline, and a place in every
+ * later round's prompt — the same text is resent with each round, so a page
+ * admitted early is paid for repeatedly. Four permits reading the useful results
+ * of a search without letting a reply become a crawl.
+ */
+export const MAX_PAGE_FETCHES_PER_RUN = 4
 /** Maximum body accepted from compact probe/plugin HTTP calls. */
 export const MAX_COMPACT_RESPONSE_BYTES = 2 * 1024 * 1024
 /** Upper bound for a plugin-provided model discovery hook. */

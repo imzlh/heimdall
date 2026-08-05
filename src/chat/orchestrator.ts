@@ -8,6 +8,7 @@ import type {
 	ChatReasoningPart,
 	ChatServerEvent,
 	ChatTextPart,
+	ChatToolActivityPart,
 } from "../types/chat.ts"
 import {
 	assetDataUrl,
@@ -45,6 +46,8 @@ import {
 	MAX_CHAT_ASSETS_PER_MESSAGE,
 	MAX_CHAT_TOTAL_ASSET_BYTES,
 	MAX_IMAGE_EDIT_SOURCE_BYTES,
+	MAX_PAGE_FETCHES_PER_RUN,
+	MAX_WEB_SEARCHES_PER_RUN,
 } from "../config/constants.ts"
 import {
 	providerErrorFromSseEvent,
@@ -63,7 +66,7 @@ import { getSettings } from "../store/settings.ts"
 import { boundText, log } from "../util/log.ts"
 import { type ChatTool, offerTools, toolFailure, type ToolSchema } from "./tools/registry.ts"
 import { currentTimeTool, fetchUrlTool, webSearchTool } from "./tools/web-tools.ts"
-import { forgetTool, formatMemoryForPrompt, rememberTool } from "./tools/memory-tools.ts"
+import { createMemoryTools, formatMemoryForPrompt } from "./tools/memory-tools.ts"
 import { listMemoryNotes, type MemoryNote } from "../store/memory.ts"
 
 export interface SendChatInput {
@@ -796,19 +799,77 @@ interface PromptBuild {
  * Deliberately only https and only from user turns. A URL the assistant produced
  * is either one of these echoed back or one it invented, and there is no way to
  * tell which by the time it reaches a tool call.
+ *
+ * Stored as the URL parser renders it rather than as typed. A model copying an
+ * address will spell it canonically — a bare host gains its root path, a
+ * mixed-case host lowercases, a non-ASCII path percent-encodes — and the check a
+ * fetch makes is an exact match, so keeping the raw spelling refuses the reader's
+ * own link and blames the model for guessing.
  */
 function harvestUserUrls(text: string): string[] {
 	const found: string[] = []
 	// Bounded on both the scan and the yield: a pasted document should cost a
 	// bounded amount of work and contribute a bounded number of candidates.
-	const pattern = /https:\/\/[^\s<>"'`\])}]{3,2048}/g
+	const pattern = /https:\/\/[^\s<>"'`]{3,2048}/gi
 	for (const match of text.slice(0, MAX_URL_SCAN_CHARS).matchAll(pattern)) {
-		// Trailing punctuation is almost always the sentence's, not the URL's.
-		const trimmed = match[0].replace(/[.,;:!?'")\]}]+$/, "")
-		if (trimmed.length > 0) found.push(trimmed)
+		const canonical = canonicalUrl(trimUrlPunctuation(match[0]))
+		if (canonical) found.push(canonical)
 		if (found.length >= MAX_HARVESTED_URLS) break
 	}
 	return found
+}
+
+/**
+ * Drop the sentence's punctuation from the end of a URL without taking the URL's.
+ *
+ * Brackets are the reason this is not a character class in the pattern itself.
+ * Wikipedia's disambiguated titles end in `)`, and excluding the character
+ * outright truncates the address to a prefix that is a different, possibly real
+ * page — so a reader's link silently becomes a link to somewhere else. A closing
+ * bracket is kept when the URL contains a matching opener, and dropped when it
+ * only closes something in the surrounding prose.
+ */
+function trimUrlPunctuation(raw: string): string {
+	let end = raw.length
+	while (end > 0) {
+		const char = raw[end - 1]
+		if (".,;:!?'\"".includes(char)) {
+			end--
+			continue
+		}
+		if (char === ")" || char === "]" || char === "}") {
+			const opener = char === ")" ? "(" : char === "]" ? "[" : "{"
+			const slice = raw.slice(0, end)
+			let depth = 0
+			for (const candidate of slice) {
+				if (candidate === opener) depth++
+				else if (candidate === char) depth--
+			}
+			// Balanced means the bracket belongs to the address.
+			if (depth >= 0) break
+			end--
+			continue
+		}
+		break
+	}
+	return raw.slice(0, end)
+}
+
+/**
+ * The URL as a parser renders it, or undefined when it is not one we would fetch.
+ *
+ * Canonicalising here rather than at the point of comparison means both sources
+ * of a fetchable URL — a user's message and a search result — are stored in the
+ * same spelling, so one exact-match set can serve both.
+ */
+function canonicalUrl(raw: string): string | undefined {
+	try {
+		const url = new URL(raw)
+		if (url.protocol !== "https:") return undefined
+		return url.href
+	} catch {
+		return undefined
+	}
 }
 
 async function buildOpenAIMessages(
@@ -1710,6 +1771,14 @@ interface WebToolAvailability {
 	tavilyApiKey?: string
 	/** Notes already loaded for this run's system prompt. */
 	memoryNotes: MemoryNote[]
+	/**
+	 * Test seam: stands in for the global `fetch` the web tools would otherwise use.
+	 *
+	 * Injected here rather than per tool so a test drives the real search and page
+	 * paths — their gates, budgets and error mapping — against a stub transport,
+	 * instead of standing in for the layer under test.
+	 */
+	transport?: typeof fetch
 }
 
 interface CompletionRound {
@@ -1943,6 +2012,79 @@ function failPendingImageGenerations(
 		part.type === "image_generation" && part.status === "generating"
 			? { ...part, status: "failed" as const, message }
 			: part
+	)
+}
+
+const VISIBLE_ACTIVITY_TOOLS = new Set<ChatToolActivityPart["name"]>([
+	"web_search",
+	"fetch_url",
+	"remember",
+	"forget",
+	"current_time",
+])
+
+function visibleToolName(name: string): ChatToolActivityPart["name"] | undefined {
+	return VISIBLE_ACTIVITY_TOOLS.has(name as ChatToolActivityPart["name"])
+		? name as ChatToolActivityPart["name"]
+		: undefined
+}
+
+function toolActivityDetail(name: ChatToolActivityPart["name"], raw: string): string | undefined {
+	let args: Record<string, unknown> | undefined
+	try {
+		const parsed = JSON.parse(raw || "{}")
+		if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+			args = parsed as Record<string, unknown>
+		}
+	} catch {
+		return undefined
+	}
+	const key = name === "web_search"
+		? "query"
+		: name === "fetch_url"
+		? "url"
+		: name === "remember"
+		? "content"
+		: name === "forget"
+		? "id"
+		: undefined
+	const value = key ? args?.[key] : undefined
+	return typeof value === "string" && value.trim() ? boundText(value.trim(), 240) : undefined
+}
+
+function toolActivityResult(result: string): Pick<ChatToolActivityPart, "status" | "message"> {
+	try {
+		const parsed = JSON.parse(result) as { ok?: unknown; error?: unknown }
+		if (parsed?.ok === false) {
+			return {
+				status: "error",
+				message: typeof parsed.error === "string"
+					? boundText(parsed.error, MAX_TOOL_ERROR_CHARS)
+					: "工具执行失败",
+			}
+		}
+	} catch {
+		// Tool results are normally JSON. A successful opaque result is still success.
+	}
+	return { status: "success", message: undefined }
+}
+
+function failPendingActivities(content: ChatContentPart[], message: string): ChatContentPart[] {
+	return content.map((part) =>
+		part.type === "tool_activity" && part.status === "running"
+			? { ...part, status: "error" as const, message: boundText(message, MAX_TOOL_ERROR_CHARS) }
+			: part
+	)
+}
+
+function failPendingWork(content: ChatContentPart[], message: string): ChatContentPart[] {
+	return failPendingActivities(failPendingImageGenerations(content, message), message)
+}
+
+function stopPendingWork(content: ChatContentPart[]): ChatContentPart[] {
+	return failPendingActivities(
+		failPendingImageGenerations(content, "图片生成已停止"),
+		"工具执行已停止",
 	)
 }
 
@@ -2191,30 +2333,59 @@ async function runTextCompletion(ctx: TextRunContext): Promise<ChatMessage> {
 	 * that way is reported to the reader as though it were the page they meant.
 	 */
 	const fetchableUrls = new Set(userUrls)
+	/**
+	 * Paid or costly outward work still available to this reply.
+	 *
+	 * Held here rather than inside the tools because the budget belongs to the
+	 * reply, not to any one call, and because a tool that has spent its budget must
+	 * withdraw from the next round's offer rather than refuse a call the model was
+	 * told it could make.
+	 */
+	let searchesRemaining = MAX_WEB_SEARCHES_PER_RUN
+	let fetchesRemaining = MAX_PAGE_FETCHES_PER_RUN
 
 	const tools: ChatTool[] = [askTool, imageTool]
 	if (ctx.webTools.search) {
 		tools.push(webSearchTool({
 			tavilyApiKey: ctx.webTools.tavilyApiKey,
 			signal: ctx.options.signal,
+			deps: ctx.webTools.transport ? { fetch: ctx.webTools.transport } : undefined,
 			onResults: (urls) => {
-				for (const url of urls) fetchableUrls.add(url)
+				for (const url of urls) {
+					const canonical = canonicalUrl(url)
+					if (canonical) fetchableUrls.add(canonical)
+				}
 			},
+			remaining: () => searchesRemaining,
+			onSearch: () => searchesRemaining--,
 		}))
 	}
 	if (ctx.webTools.fetch) {
 		tools.push(fetchUrlTool({
 			signal: ctx.options.signal,
-			isKnownUrl: (url) => fetchableUrls.has(url),
+			deps: ctx.webTools.transport ? { fetch: ctx.webTools.transport } : undefined,
+			isKnownUrl: (url) => {
+				// Compared as a parser renders it, so a model that spells the address
+				// canonically is not refused for having copied it correctly.
+				const canonical = canonicalUrl(url)
+				return canonical !== undefined && fetchableUrls.has(canonical)
+			},
 			// Offered from the moment a search exists that could produce one, since a
 			// model that must search first would otherwise be told mid-reply that the
 			// tool it was about to use is not there.
 			hasAnyUrl: () => fetchableUrls.size > 0 || ctx.webTools.search,
+			remaining: () => fetchesRemaining,
+			onFetch: () => fetchesRemaining--,
 		}))
 	}
 	if (ctx.webTools.memory) {
-		tools.push(rememberTool({ enabled: true }))
-		tools.push(forgetTool({ enabled: true, hasNotes: () => ctx.webTools.memoryNotes.length > 0 }))
+		// Built together so both share one view of whether a note exists. A model
+		// that saves its first note mid-reply is handed the id, and `forget` has to
+		// appear in the next round for that id to be usable at all.
+		tools.push(...createMemoryTools({
+			enabled: true,
+			hasNotes: () => ctx.webTools.memoryNotes.length > 0,
+		}))
 	}
 	tools.push(currentTimeTool())
 
@@ -2311,11 +2482,35 @@ async function runTextCompletion(ctx: TextRunContext): Promise<ChatMessage> {
 		)
 		let paused = false
 		for (const call of offer.order(acceptedCalls, (candidate) => candidate.name)) {
+			const activityName = visibleToolName(call.name)
+			const activityId = callIds.get(call)!
+			let activityAt = -1
+			if (activityName) {
+				activityAt = completed.length
+				const detail = toolActivityDetail(activityName, call.arguments)
+				completed.push({
+					type: "tool_activity",
+					callId: activityId,
+					name: activityName,
+					status: "running",
+					...(detail ? { detail } : {}),
+				})
+				const snapshot = persist("streaming")
+				if (snapshot) await ctx.emit({ type: "message", message: snapshot })
+			}
 			const outcome = await offer.dispatch(call)
 			dispatched++
 			if (outcome.kind === "interrupt") {
 				paused = true
 				break
+			}
+			if (activityAt >= 0) {
+				const current = completed[activityAt]
+				if (current?.type === "tool_activity") {
+					completed[activityAt] = { ...current, ...toolActivityResult(outcome.result) }
+					const snapshot = persist("streaming")
+					if (snapshot) await ctx.emit({ type: "message", message: snapshot })
+				}
 			}
 			messages.push({
 				role: "tool",
@@ -3323,9 +3518,8 @@ export class ChatOrchestrator {
 				const current = getChatMessage(assistant.id)
 				const stopped = updateChatMessage(assistant.id, {
 					status: "complete",
-					content: failPendingImageGenerations(
+					content: stopPendingWork(
 						current?.content ?? [{ type: "text", text: "" }],
-						"图片生成已停止",
 					),
 				})
 				terminalEmitted = true
@@ -3341,7 +3535,7 @@ export class ChatOrchestrator {
 			// from the content it writes, it also unlinked the image and left the file
 			// eligible for orphan reclamation while the open page still held its URL.
 			const current = getChatMessage(assistant.id)
-			const kept = failPendingImageGenerations(current?.content ?? [], message)
+			const kept = failPendingWork(current?.content ?? [], message)
 			const failed = updateChatMessage(assistant.id, {
 				status: "error",
 				content: [...kept, { type: "error", message }],

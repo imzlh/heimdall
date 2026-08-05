@@ -411,6 +411,531 @@ Deno.test("a declared legacy charset is honoured", async () => {
 	assert(!page.text.includes("\uFFFD"), "no replacement characters may survive")
 })
 
+Deno.test("a substantial GBK page survives the non-text check", async () => {
+	// The case the byte check must not break. These bytes are not valid UTF-8, so
+	// deciding on a strict decode of the *bytes* would refuse a page a browser
+	// renders; the charset declaration is honoured first, and what this check then
+	// sees is ordinary characters.
+	const sentence = new Uint8Array([0xd6, 0xd0, 0xce, 0xc4, 0xb2, 0xe2, 0xca, 0xd4, 0xa1, 0xa3])
+	const body = new Uint8Array([
+		...new TextEncoder().encode("<html><head><title>"),
+		...sentence,
+		...new TextEncoder().encode("</title></head><body><p>"),
+		...Array.from({ length: 200 }, () => Array.from(sentence)).flat(),
+		...new TextEncoder().encode("</p></body></html>"),
+	])
+	const stub = stubFetch(() =>
+		new Response(body, { status: 200, headers: { "content-type": "text/html; charset=gbk" } })
+	)
+	const page = await fetchPage("https://example.com/cn", { fetch: stub.impl })
+	assert(!page.text.includes("\uFFFD"), "a declared GBK page must decode cleanly")
+	assertStringIncludes(page.text, "中文测试。")
+	assertEquals(page.title, "中文测试。")
+	assert(page.text.length > 500, `expected the whole page, got ${page.text.length} characters`)
+})
+
+Deno.test("a GBK page declared only by a meta tag survives", async () => {
+	// Servers routinely omit the charset from the header and put it in the markup.
+	// The sniffer reads it before the byte check runs, so this decodes cleanly too.
+	const sentence = new Uint8Array([0xd6, 0xd0, 0xce, 0xc4, 0xb2, 0xe2, 0xca, 0xd4, 0xa1, 0xa3])
+	const body = new Uint8Array([
+		...new TextEncoder().encode('<html><head><meta charset="gbk"></head><body><p>'),
+		...Array.from({ length: 200 }, () => Array.from(sentence)).flat(),
+		...new TextEncoder().encode("</p></body></html>"),
+	])
+	const stub = stubFetch(() => new Response(body, { status: 200 }))
+	const page = await fetchPage("https://example.com/cn", { fetch: stub.impl })
+	assert(!page.text.includes("\uFFFD"), "a meta-declared GBK page must decode cleanly")
+	assertStringIncludes(page.text, "中文测试。")
+})
+
+Deno.test("a declared Shift_JIS page survives the non-text check", async () => {
+	const sentence = new Uint8Array([0x93, 0xfa, 0x96, 0x7b, 0x8c, 0xea, 0x82, 0xcc, 0x83, 0x65])
+	const body = new Uint8Array([
+		...new TextEncoder().encode("<html><body><p>"),
+		...Array.from({ length: 200 }, () => Array.from(sentence)).flat(),
+		...new TextEncoder().encode("</p></body></html>"),
+	])
+	const stub = stubFetch(() =>
+		new Response(body, { status: 200, headers: { "content-type": "text/html; charset=shift_jis" } })
+	)
+	const page = await fetchPage("https://example.com/jp", { fetch: stub.impl })
+	assert(!page.text.includes("\uFFFD"), "a declared Shift_JIS page must decode cleanly")
+	assertStringIncludes(page.text, "日本語")
+})
+
+Deno.test("a legitimate Latin-1 page is accepted", async () => {
+	// Accent-dense prose in a declared single-byte encoding. Every one of these
+	// bytes is invalid UTF-8, so this is the shape a bytes-only test would refuse.
+	const latin1 = (text: string) => Uint8Array.from(Array.from(text, (ch) => ch.charCodeAt(0)))
+	const prose =
+		"L'\xe9t\xe9 derni\xe8re nous avons pr\xe9par\xe9 des cr\xeapes tr\xe8s sucr\xe9es. "
+	const stub = stubFetch(() =>
+		new Response(latin1(`<html><body><p>${prose.repeat(40)}</p></body></html>`), {
+			status: 200,
+			headers: { "content-type": "text/html; charset=iso-8859-1" },
+		})
+	)
+	const page = await fetchPage("https://example.com/fr", { fetch: stub.impl })
+	assert(!page.text.includes("\uFFFD"), "a declared Latin-1 page must decode cleanly")
+	assertStringIncludes(page.text, "L'été dernière")
+	assertStringIncludes(page.text, "crêpes très sucrées")
+})
+
+Deno.test("a Latin-1 page declared as windows-1252 keeps its punctuation", async () => {
+	const cp1252 = (text: string) => Uint8Array.from(Array.from(text, (ch) => ch.charCodeAt(0)))
+	// Curly quotes and an em dash in the C1 range, which is where cp1252 differs
+	// from Latin-1 and where a naive decode leaves control characters.
+	const prose = "\x93Le caf\xe9\x94 \x97 na\xefve r\xe9sum\xe9s co\xfbtent 5\x85 "
+	const stub = stubFetch(() =>
+		new Response(cp1252(`<html><body><p>${prose.repeat(40)}</p></body></html>`), {
+			status: 200,
+			headers: { "content-type": "text/html; charset=windows-1252" },
+		})
+	)
+	const page = await fetchPage("https://example.com/fr", { fetch: stub.impl })
+	assert(!page.text.includes("\uFFFD"), "a declared cp1252 page must decode cleanly")
+	assertStringIncludes(page.text, "\u201CLe café\u201D \u2014 naïve résumés")
+})
+
+Deno.test("an undeclared binary body is refused rather than decoded", async () => {
+	// 64 KiB of binary with no content-type at all. Assumed to be markup, this
+	// decodes to roughly twenty thousand characters of mojibake that pass an
+	// empty-result check, which is precisely the "plausible-looking rubbish" a
+	// model would then reason about as though it were the page.
+	const bytes = new Uint8Array(64 * 1024)
+	let seed = 12345
+	for (let i = 0; i < bytes.length; i++) {
+		seed = (seed * 1103515245 + 12345) & 0x7fffffff
+		bytes[i] = (seed >>> 16) & 0xff
+	}
+	const stub = stubFetch(() => new Response(bytes, { status: 200 }))
+	const error = await assertRejects(
+		() => fetchPage("https://example.com/blob", { fetch: stub.impl }),
+		PageFetchError,
+	)
+	assertEquals(error.kind, "unsupported")
+	assertStringIncludes(error.message, "not carry a text body")
+})
+
+Deno.test("cryptographically random bytes are refused", async () => {
+	const bytes = new Uint8Array(64 * 1024)
+	crypto.getRandomValues(bytes)
+	const stub = stubFetch(() => new Response(bytes, { status: 200 }))
+	const error = await assertRejects(
+		() => fetchPage("https://example.com/blob", { fetch: stub.impl }),
+		PageFetchError,
+	)
+	assertEquals(error.kind, "unsupported")
+})
+
+Deno.test("a PDF mislabelled as text/html is refused", async () => {
+	// The allowlist screens what an origin declares, so a PDF served under an
+	// honest `application/pdf` never reaches the body read. This one lies, and the
+	// only thing left to catch it is the bytes: without that the model receives
+	// thousands of characters of `%PDF` / `obj` / `endobj` structure.
+	const encoder = new TextEncoder()
+	const parts: number[] = [...encoder.encode("%PDF-1.7\n%\xe2\xe3\xcf\xd3\n")]
+	for (let i = 0; i < 100; i++) {
+		parts.push(...encoder.encode(`${i} 0 obj\n<< /Type /Page /Length 200 >>\nstream\n`))
+		for (let j = 0; j < 200; j++) parts.push((i * 131 + j * 17) % 256)
+		parts.push(...encoder.encode("\nendstream\nendobj\n"))
+	}
+	parts.push(...encoder.encode("trailer\n<< /Root 1 0 R >>\nstartxref\n0\n%%EOF\n"))
+	const stub = stubFetch(() => new Response(new Uint8Array(parts), { status: 200, headers: {} }))
+	const error = await assertRejects(
+		() =>
+			fetchPage("https://example.com/manual", {
+				fetch: stub.impl,
+			}),
+		PageFetchError,
+	)
+	assertEquals(error.kind, "unsupported")
+	assertStringIncludes(error.message, "not carry a text body")
+})
+
+Deno.test("a PDF whose bytes are mostly ASCII structure is still refused", async () => {
+	// The hardest PDF: small streams, so the replacement-character proportion alone
+	// sits inside the range legitimate prose occupies. The signature is what decides
+	// it, which is why the byte check does not rest on the ratio alone.
+	const encoder = new TextEncoder()
+	const parts: number[] = [...encoder.encode("%PDF-1.4\n")]
+	for (let i = 0; i < 300; i++) {
+		parts.push(...encoder.encode(`${i} 0 obj\n<< /Type /Page /Length 20 >>\nstream\n`))
+		for (let j = 0; j < 20; j++) parts.push(0x41 + ((i + j) % 26))
+		parts.push(...encoder.encode("\nendstream\nendobj\n"))
+	}
+	const stub = stubFetch(() =>
+		new Response(new Uint8Array(parts), {
+			status: 200,
+			headers: { "content-type": "text/html" },
+		})
+	)
+	const error = await assertRejects(
+		() => fetchPage("https://example.com/manual", { fetch: stub.impl }),
+		PageFetchError,
+	)
+	assertEquals(error.kind, "unsupported")
+})
+
+Deno.test("binary served under each readable type is refused", async () => {
+	// The check runs on every readable type, not only on assumed markup: a binary
+	// mislabelled `text/plain` or `application/json` is the same problem.
+	const signatures: Array<[string, number[]]> = [
+		["gzip", [0x1f, 0x8b, 0x08, 0x00]],
+		["zip", [0x50, 0x4b, 0x03, 0x04]],
+		["png", [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]],
+		["jpeg", [0xff, 0xd8, 0xff, 0xe0]],
+		["elf", [0x7f, 0x45, 0x4c, 0x46]],
+		["webp", [0x52, 0x49, 0x46, 0x46, 0x10, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50]],
+		["wav", [0x52, 0x49, 0x46, 0x46, 0x10, 0x00, 0x00, 0x00, 0x57, 0x41, 0x56, 0x45]],
+		["avi", [0x52, 0x49, 0x46, 0x46, 0x10, 0x00, 0x00, 0x00, 0x41, 0x56, 0x49, 0x20]],
+	]
+	for (const type of ["text/html", "text/plain", "application/json"]) {
+		for (const [label, prefix] of signatures) {
+			const bytes = new Uint8Array([
+				...prefix,
+				...Array.from({ length: 4_000 }, (_, i) => (i * 37) % 256),
+			])
+			const stub = stubFetch(() =>
+				new Response(bytes, { status: 200, headers: { "content-type": type } })
+			)
+			const error = await assertRejects(
+				() => fetchPage("https://example.com/file", { fetch: stub.impl }),
+				PageFetchError,
+				undefined,
+				`${label} as ${type} must be refused`,
+			)
+			assertEquals(error.kind, "unsupported")
+		}
+	}
+})
+
+Deno.test("a GIF mislabelled as markup is refused without a signature for it", async () => {
+	// No entry in the signature table matches `GIF89a`, because prose documenting
+	// the format opens with exactly those characters. A real GIF is refused anyway:
+	// its screen descriptor and colour table carry NUL bytes, and its LZW payload
+	// decodes to a replacement ratio far above the ceiling.
+	const bytes: number[] = [...new TextEncoder().encode("GIF89a")]
+	bytes.push(0x40, 0x01, 0xf0, 0x00, 0xf7, 0x00, 0x00)
+	for (let i = 0; i < 768; i++) bytes.push((i * 7) % 256)
+	bytes.push(0x2c, 0x00, 0x00, 0x00, 0x00, 0x40, 0x01, 0xf0, 0x00, 0x00, 0x08)
+	for (let i = 0; i < 8_000; i++) bytes.push((i * 131 + (i % 7) * 29) % 256)
+	bytes.push(0x3b)
+	const stub = stubFetch(() =>
+		new Response(new Uint8Array(bytes), {
+			status: 200,
+			headers: { "content-type": "text/html" },
+		})
+	)
+	const error = await assertRejects(
+		() => fetchPage("https://example.com/animation", { fetch: stub.impl }),
+		PageFetchError,
+	)
+	assertEquals(error.kind, "unsupported")
+	assertStringIncludes(error.message, "not carry a text body")
+})
+
+Deno.test("prose that opens by naming a binary format is not mistaken for one", async () => {
+	// The false positive a printable-ASCII signature invites. Refusing these would
+	// lose ordinary documentation pages — the reason `GIF89a` is not in the table at
+	// all and the reason `RIFF` is only trusted with its container ID.
+	const openings = [
+		"GIF89a is the header every animated GIF begins with. ",
+		"GIF87a came first, and GIF8 was never a version stamp. ",
+		"RIFF is a container format used by WAV and WebP files. ",
+		"PKZIP archives begin with a local file header. ",
+		"PDF is a page description format, though not %PDF exactly. ",
+	]
+	for (const opening of openings) {
+		const stub = stubFetch(() =>
+			new Response(`${opening}${"Further explanatory prose follows here. ".repeat(20)}`, {
+				status: 200,
+				headers: { "content-type": "text/plain; charset=utf-8" },
+			})
+		)
+		const page = await fetchPage("https://example.com/notes.txt", { fetch: stub.impl })
+		assertStringIncludes(page.text, opening.trim().slice(0, 20))
+	}
+})
+
+Deno.test("a RIFF header with no known container ID is not refused on the prefix alone", async () => {
+	// `RIFF` followed by something that is not a container this recognises is not
+	// proof of a binary, so the statistical check decides. Readable text wins.
+	const body = `RIFF then ordinary readable prose about container formats. ${
+		"More explanatory text follows. ".repeat(20)
+	}`
+	const stub = stubFetch(() =>
+		new Response(body, { status: 200, headers: { "content-type": "text/plain; charset=utf-8" } })
+	)
+	const page = await fetchPage("https://example.com/notes.txt", { fetch: stub.impl })
+	assertStringIncludes(page.text, "container formats")
+})
+
+Deno.test("a body carrying NUL bytes is refused", async () => {
+	// No text document in any encoding contains a NUL, while a compiled object, a
+	// compressed stream or an undeclared UTF-16 body cannot avoid one.
+	const encoder = new TextEncoder()
+	const parts: number[] = [...encoder.encode("<html><body><p>Readable enough at a glance</p>")]
+	for (let i = 0; i < 500; i++) parts.push(0x41, 0x42, 0x00, 0x43)
+	const stub = stubFetch(() =>
+		new Response(new Uint8Array(parts), {
+			status: 200,
+			headers: { "content-type": "text/html" },
+		})
+	)
+	const error = await assertRejects(
+		() => fetchPage("https://example.com/obj", { fetch: stub.impl }),
+		PageFetchError,
+	)
+	assertEquals(error.kind, "unsupported")
+	assertStringIncludes(error.message, "not carry a text body")
+})
+
+Deno.test("a short body with a stray replacement character is still accepted", async () => {
+	// The ratio is not trusted on a handful of characters: one malformed sequence,
+	// or a page that legitimately mentions U+FFFD, must not read as binary.
+	const stub = stubFetch(() => html("<body><p>Caf\uFFFD news</p></body>"))
+	const page = await fetchPage("https://example.com/short", { fetch: stub.impl })
+	assertStringIncludes(page.text, "news")
+})
+
+Deno.test("a long page with occasional replacement characters is accepted", async () => {
+	// A real page whose encoding was declared wrongly for a few characters is still
+	// a page. Only a body that is mostly replacement characters is refused.
+	const sentence = "The widget accepts a torque value of 20 N\uFFFDm in this configuration. "
+	const stub = stubFetch(() => html(`<body><p>${sentence.repeat(60)}</p></body>`))
+	const page = await fetchPage("https://example.com/docs", { fetch: stub.impl })
+	assertStringIncludes(page.text, "torque value")
+})
+
+Deno.test("a UTF-8 page with a BOM is accepted", async () => {
+	const body = new Uint8Array([
+		0xef,
+		0xbb,
+		0xbf,
+		...new TextEncoder().encode(`<html><body><p>${"Plain readable prose. ".repeat(40)}</p>`),
+	])
+	const stub = stubFetch(() => new Response(body, { status: 200 }))
+	const page = await fetchPage("https://example.com/bom", { fetch: stub.impl })
+	assertStringIncludes(page.text, "Plain readable prose")
+	assert(!page.text.includes("\uFFFD"), "a BOM must not leave replacement characters")
+})
+
+Deno.test("a UTF-16 page with a BOM is accepted", async () => {
+	// The BOM outranks the absent declaration, so this decodes to characters with
+	// no NUL left in the string — unlike the same bytes with the mark stripped.
+	const text = `<html><body><p>${"Readable UTF-16 prose here. ".repeat(40)}</p></body></html>`
+	const units: number[] = [0xff, 0xfe]
+	for (const ch of text) {
+		const code = ch.charCodeAt(0)
+		units.push(code & 0xff, code >> 8)
+	}
+	const stub = stubFetch(() => new Response(new Uint8Array(units), { status: 200 }))
+	const page = await fetchPage("https://example.com/u16", { fetch: stub.impl })
+	assertStringIncludes(page.text, "Readable UTF-16 prose")
+})
+
+Deno.test("an undeclared UTF-16 body with no BOM is refused", async () => {
+	// Nothing identifies the encoding, so this decodes with a NUL between every
+	// character: mojibake that would otherwise reach the model looking like text.
+	const text = `<html><body><p>${"Prose that will arrive interleaved. ".repeat(40)}</p>`
+	const units: number[] = []
+	for (const ch of text) {
+		const code = ch.charCodeAt(0)
+		units.push(code & 0xff, code >> 8)
+	}
+	const stub = stubFetch(() => new Response(new Uint8Array(units), { status: 200 }))
+	const error = await assertRejects(
+		() => fetchPage("https://example.com/u16", { fetch: stub.impl }),
+		PageFetchError,
+	)
+	assertEquals(error.kind, "unsupported")
+})
+
+Deno.test("markup past the extraction bound is cut and reported as truncated", async () => {
+	// Extraction is synchronous and cannot be interrupted, so the input is bounded
+	// instead. The caller is told it received a partial page rather than being left
+	// to assume it saw the whole one.
+	//
+	// `maxChars` is raised past the size of the whole page so that the character
+	// ceiling cannot be what truncates, which is the only way this case observes the
+	// input bound rather than the output one. The marker sits past the bound, so its
+	// absence is the cut.
+	const filler = "<p>Torque settings for the widget are described here. </p>"
+	const body = `<html><body><main>${filler.repeat(24_000)}<p>TAILMARKER</p></main></body></html>`
+	assert(body.length > 1024 * 1024, `fixture must exceed the bound, was ${body.length}`)
+	const stub = stubFetch(() => html(body))
+	const page = await fetchPage("https://example.com/huge", {
+		fetch: stub.impl,
+		maxBytes: 8 * 1024 * 1024,
+		maxChars: 4 * 1024 * 1024,
+	})
+	assertEquals(page.truncated, true)
+	assertStringIncludes(page.text, "Torque settings")
+	assert(!page.text.includes("TAILMARKER"), "markup past the bound must not be extracted")
+	assert(
+		page.text.length < body.length,
+		`expected less text than markup, got ${page.text.length}`,
+	)
+})
+
+Deno.test("a page inside the extraction bound is not reported as truncated", async () => {
+	// The companion to the case above: the bound must not mark an ordinary page as
+	// partial, or `truncated` stops meaning anything to a caller.
+	const filler = "<p>Torque settings for the widget are described here. </p>"
+	const body = `<html><body><main>${filler.repeat(2_000)}<p>TAILMARKER</p></main></body></html>`
+	assert(body.length < 1024 * 1024, `fixture must sit inside the bound, was ${body.length}`)
+	const stub = stubFetch(() => html(body))
+	const page = await fetchPage("https://example.com/big", {
+		fetch: stub.impl,
+		maxChars: 4 * 1024 * 1024,
+	})
+	assertEquals(page.truncated, false)
+	assertStringIncludes(page.text, "TAILMARKER")
+})
+
+Deno.test("extraction of a page at the input bound completes well inside the budget", async () => {
+	// The justification for the bound, asserted rather than assumed: a full
+	// allowance of the shapes that stress a scanner has to finish in a fraction of
+	// the default deadline, because nothing can cut it short once it starts.
+	const shapes: Array<[string, string]> = [
+		["unterminated attributes", '<a href="'.repeat(120_000)],
+		["deep nesting", "<div>".repeat(210_000)],
+		["dropped elements", "<nav>x</nav>".repeat(90_000)],
+		["entity soup", `<body>${"&amp;".repeat(210_000)}</body>`],
+		["article prose", `<main>${"<p>Torque and newton metres. </p>".repeat(34_000)}</main>`],
+	]
+	for (const [label, body] of shapes) {
+		assert(body.length >= 1024 * 1024, `${label} fixture should fill the bound`)
+		const stub = stubFetch(() => html(body))
+		const started = performance.now()
+		try {
+			await fetchPage("https://example.com/hostile", {
+				fetch: stub.impl,
+				maxBytes: 8 * 1024 * 1024,
+			})
+		} catch (error) {
+			// Several of these shapes carry no readable text, which is a refusal this
+			// case does not care about; the timing is what it measures.
+			assertInstanceOf(error, PageFetchError)
+		}
+		const elapsed = performance.now() - started
+		assert(elapsed < 5_000, `${label} took ${elapsed.toFixed(0)}ms`)
+	}
+})
+
+Deno.test("an ordinary page extracts without warning an operator", async () => {
+	// The slow-extraction warning exists so a stalled reply can be traced to a URL.
+	// It must stay silent for pages that are merely large, or the line stops meaning
+	// anything the first time an operator sees it. The threshold sits far above what
+	// a full allowance of hostile markup measures, so nothing here should log; the
+	// warning is a guard against a future regression in the extractor, not a
+	// condition today's extractor reaches.
+	const lines: string[] = []
+	const original = console.error
+	console.error = (...args: unknown[]) => {
+		lines.push(args.map((arg) => String(arg)).join(" "))
+	}
+	try {
+		const filler = "<p>Torque settings for the widget are described here. </p>"
+		const stub = stubFetch(() => html(`<html><body><main>${filler.repeat(18_000)}</main></body>`))
+		await fetchPage("https://example.com/big", {
+			fetch: stub.impl,
+			maxBytes: 8 * 1024 * 1024,
+		})
+	} finally {
+		console.error = original
+	}
+	assertEquals(lines, [], `an ordinary page must not warn, got: ${lines.join(" | ")}`)
+})
+
+Deno.test("a self-redirect fails on the repeat instead of spending the hop budget", async () => {
+	const stub = stubFetch(() => redirect("https://example.com/loop"))
+
+	const error = await assertRejects(
+		() => fetchPage("https://example.com/loop", { fetch: stub.impl }),
+		PageFetchError,
+	)
+	assertEquals(error.kind, "blocked")
+	assertStringIncludes(error.message, "https://example.com/loop")
+	// One request, not the six the hop cap alone would have allowed.
+	assertEquals(stub.calls, ["https://example.com/loop"])
+})
+
+Deno.test("a two-URL redirect cycle fails as soon as a URL repeats", async () => {
+	const stub = stubFetch((url) =>
+		url === "https://example.com/a"
+			? redirect("https://example.com/b")
+			: redirect("https://example.com/a")
+	)
+	const error = await assertRejects(
+		() => fetchPage("https://example.com/a", { fetch: stub.impl }),
+		PageFetchError,
+	)
+	assertEquals(error.kind, "blocked")
+	assertStringIncludes(error.message, "https://example.com/a")
+	assertEquals(stub.calls, ["https://example.com/a", "https://example.com/b"])
+})
+
+Deno.test("a longer cycle fails at the first repeat, not at the hop cap", async () => {
+	const chain = ["a", "b", "c"]
+	const stub = stubFetch((url) => {
+		const at = chain.findIndex((name) => url.endsWith(`/${name}`))
+		return redirect(`https://example.com/${chain[(at + 1) % chain.length]}`)
+	})
+	const error = await assertRejects(
+		() => fetchPage("https://example.com/a", { fetch: stub.impl }),
+		PageFetchError,
+	)
+	assertEquals(error.kind, "blocked")
+	assertEquals(stub.calls, [
+		"https://example.com/a",
+		"https://example.com/b",
+		"https://example.com/c",
+	])
+})
+
+Deno.test("a redirect that returns to the start after a detour is caught", async () => {
+	const stub = stubFetch((url) => {
+		if (url === "https://example.com/start") return redirect("https://cdn.example.com/mirror")
+		if (url === "https://cdn.example.com/mirror") return redirect("https://example.com/start")
+		return html(PAGE)
+	})
+	const error = await assertRejects(
+		() => fetchPage("https://example.com/start", { fetch: stub.impl }),
+		PageFetchError,
+	)
+	assertEquals(error.kind, "blocked")
+	assertStringIncludes(error.message, "https://example.com/start")
+	assertEquals(stub.calls.length, 2)
+})
+
+Deno.test("the hop cap still ends a chain that never repeats a URL", async () => {
+	// The loop guard does not replace the cap: a chain that keeps inventing new
+	// URLs never repeats one, so the cap is what stops it.
+	let hop = 0
+	const stub = stubFetch(() => redirect(`https://example.com/hop/${++hop}`))
+	const error = await assertRejects(
+		() => fetchPage("https://example.com/start", { fetch: stub.impl }),
+		PageFetchError,
+	)
+	assertEquals(error.kind, "blocked")
+	assertStringIncludes(error.message, "redirected more than")
+	assertEquals(stub.calls.length, 6)
+})
+
+Deno.test("a redirect differing only by fragment is a distinct URL", async () => {
+	// `#section` does not travel to a server, but the URL is not the one already
+	// requested, so the loop guard must not refuse an ordinary canonical-URL hop.
+	const stub = stubFetch((url) =>
+		url === "https://example.com/docs" ? redirect("https://example.com/docs#intro") : html(PAGE)
+	)
+	const page = await fetchPage("https://example.com/docs", { fetch: stub.impl })
+	assertEquals(page.finalUrl, "https://example.com/docs#intro")
+	assertEquals(stub.calls.length, 2)
+})
+
 Deno.test("text past the character limit is truncated and flagged", async () => {
 	const long = "Sentence about the widget and its torque settings. ".repeat(200)
 	const stub = stubFetch(() => html(`<body><p>${long}</p></body>`))

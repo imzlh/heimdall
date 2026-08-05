@@ -73,16 +73,67 @@ export const MAX_MEMORY_ID_CHARS = 80
  * Rows a single read will materialize, well above `MAX_MEMORY_NOTES`.
  *
  * Not the primary defence — the write path is — but the backstop for the day
- * that stops holding. The headroom over the cap is deliberate: ordinary write
- * contention can leave the store a note or two above `MAX_MEMORY_NOTES` (see
- * `addMemoryNote`), and a ceiling equal to the cap would turn that into a
- * warning on every read while silently hiding a note the user asked for.
- * Reaching this number means something wrote far past the cap instead.
+ * that stops holding. The headroom over the cap is deliberate: rows that do not
+ * parse as notes do not occupy a slot (see `addMemoryNote`), so a store at the
+ * cap can still carry some damaged rows on top of its twenty notes, and a
+ * ceiling equal to the cap would let those hide notes the user asked for.
+ * Reaching this number means rows exist that this module did not write.
  */
 export const MAX_MEMORY_READ_ROWS = MAX_MEMORY_NOTES * 4
 
-/** Attempts before a contended write gives up, matching the other KV stores. */
+/** Attempts before a contended delete gives up, matching the other KV stores. */
 const MEMORY_WRITE_ATTEMPTS = 8
+
+/**
+ * Attempts an add makes before reporting contention.
+ *
+ * Larger than the other stores' budgets, and tied to the cap rather than picked:
+ * adds serialize on one row, so a burst is admitted one writer per round, and a
+ * writer needs to survive one lost race per slot that is still free before the
+ * store is either full — which answers it definitively — or has taken its note. A
+ * budget below the cap would turn an ordinary burst into notes reported as
+ * unsaveable while the store still had room, which reads to the user as the
+ * assistant declining to remember something they asked for. The extra allows for
+ * the reclaim passes a store carrying damaged rows spends before it can insert.
+ */
+const MEMORY_ADD_ATTEMPTS = MAX_MEMORY_NOTES + 12
+
+/**
+ * The row every add serializes on, stored at the memory prefix itself.
+ *
+ * A prefix list yields only keys strictly longer than the prefix, so this row is
+ * never one of the note rows a list walks: it cannot be mistaken for a note, it
+ * is not counted against the cap, and `clearMemoryNotes` leaves it in place.
+ * Keeping it inside the memory key-space rather than beside it means the store
+ * relocates as one unit.
+ *
+ * Its payload is a write sequence, and it is advisory — only the versionstamp is
+ * load-bearing. A maintained note *count* would be a second source of truth, and
+ * one that nothing can contradict: a crash between two commits, or a row removed
+ * by `deleteMemoryNote`, would leave it disagreeing with the rows that exist, and
+ * a store refusing writes over a number no read can correct has to be cleared by
+ * hand to recover. Every decision below is taken from a fresh count of the rows
+ * themselves, so there is nothing here to repair.
+ */
+const MEMORY_INDEX_KEY: Deno.KvKey = KV_KEYS.memoryPrefix()
+
+/** The index payload. Advisory: how many inserts have committed. */
+interface MemoryIndex {
+	writes: number
+}
+
+/**
+ * Damaged rows one commit will reclaim.
+ *
+ * Bounded by the KV ceiling of 100 checks per atomic operation. An insert spends
+ * two of those itself — the index row, and the absence of the new id — so this
+ * has to stay under 98, and it is independent of `MAX_MEMORY_NOTES`: the counted
+ * note rows are not checked individually, because the index check is what orders
+ * inserts and version checks on rows nobody else read add nothing to it. Well
+ * under the ceiling, and still enough that a store carrying a few hundred damaged
+ * rows drains in one or two calls.
+ */
+const MEMORY_RECLAIM_BATCH = 48
 
 /** Records removed per atomic commit, well under the KV mutation cap. */
 const MEMORY_DELETE_COMMIT_SIZE = 64
@@ -141,8 +192,19 @@ function toNote(key: Deno.KvKey, value: unknown): MemoryNote | null {
 	return { id, content, createdAt }
 }
 
+/** A bounded read of the row space, and whether it saw all of it. */
+interface StoredRows {
+	rows: StoredNote[]
+	/**
+	 * True when rows exist past the ceiling. The write path needs this: a count
+	 * taken from a partial read is a lower bound, and inserting on a lower bound
+	 * is how a cap is exceeded.
+	 */
+	truncated: boolean
+}
+
 /** Every stored row, parsed or not, bounded by the read ceiling. */
-async function readStoredNotes(kv: Deno.Kv): Promise<StoredNote[]> {
+async function readStoredNotes(kv: Deno.Kv): Promise<StoredRows> {
 	const rows: StoredNote[] = []
 	let truncated = false
 	for await (const entry of kv.list<unknown>({ prefix: KV_KEYS.memoryPrefix() })) {
@@ -158,12 +220,13 @@ async function readStoredNotes(kv: Deno.Kv): Promise<StoredNote[]> {
 	}
 	if (truncated) {
 		// Worth an operator's attention: notes are being hidden from the model, and
-		// the cause is a write path that got past the cap rather than this read.
+		// no write path in this module can produce this many rows, so the cause is
+		// a writer outside it.
 		log.warn("memory notes truncated: more stored rows than the read ceiling", {
 			ceiling: MAX_MEMORY_READ_ROWS,
 		})
 	}
-	return rows
+	return { rows, truncated }
 }
 
 /**
@@ -175,7 +238,7 @@ async function readStoredNotes(kv: Deno.Kv): Promise<StoredNote[]> {
  * offer the nineteen good ones.
  */
 export async function listMemoryNotes(): Promise<MemoryNote[]> {
-	const rows = await readStoredNotes(getKv())
+	const { rows } = await readStoredNotes(getKv())
 	const notes: MemoryNote[] = []
 	let skipped = 0
 	for (const row of rows) {
@@ -209,19 +272,35 @@ function sameContent(a: string, b: string): boolean {
  * preference in two conversations would otherwise spend two of twenty slots
  * saying one thing.
  *
- * On the write race, honestly: the loop below is a real CAS loop — it checks the
- * version of every row it counted, and checks that the new id is absent — so it
- * retries rather than proceeding on a stale count when a concurrent write
- * changed or removed one of those rows. It does **not** make the cap atomic. Two
- * adds that both read nineteen rows and then insert two different ids both
- * commit, because Deno KV can check the version of a key it names but cannot
- * check the absence of keys it has not seen, so neither writer's checks mention
- * the other's new row. The cap can therefore overshoot by up to one note per
- * concurrent writer. That is accepted rather than fixed: closing it needs a
- * separate counter key that every add serializes on, which makes one hot row out
- * of an operation whose only job is bounding a token bill, and the overshoot is
- * self-limiting — the next add sees the higher count and refuses, so the store
- * stays within a note or two of the cap instead of growing without bound.
+ * The cap holds under concurrency, and the whole of what makes it hold is that
+ * every insert reads `MEMORY_INDEX_KEY` *before* counting rows, checks that read
+ * at commit, and writes the row back. Two adds that both count nineteen rows
+ * therefore both name the same index version, and KV admits one of them; the
+ * loser re-reads, counts twenty, and refuses. Version checks on the counted rows
+ * alone could not do this, however many of them there were: an insert creates a
+ * key no other writer has read, so no other writer's checks can mention it. The
+ * index is the one key they all do read.
+ *
+ * That makes this a hot row, which is affordable here and would not be
+ * everywhere: the store is written at most a handful of times per reply, so the
+ * serialization costs a retry nobody waits on, and it buys a bound on a token
+ * bill that is otherwise unbounded in the number of concurrent callers. The
+ * chat surface carries no gateway authentication by design (`src/api/chat.ts`),
+ * so that number is not something a deployment controls.
+ *
+ * A concurrent `deleteMemoryNote` does not bump the index, and does not need to:
+ * removing a row can only lower the count, so a delete that lands after the
+ * count leaves this call refusing a note it could have taken — the next attempt
+ * accepts it — and can never let one past the cap.
+ *
+ * Rows that do not parse as notes do not occupy a slot, and an insert reclaims
+ * up to `MEMORY_RECLAIM_BATCH` of them in the same commit. The alternative was
+ * tried and is worse: counting them holds a slot against a note the model cannot
+ * see and therefore cannot ask to forget, so enough damaged rows refuse every
+ * write while `listMemoryNotes` still answers, and only `clearMemoryNotes`
+ * recovers. Reclaiming means the store repairs itself on the next write, and the
+ * damaged row is version-checked so a row another writer is repairing into a
+ * good note is not deleted out from under it.
  */
 export async function addMemoryNote(content: string): Promise<MemoryNote> {
 	const trimmed = content.trim()
@@ -229,14 +308,41 @@ export async function addMemoryNote(content: string): Promise<MemoryNote> {
 	// Capped at the store boundary, so no caller can be the one that forgot to.
 	const text = trimmed.slice(0, MAX_MEMORY_NOTE_CHARS)
 	const kv = getKv()
-	for (let attempt = 0; attempt < MEMORY_WRITE_ATTEMPTS; attempt++) {
-		const rows = await readStoredNotes(kv)
-		const duplicate = rows.find((row) => row.note && sameContent(row.note.content, text))
+	for (let attempt = 0; attempt < MEMORY_ADD_ATTEMPTS; attempt++) {
+		// Before the count, not after: the count is only as good as the claim that
+		// no insert has committed since, and this read is that claim.
+		const index = await kv.get<MemoryIndex>(MEMORY_INDEX_KEY)
+		const { rows, truncated } = await readStoredNotes(kv)
+		const notes = rows.filter((row) => row.note)
+		const duplicate = notes.find((row) => row.note && sameContent(row.note.content, text))
 		if (duplicate?.note) return duplicate.note
-		// Counts every row, including ones that did not parse: a damaged record
-		// still occupies a slot and still costs its tokens on the way past.
-		if (rows.length >= MAX_MEMORY_NOTES) {
-			throw new MemoryFullError(rows.length, MAX_MEMORY_NOTES)
+		const damaged = rows.filter((row) => !row.note).slice(0, MEMORY_RECLAIM_BATCH)
+		const next: MemoryIndex = { writes: (index.value?.writes ?? 0) + 1 }
+		let atomic = kv.atomic().check(index)
+		for (const row of damaged) {
+			atomic = atomic.check({ key: row.key, versionstamp: row.versionstamp }).delete(row.key)
+		}
+		if (truncated) {
+			// The count is a lower bound, so it cannot justify an insert. Reclaim what
+			// this window showed and go round again: draining damaged rows is what
+			// brings the row space back under the ceiling, and the retry budget is
+			// usually enough to do that and still land the note in this same call.
+			if (damaged.length === 0) {
+				// Nothing to reclaim and still more rows than the ceiling: these are
+				// parseable notes written around this module, since no path here can
+				// produce them. Refusing is right, and the count is the ceiling rather
+				// than the true total — a floor on it, which is the honest thing to
+				// report from a read that stopped counting. Every one of those rows is a
+				// note `forget` removes, so the way out is the one the model is told.
+				throw new MemoryFullError(rows.length, MAX_MEMORY_NOTES)
+			}
+			await atomic.set(MEMORY_INDEX_KEY, next).commit()
+			continue
+		}
+		if (notes.length >= MAX_MEMORY_NOTES) {
+			// Reported from the notes that exist rather than from the rows, so the
+			// number the model is told matches the list it can act on.
+			throw new MemoryFullError(notes.length, MAX_MEMORY_NOTES)
 		}
 		const note: MemoryNote = {
 			id: crypto.randomUUID(),
@@ -246,11 +352,8 @@ export async function addMemoryNote(content: string): Promise<MemoryNote> {
 		const key = KV_KEYS.memory(note.id)
 		// The null check makes the insert a create: a generated id that somehow
 		// collides overwrites nothing.
-		let atomic = kv.atomic().check({ key, versionstamp: null })
-		for (const row of rows) {
-			atomic = atomic.check({ key: row.key, versionstamp: row.versionstamp })
-		}
-		if ((await atomic.set(key, note).commit()).ok) return note
+		atomic = atomic.check({ key, versionstamp: null })
+		if ((await atomic.set(MEMORY_INDEX_KEY, next).set(key, note).commit()).ok) return note
 	}
 	throw new Error("memory note write contention")
 }
@@ -262,6 +365,12 @@ export async function addMemoryNote(content: string): Promise<MemoryNote> {
  * same note reports true. The model repeats this answer to the user as "I have
  * forgotten that", and two callers both claiming to have done it is a claim
  * about the store that was never true.
+ *
+ * Deliberately leaves `MEMORY_INDEX_KEY` alone. There is no count stored there to
+ * keep in step, and bumping it would make every delete invalidate a concurrent
+ * add that is doing nothing wrong. A delete cannot break the cap: it lowers the
+ * number of notes, so the worst it does to an add counting alongside it is make
+ * that add refuse a note there was in fact room for, which the next attempt takes.
  */
 export async function deleteMemoryNote(id: string): Promise<boolean> {
 	// An unknown or malformed id is an ordinary answer, not an error: the model
@@ -285,6 +394,11 @@ export async function deleteMemoryNote(id: string): Promise<boolean> {
  * deletes carry no version checks: they are idempotent, and a check here would
  * lose a race against a concurrent add for a note the operator has already
  * asked to be gone.
+ *
+ * The prefix list never yields `MEMORY_INDEX_KEY`, so the row every add
+ * serializes on survives a clear. That is the outcome to want: the index holds no
+ * count, only the version that orders inserts against each other, and an add
+ * running through a clear then sees an empty store and inserts into it.
  */
 export async function clearMemoryNotes(): Promise<number> {
 	const kv = getKv()

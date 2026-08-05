@@ -535,11 +535,17 @@ function extractTitle(source: string): string | undefined {
 /**
  * Drop non-prose and chrome elements together with their content.
  *
- * Re-examination starts one character past a tag that is kept, not past its
- * `>`. A malformed attribute can make `scanTagEnd` run past a following
- * `<script>`, and skipping the whole tag would then hand the model the script
- * body. The cost of the more cautious step is a few extra character
- * comparisons; the cost of the other is executable code in the transcript.
+ * The cursor always advances past the span a scan examined, never back to one
+ * character past the `<` that started it. Rescanning from `lt + 1` after paying
+ * to find a tag's end is what turns a page of unterminated tags into quadratic
+ * work: each `<` costs a scan to the end of the document, and a few hundred
+ * kilobytes of them takes minutes on a runtime with one thread to spare. A
+ * broken template emits that shape as readily as an attacker does.
+ *
+ * Self-closing syntax is honoured only for elements that may actually use it.
+ * Browsers ignore `/>` on a raw-text element — `<script/>` opens a script rather
+ * than standing alone — so treating it as closed would leave the body to be
+ * emitted as prose, which hands the model the script it was meant to be spared.
  */
 function removeElements(source: string): string {
 	const parts: string[] = []
@@ -554,10 +560,20 @@ function removeElements(source: string): string {
 			continue
 		}
 		const end = scanTagEnd(source, head.nameEnd)
-		// `<svg/>` has no content to remove, and searching for a close it will never
-		// have would discard the rest of the document.
-		if (source.charCodeAt(end - 1) === 0x3E && source.charCodeAt(end - 2) === 0x2F) {
-			i = lt + 1
+		// An unterminated tag runs to the end of input, and everything inside it is
+		// attribute text rather than content. Dropping the remainder matches how a
+		// browser reads the same bytes, and ends the walk rather than rescanning it.
+		if (source.charCodeAt(end - 1) !== 0x3E) {
+			parts.push(source.slice(kept, lt))
+			kept = source.length
+			break
+		}
+		if (
+			source.charCodeAt(end - 2) === 0x2F && !RAW_TEXT_ELEMENTS.has(head.name)
+		) {
+			// `<svg/>` has no content to remove, and searching for a close it will
+			// never have would discard the rest of the document.
+			i = end
 			continue
 		}
 		const span = scanElement(source, head.name, end)

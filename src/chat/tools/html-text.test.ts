@@ -430,3 +430,52 @@ Deno.test("decoded entities are never re-parsed as markup", () => {
 	)
 	assertEquals(page.text, "<script>alert(1)</script>")
 })
+
+// A page of unterminated dropped elements costs one scan of the document, not
+// one per tag. Rescanning per tag is quadratic, and on a single-threaded runtime
+// a few hundred kilobytes of this shape stops answering every other request —
+// the page need only appear in a search result to be reachable.
+Deno.test("unterminated dropped elements cost a single pass", () => {
+	const html = "<svg ".repeat(1024 * 1024 / 5) + "/>"
+	const started = performance.now()
+	const page = extractReadableText(html, 20_000)
+	const elapsed = performance.now() - started
+	// Two orders of magnitude of headroom over the measured cost, so this fails on
+	// a return to quadratic behaviour rather than on a slow machine.
+	assert(elapsed < 5_000, `extraction took ${Math.round(elapsed)}ms`)
+	// A tag that never closes swallows the document as attribute text, which is
+	// how a browser reads the same bytes.
+	assertEquals(page.text, "")
+})
+
+Deno.test("many self-closing dropped elements stay linear", () => {
+	const started = performance.now()
+	extractReadableText("<nav/>".repeat(1024 * 1024 / 6), 20_000)
+	const elapsed = performance.now() - started
+	assert(elapsed < 5_000, `extraction took ${Math.round(elapsed)}ms`)
+})
+
+// Browsers do not honour `/>` on a raw-text element: `<script/>` opens a script
+// rather than standing alone. Reading it as closed leaves the body to be emitted
+// as prose, so the model is handed the script the drop list exists to remove.
+// XHTML makes this the idiomatic spelling, and that type is served as text.
+Deno.test("a self-closed raw-text element does not leak its body", () => {
+	for (
+		const [markup, name] of [
+			["<p>a</p><script/>alert(1)</script><p>b</p>", "alert(1)"],
+			["<p>a</p><style/>body{color:red}</style><p>b</p>", "body{color:red}"],
+			["<p>a</p><noscript/>enable js</noscript><p>b</p>", "enable js"],
+		] as const
+	) {
+		const page = extractReadableText(markup, 500)
+		assertEquals(page.text, "a\nb")
+		assert(!page.text.includes(name), `${name} survived`)
+	}
+})
+
+// A void-shaped foreign element genuinely stands alone, so what follows it is
+// ordinary content and must survive.
+Deno.test("a self-closed foreign element keeps what follows it", () => {
+	assertEquals(extractReadableText("<p>a</p><svg/><p>b</p>", 500).text, "a\nb")
+	assertEquals(extractReadableText("<p>a</p><iframe/><p>b</p>", 500).text, "a\nb")
+})

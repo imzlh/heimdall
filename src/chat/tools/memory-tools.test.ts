@@ -1,5 +1,11 @@
 import { assert, assertEquals, assertStringIncludes } from "@std/assert"
-import { forgetTool, formatMemoryForPrompt, rememberTool } from "./memory-tools.ts"
+import {
+	createMemoryNoteView,
+	createMemoryTools,
+	forgetTool,
+	formatMemoryForPrompt,
+	rememberTool,
+} from "./memory-tools.ts"
 import { MAX_MEMORY_NOTES, MemoryFullError, type MemoryNote } from "../../store/memory.ts"
 import type { ToolCall } from "./registry.ts"
 
@@ -267,4 +273,111 @@ Deno.test("formatMemoryForPrompt: a note that sanitizes to nothing is dropped", 
 Deno.test("formatMemoryForPrompt: notes are bounded by the store's char cap", () => {
 	const text = formatMemoryForPrompt([note({ id: "id-a", content: "x".repeat(4_000) })], Date.now())
 	assert(text.length < 1_500)
+})
+
+// ---------------------------------------------------------------------------
+// forget stays available once a note is written mid-run
+// ---------------------------------------------------------------------------
+
+Deno.test("createMemoryTools: forget appears after remember writes the first note", async () => {
+	const [remember, forget] = createMemoryTools({
+		enabled: true,
+		// The run started with an empty store, so the model was shown no ids.
+		hasNotes: () => false,
+		deps: { add: (content) => Promise.resolve(note({ id: "fresh-1", content })) },
+	})
+
+	assertEquals(forget.schema(), undefined)
+
+	const saved = await run(remember, { content: "prefers metric units" })
+	assertEquals(saved.id, "fresh-1")
+
+	// The model has just been handed an id. Without forget it has no tool to use
+	// it with for the remainder of the reply.
+	assertEquals(forget.schema()?.function.name, "forget")
+})
+
+Deno.test("createMemoryTools: a run that starts with notes offers forget immediately", () => {
+	const [, forget] = createMemoryTools({ enabled: true, hasNotes: () => true })
+	assertEquals(forget.schema()?.function.name, "forget")
+})
+
+Deno.test("createMemoryTools: a failed remember does not conjure forget", async () => {
+	const [remember, forget] = createMemoryTools({
+		enabled: true,
+		hasNotes: () => false,
+		deps: { add: () => Promise.reject(new MemoryFullError(0, MAX_MEMORY_NOTES)) },
+	})
+
+	assertEquals((await run(remember, { content: "something" })).ok, false)
+	// Nothing was stored, so there is still no id the model could name.
+	assertEquals(forget.schema(), undefined)
+})
+
+Deno.test("createMemoryTools: both tools stay withdrawn when memory is disabled", async () => {
+	const [remember, forget] = createMemoryTools({
+		enabled: false,
+		hasNotes: () => true,
+		deps: { add: (content) => Promise.resolve(note({ content })) },
+	})
+	assertEquals(remember.schema(), undefined)
+	assertEquals(forget.schema(), undefined)
+
+	// Even a write cannot surface a tool the operator turned off.
+	await run(remember, { content: "prefers metric units" })
+	assertEquals(forget.schema(), undefined)
+})
+
+Deno.test("a view passed to both tools separately behaves as one shared view", async () => {
+	// The equivalent wiring for a caller that builds the tools itself rather than
+	// through createMemoryTools.
+	const notes = createMemoryNoteView(() => false)
+	const remember = rememberTool({
+		enabled: true,
+		notes,
+		deps: { add: (content) => Promise.resolve(note({ id: "shared-1", content })) },
+	})
+	const forget = forgetTool({ enabled: true, notes })
+
+	assertEquals(forget.schema(), undefined)
+	await run(remember, { content: "works in Berlin" })
+	assertEquals(forget.schema()?.function.name, "forget")
+})
+
+Deno.test("createMemoryNoteView: reflects a store that gained notes outside this run", () => {
+	// Notes are global, so the seed is re-read rather than latched at construction.
+	let stored = 0
+	const view = createMemoryNoteView(() => stored > 0)
+	assertEquals(view.hasAny(), false)
+	stored = 1
+	assertEquals(view.hasAny(), true)
+})
+
+Deno.test("createMemoryNoteView: a written note outlives the seed going false", () => {
+	// A concurrent clear must not withdraw the tool that acts on an id the model is
+	// still holding; forget answers an unrecognized id by naming the real ones.
+	let stored = true
+	const view = createMemoryNoteView(() => stored)
+	view.noteAdded()
+	stored = false
+	assertEquals(view.hasAny(), true)
+})
+
+Deno.test("forget keeps working from a snapshot when no view is shared", async () => {
+	// The compatible shape: hasNotes alone still decides, so an existing caller
+	// keeps the behaviour it had.
+	const removed: string[] = []
+	const tool = forgetTool({
+		enabled: true,
+		hasNotes: () => true,
+		deps: {
+			remove: (id) => {
+				removed.push(id)
+				return Promise.resolve(true)
+			},
+		},
+	})
+	assertEquals(tool.schema()?.function.name, "forget")
+	assertEquals((await run(tool, { id: "note-1" })).ok, true)
+	assertEquals(removed, ["note-1"])
 })

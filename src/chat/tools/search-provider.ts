@@ -31,9 +31,10 @@
  * safe framing depends on where the caller is putting it — a tool-result JSON
  * envelope, a prompt section, a transcript rendered to a browser — and a wrapper
  * chosen here would be the wrong one for at least one of those. What this module
- * does guarantee is bounds and provenance: every field is length-capped, every
- * URL is a `http:`/`https:` address on a publicly routable host, and `provider`
- * says which backend the text came from.
+ * does guarantee is bounds and provenance: every field is length-capped —
+ * including the URL, which is otherwise the one row field with no ceiling of its
+ * own — every URL is a `http:`/`https:` address on a publicly routable host, and
+ * `provider` says which backend the text came from.
  *
  * URL filtering is the one place a bad row is dropped rather than reported. A
  * result list is not worth discarding because one row was unusable, but a
@@ -108,6 +109,28 @@ const MAX_RESULT_SNIPPET_CHARS = 1_000
 
 /** Cap on Tavily's direct answer, which is prose and can run long. */
 const MAX_ANSWER_CHARS = 2_000
+
+/**
+ * Longest result URL surfaced to a caller.
+ *
+ * Without this the only bound on a URL is the response byte ceiling, so one row
+ * could carry a half-megabyte string — and a result URL is not paid for once. It
+ * travels into the model's context with the search results and is resent with the
+ * whole transcript on every later round of the same reply, which is exactly the
+ * cost `MAX_RESULT_TITLE_CHARS` and `MAX_RESULT_SNIPPET_CHARS` exist to bound.
+ *
+ * An over-long row is dropped rather than truncated. A cut URL is not a shorter
+ * version of the same address, it is a different address that may well still
+ * resolve, and offering a model something it can act on that points somewhere
+ * nobody chose is worse than offering it nothing. This must not exceed the
+ * ceiling the fetch tool accepts — `MAX_FETCH_URL_CHARS` in
+ * `src/config/constants.ts`, currently 2048 — because a URL past that point
+ * cannot be fetched at all, so surfacing it only offers the model a dead end. It
+ * is deliberately a local constant rather than an import: the fetch tool's limit
+ * is a fact about a different module, and this one must stay bounded even if that
+ * module raises its own.
+ */
+const MAX_RESULT_URL_CHARS = 2_048
 
 /** Bound on a Tavily JSON response. A search result set is small; this is slack. */
 const MAX_TAVILY_RESPONSE_BYTES = 512 * 1024
@@ -403,9 +426,14 @@ async function request(url: string, init: RequestInit, deps: SearchDeps): Promis
 /**
  * The URL gate every returned row passes.
  *
- * Scheme, embedded credentials and hostname class are all checked here rather
- * than trusting the backend. A row is a string a page author chose, and the
- * caller's next move may be to fetch it.
+ * Scheme, embedded credentials, hostname class and length are all checked here
+ * rather than trusting the backend. A row is a string a page author chose, and
+ * the caller's next move may be to fetch it.
+ *
+ * Length is measured on the parsed `href` rather than on the input, because
+ * parsing is what decides the string a caller actually receives: percent-encoding
+ * an unescaped character makes the normalised form longer than what the backend
+ * sent, so bounding the input would not bound what reaches the model.
  */
 function safeResultUrl(raw: unknown): URL | undefined {
 	if (typeof raw !== "string" || !raw) return undefined
@@ -419,6 +447,7 @@ function safeResultUrl(raw: unknown): URL | undefined {
 	// Userinfo in a result URL is never legitimate here, and a fetcher handed one
 	// sends the credential to whatever host follows the `@`.
 	if (url.username || url.password) return undefined
+	if (url.href.length > MAX_RESULT_URL_CHARS) return undefined
 	return isPubliclyRoutableHostname(url.hostname) ? url : undefined
 }
 
@@ -810,6 +839,13 @@ function isTrackingRedirector(url: URL): boolean {
 /**
  * Turn a scraped `href` into a usable absolute URL, or nothing.
  *
+ * The shared gate does the general work, so a scraped row is held to exactly the
+ * same scheme, credential, host-class and length rules as an API row. Sharing it
+ * here rather than only at the caller is what makes `parseBingResults` safe to
+ * call on its own: it is exported, and a gate that lived only in `searchBing`
+ * would leave a future caller of the parser handing a model a private address
+ * that its own page fetcher would then be asked for.
+ *
  * A relative href is dropped rather than resolved. The only relative hrefs Bing
  * emits in this position are its own redirectors and in-page anchors, neither of
  * which is a search result, and resolving them would put a `bing.com` link in
@@ -817,15 +853,9 @@ function isTrackingRedirector(url: URL): boolean {
  */
 function scrapedResultUrl(href: string): URL | undefined {
 	if (!href) return undefined
-	let url: URL
-	try {
-		url = new URL(href)
-	} catch {
-		return undefined
-	}
-	if (url.protocol !== "https:" && url.protocol !== "http:") return undefined
-	if (isTrackingRedirector(url)) return undefined
-	return url
+	const url = safeResultUrl(href)
+	if (!url) return undefined
+	return isTrackingRedirector(url) ? undefined : url
 }
 
 function readSnippet(block: string, from: number): string {
@@ -880,6 +910,12 @@ function parseResultBlock(block: string): SearchResult | undefined {
  * `MAX_BING_TAG_CHARS`, and block work at `MAX_BING_RESULT_BLOCKS` and
  * `MAX_BING_RESULT_BLOCK_CHARS`, so a hostile multi-megabyte page cannot turn one
  * tool call into unbounded CPU.
+ *
+ * Every row returned has already passed the same URL gate an API row passes, so
+ * this is safe to call directly and not only through `searchBing`. The rows are
+ * still deduplicated and counted down to `maxResults` by `finalizeResults`, which
+ * re-runs that gate; a caller that skips it gets safe URLs but not a canonical
+ * list.
  */
 export function parseBingResults(html: string, maxResults: number): SearchResult[] {
 	if (typeof html !== "string" || html.length === 0) return []

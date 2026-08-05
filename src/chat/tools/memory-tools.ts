@@ -44,25 +44,72 @@ import {
 /** Bound on a tool error string, matching the orchestrator's own ceiling. */
 const MAX_TOOL_ERROR_CHARS = 200
 
+/**
+ * Whether a note exists, shared by `remember` and `forget` for one run.
+ *
+ * `forget` is offered on the strength of this, and a run's starting snapshot goes
+ * stale the moment `remember` writes: a model that saves its first note in round
+ * one is handed that note's id and, without something both tools can see, has no
+ * tool left to use it with for the rest of the reply. The tools therefore read a
+ * view rather than a value, and the write path updates it.
+ */
+export interface MemoryNoteView {
+	/** True if a note existed when the run began, or one has been written since. */
+	hasAny(): boolean
+	/** Called after a note is committed, so `forget` appears from the next round. */
+	noteAdded(): void
+}
+
+/**
+ * Build a view seeded from what the caller knows at the start of a run.
+ *
+ * A note removed mid-run does not withdraw `forget` again, matching what the
+ * store can promise: notes are global, so another run may hold one, and `forget`
+ * answers an id it does not recognize by naming the ids that do exist. Offering
+ * it once more is cheap; withdrawing the tool that makes room is not.
+ */
+export function createMemoryNoteView(hasNotes: () => boolean = () => false): MemoryNoteView {
+	let added = false
+	return {
+		hasAny: () => added || hasNotes(),
+		noteAdded: () => {
+			added = true
+		},
+	}
+}
+
 /** Everything the memory tools need from their surroundings. */
 export interface MemoryToolOptions {
 	enabled: boolean
 	/**
-	 * Whether any note exists, for deciding whether `forget` is offered.
+	 * Whether any note existed when this run started.
 	 *
 	 * Synchronous because `schema()` is, and the caller already knows: it has just
 	 * rendered the notes into the system prompt for this round. Defaults to false,
 	 * which withdraws `forget`, and that is the right default rather than a
 	 * cautious one — a caller that did not render the notes has shown the model no
 	 * ids, so the only id it could pass is one it invented.
+	 *
+	 * Seeds `notes` when that is not supplied. Pass a shared `notes` view, or use
+	 * `createMemoryTools`, for `forget` to also see notes written mid-run.
 	 */
 	hasNotes?: () => boolean
+	/**
+	 * The view both tools share. Supply the same one to `remember` and `forget`, or
+	 * let `createMemoryTools` do it.
+	 */
+	notes?: MemoryNoteView
 	/** Injected for tests; defaults to the real store functions. */
 	deps?: {
 		list?: () => Promise<MemoryNote[]>
 		add?: (content: string) => Promise<MemoryNote>
 		remove?: (id: string) => Promise<boolean>
 	}
+}
+
+/** The view named in the options, or one seeded from `hasNotes`. */
+function viewFor(options: MemoryToolOptions): MemoryNoteView {
+	return options.notes ?? createMemoryNoteView(options.hasNotes ?? (() => false))
 }
 
 /** What `remember` tells the model about when to write a note. */
@@ -93,6 +140,7 @@ const FORGET_DESCRIPTION =
  */
 export function rememberTool(options: MemoryToolOptions): ChatTool {
 	const add = options.deps?.add ?? addMemoryNote
+	const notes = viewFor(options)
 	return {
 		name: "remember",
 		schema: (): ToolSchema | undefined => {
@@ -134,6 +182,15 @@ export function rememberTool(options: MemoryToolOptions): ChatTool {
 			}
 			try {
 				const note = await add(content)
+				// `forget` is offered from the next round on the strength of this, so a
+				// note saved mid-reply can still be corrected within that same reply.
+				//
+				// What the model can and cannot see, precisely: it has this id, and it
+				// has whatever the notes section of the system prompt held when the run
+				// began. That section is built once per run and this note is not in it,
+				// so the note is not visible to the model as a listed note — only as the
+				// id returned here. That is enough for `forget`, which takes an id.
+				notes.noteAdded()
 				// The id comes back so the model can name this note to `forget` later
 				// in the same reply, without waiting to be shown the list again.
 				return { kind: "result", result: toolSuccess({ id: note.id, content: note.content }) }
@@ -178,17 +235,20 @@ async function knownIds(list: () => Promise<MemoryNote[]>): Promise<string> {
 /**
  * Delete a note by id.
  *
- * Offered only when at least one note exists. Describing the ability to forget
- * something when there is nothing to forget invites a call with an invented id.
+ * Offered only when at least one note exists — counting notes written earlier in
+ * this same run. Describing the ability to forget something when there is nothing
+ * to forget invites a call with an invented id; withdrawing it when the model has
+ * just been handed a real id strands the model with an id and no tool.
  */
 export function forgetTool(options: MemoryToolOptions): ChatTool {
 	const remove = options.deps?.remove ?? deleteMemoryNote
 	const list = options.deps?.list ?? listMemoryNotes
+	const notes = viewFor(options)
 	return {
 		name: "forget",
 		schema: (): ToolSchema | undefined => {
 			if (!options.enabled) return undefined
-			if (!(options.hasNotes?.() ?? false)) return undefined
+			if (!notes.hasAny()) return undefined
 			return {
 				type: "function",
 				function: {
@@ -252,6 +312,19 @@ export function forgetTool(options: MemoryToolOptions): ChatTool {
 			}
 		},
 	}
+}
+
+/**
+ * Both memory tools, sharing one view of whether a note exists.
+ *
+ * The preferred way to build them. Constructing them separately leaves each with
+ * its own view unless the caller threads `notes` through by hand, and the failure
+ * that causes is quiet: everything works until a model saves its first note
+ * mid-reply and finds `forget` missing for the rest of it.
+ */
+export function createMemoryTools(options: MemoryToolOptions): ChatTool[] {
+	const shared = { ...options, notes: viewFor(options) }
+	return [rememberTool(shared), forgetTool(shared)]
 }
 
 /**

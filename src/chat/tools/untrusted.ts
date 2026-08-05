@@ -79,6 +79,20 @@ function stripControls(text: string): string {
 }
 
 /**
+ * Neutralise third-party text that will sit outside a fenced block.
+ *
+ * A page's title, or a provider's synthesised answer, is a single scalar that
+ * reads naturally as a field rather than as a quoted passage. Fencing one would
+ * bury it, but handing it over untouched is worse: it is written by whoever
+ * controls the page, and a title reproducing the fence gives every block after it
+ * an unpaired delimiter to be confused with. Newlines collapse so a scalar cannot
+ * become several lines and appear to introduce structure of its own.
+ */
+export function defuseUntrustedField(text: string): string {
+	return defuseFraming(text).replaceAll("\n", " ").replace(/\s+/g, " ").trim()
+}
+
+/**
  * Wrap third-party text for a model to read.
  *
  * `label` names the origin — a URL, or a description of where it came from — so
@@ -86,10 +100,9 @@ function stripControls(text: string): string {
  * consulted.
  */
 export function wrapUntrusted(label: string, body: string): string {
-	const safeLabel = defuseFraming(label).replaceAll("\n", " ").trim()
 	return [
 		UNTRUSTED_PREAMBLE,
-		`Source: ${safeLabel}`,
+		`Source: ${defuseUntrustedField(label)}`,
 		UNTRUSTED_FENCE,
 		defuseFraming(body).trim(),
 		UNTRUSTED_FENCE,

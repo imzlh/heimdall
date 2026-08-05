@@ -231,6 +231,29 @@ export const MAX_ASK_USER_OPTIONS = 4
 export const MAX_ASK_USER_ANSWER_CHARS = 2_000
 /** Bound for one question's `id`, which is generated but arrives back from a client. */
 export const MAX_ASK_USER_QUESTION_ID_CHARS = 80
+
+/**
+ * Bounds on what the web tools may put into a completion request.
+ *
+ * These are context-window economics rather than safety limits. Text a tool
+ * returns is resent in full on every later round of the same reply, so a page
+ * admitted once is paid for repeatedly: three rounds after a generous fetch, the
+ * conversation the reader actually wants answered is competing with navigation
+ * boilerplate for the same window, and on a metered upstream the operator is
+ * billed for it each time.
+ *
+ * `MAX_TOOL_TEXT_CHARS` is sized so a substantial article survives largely
+ * intact while a documentation index does not crowd out the conversation. A
+ * truncated page is reported as truncated, so a model that needs the rest can
+ * say so rather than silently summarising a fragment.
+ */
+export const MAX_TOOL_TEXT_CHARS = 20_000
+/** A search query is sent verbatim; models will otherwise paste a document. */
+export const MAX_SEARCH_QUERY_CHARS = 400
+/** Results per search. Enough to choose between sources, few enough to read. */
+export const MAX_WEB_SEARCH_RESULTS = 5
+/** A URL long enough for any real address, short enough not to be a payload. */
+export const MAX_FETCH_URL_CHARS = 2_048
 /** Maximum body accepted from compact probe/plugin HTTP calls. */
 export const MAX_COMPACT_RESPONSE_BYTES = 2 * 1024 * 1024
 /** Upper bound for a plugin-provided model discovery hook. */

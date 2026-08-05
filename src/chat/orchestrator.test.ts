@@ -5773,3 +5773,127 @@ Deno.test({
 		}
 	},
 })
+
+// The model may ask a question and request paid work in the same round. It has
+// not heard the answer yet, so paying first spends the run's single edit budget
+// on a picture the reply then abandons unanswered.
+Deno.test({
+	name: "a question asked alongside a generation pauses before anything is paid for",
+	permissions: { env: true, ffi: true, read: true, write: true },
+	fn: async () => {
+		const { getChatConversationDetail } = await import("../store/chat.ts")
+		const { dir, kv } = await freshStore()
+		try {
+			let generations = 0
+			const events: ChatServerEvent[] = []
+			const orchestrator = untitledOrchestrator((inbound) => {
+				if (inbound.endpoint === "openai.images") {
+					generations++
+					return Promise.resolve(imageGenerationResponse())
+				}
+				// The image call is emitted first, so ordering by arrival would draw.
+				return Promise.resolve(sseFrames([
+					...toolCallFrames("a lighthouse", "call_draw", 0),
+					{
+						choices: [{
+							delta: {
+								tool_calls: [{
+									index: 1,
+									id: "call_ask",
+									type: "function",
+									function: {
+										name: "ask_user",
+										arguments: JSON.stringify({
+											questions: [{
+												header: "风格",
+												question: "要写实还是插画？",
+												options: [
+													{ label: "写实", description: "" },
+													{ label: "插画", description: "" },
+												],
+											}],
+										}),
+									},
+								}],
+							},
+						}],
+					},
+					{ choices: [{ delta: {}, finish_reason: "tool_calls" }] },
+				]))
+			}, { imageModels: () => Promise.resolve(["img-m"]) })
+
+			await orchestrator.send({ model: "m", text: "画一座灯塔" }, (event) => {
+				events.push(event)
+			})
+
+			assertEquals(generations, 0)
+			assertEquals(eventsOfType(events, "asset").length, 0)
+			const conversationId = eventsOfType(events, "conversation")[0]?.conversation.id
+			assertExists(conversationId)
+			const assistant = getChatConversationDetail(conversationId)?.messages[1]
+			const pending = assistant?.content.find((part) =>
+				part.type === "ask_user" && part.status === "pending"
+			)
+			assertExists(pending)
+			assertEquals(
+				assistant?.content.some((part) => part.type === "image_generation"),
+				false,
+			)
+		} finally {
+			await cleanupStore(dir, kv)
+		}
+	},
+})
+
+// A fabricated tool name executes nothing and does not derail the reply. The
+// registry answers such a call with a failure if one ever reaches dispatch, but
+// the round filters unoffered names out first, so nothing is sent upstream for
+// it either — the run simply finishes in prose.
+Deno.test({
+	name: "a call naming a tool that was never offered executes nothing",
+	permissions: { env: true, ffi: true, read: true, write: true },
+	fn: async () => {
+		const { dir, kv } = await freshStore()
+		try {
+			let generations = 0
+			const toolReplies: string[] = []
+			const orchestrator = untitledOrchestrator((inbound) => {
+				if (inbound.endpoint === "openai.images") {
+					generations++
+					return Promise.resolve(imageGenerationResponse())
+				}
+				const body = bodyJson(inbound)
+				const messages = (body.messages ?? []) as Array<{ role?: string; content?: unknown }>
+				for (const message of messages) {
+					if (message.role === "tool" && typeof message.content === "string") {
+						toolReplies.push(message.content)
+					}
+				}
+				if (!("tools" in body)) return Promise.resolve(sseResponse(["done."]))
+				if (toolReplies.length > 0) return Promise.resolve(sseResponse(["understood."]))
+				return Promise.resolve(sseFrames([
+					{
+						choices: [{
+							delta: {
+								tool_calls: [{
+									index: 0,
+									id: "call_x",
+									type: "function",
+									function: { name: "delete_everything", arguments: "{}" },
+								}],
+							},
+						}],
+					},
+					{ choices: [{ delta: {}, finish_reason: "tool_calls" }] },
+				]))
+			}, { imageModels: () => Promise.resolve(["img-m"]) })
+
+			await orchestrator.send({ model: "m", text: "hi" }, () => {})
+
+			assertEquals(generations, 0)
+			assertEquals(toolReplies, [])
+		} finally {
+			await cleanupStore(dir, kv)
+		}
+	},
+})

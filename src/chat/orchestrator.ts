@@ -61,6 +61,7 @@ import {
 } from "../core/models/discovery.ts"
 import { getSettings } from "../store/settings.ts"
 import { boundText, log } from "../util/log.ts"
+import { type ChatTool, offerTools, toolFailure, type ToolSchema } from "./tools/registry.ts"
 
 export interface SendChatInput {
 	conversationId?: string
@@ -1251,7 +1252,7 @@ async function chatFailureMessage(res: Response): Promise<string> {
 const GENERATE_IMAGE_TOOL = "generate_image"
 const ASK_USER_TOOL = "ask_user"
 
-function askUserTool() {
+function askUserTool(): ToolSchema {
 	return {
 		type: "function" as const,
 		function: {
@@ -1447,7 +1448,7 @@ function parseAskUserQuestions(raw: string): ChatAskUserQuestion[] | null {
  * and describing a capability the run cannot deliver is how a model ends up
  * promising to edit a photo nobody uploaded.
  */
-function imageToolFor(sources: ImageSource[]) {
+function imageToolFor(sources: ImageSource[]): ToolSchema {
 	const editable = sources.length > 0
 	const properties: Record<string, unknown> = {
 		prompt: {
@@ -1627,14 +1628,13 @@ interface CompletionRound {
 async function requestCompletionRound(
 	ctx: TextRunContext,
 	messages: OAIMessage[],
-	sources: ImageSource[],
-	offerTools: boolean,
-	offerImageTool: boolean,
+	toolSchemas: ToolSchema[],
 	allowToolRetry: boolean,
 	onDelta: (delta: string, fullSoFar: string) => void | Promise<void>,
 	onReasoning: (delta: string, fullSoFar: string) => void | Promise<void>,
 ): Promise<CompletionRound> {
 	const path = "/api/chat/message"
+	const offerTools = toolSchemas.length > 0
 	const send = async (withTools: boolean): Promise<{ res: Response; started: number }> => {
 		const started = Date.now()
 		const resultRecorded = { value: false }
@@ -1647,9 +1647,7 @@ async function requestCompletionRound(
 				stream: true,
 				max_tokens: MAX_COMPLETION_TOKENS,
 				reasoning_effort: ctx.reasoningEffort,
-				...(withTools
-					? { tools: [askUserTool(), ...(offerImageTool ? [imageToolFor(sources)] : [])] }
-					: {}),
+				...(withTools ? { tools: toolSchemas } : {}),
 			}),
 			chatStatsHooks(ctx.model, path, started, resultRecorded),
 			{ signal: ctx.options.signal },
@@ -1944,8 +1942,7 @@ async function runTextCompletion(ctx: TextRunContext): Promise<ChatMessage> {
 
 	// A model that cannot be served an image, or that has already refused a
 	// request carrying `tools`, is never offered one.
-	let offerTools = !ctx.toolRejecting.has(ctx.model)
-	let offerImageTool = Boolean(ctx.imageModel)
+	let toolsAllowed = !ctx.toolRejecting.has(ctx.model)
 	// Only the first request of a run may fall back: a later 4xx is about this
 	// conversation's content, and retrying it without tools would drop the
 	// transcript the model is mid-way through using.
@@ -1954,16 +1951,147 @@ async function runTextCompletion(ctx: TextRunContext): Promise<ChatMessage> {
 	let editsRemaining = MAX_PAID_IMAGE_EDITS_PER_RUN
 	/** Set once a generation succeeds, which is when invented image markup starts. */
 	let generatedAny = false
+	/** Which round is running, for the ids the page matches placeholders on. */
+	let round = 0
+	/** Calls dispatched this round, for those same ids. */
+	let dispatched = 0
+	/**
+	 * Images produced this round, promoted into `sources` once the round is over.
+	 *
+	 * Held back deliberately: an image drawn by one call would shift the numbering
+	 * a later call in the same round is resolved against, which silently redirects
+	 * an edit onto a picture the model never named.
+	 */
+	let produced: ImageSource[] = []
+	/** The numbering this round's schema showed the model. */
+	let offeredSources: ImageSource[] = []
 
-	for (let round = 0;; round++) {
+	const imageTool: ChatTool = {
+		name: GENERATE_IMAGE_TOOL,
+		schema: () => {
+			if (!ctx.imageModel || imagesRemaining <= 0) return undefined
+			// Captured once per round, and the same list every call this round is
+			// resolved against.
+			offeredSources = editsRemaining > 0 ? sources.slice() : []
+			return imageToolFor(offeredSources)
+		},
+		execute: async (call) => {
+			// This id belongs to our rendered placeholder, not to the provider's
+			// transcript. Providers may omit or repeat tool-call ids; neither should
+			// make one completed image replace a different placeholder in the UI.
+			const generationId = `image_${round}_${dispatched}`
+			let placeholderAt = -1
+			const { result, asset, error, editing } = await executeImageTool(
+				ctx,
+				call,
+				offeredSources,
+				imagesRemaining,
+				editsRemaining,
+				generationId,
+				async (prompt, isEdit) => {
+					placeholderAt = completed.length
+					completed.push({
+						type: "image_generation",
+						generationId,
+						// Bounded to the same ceiling a stored asset's prompt gets. A
+						// failed generation keeps this part durably and every later request
+						// replays its prompt, so an unbounded one would be persisted once
+						// and then resent on every subsequent turn.
+						prompt: boundText(prompt, MAX_ASSET_PROMPT_CHARS),
+						status: "generating",
+						...(isEdit ? { editing: true } : {}),
+					})
+					const snapshot = persist("streaming")
+					if (snapshot) await ctx.emit({ type: "message", message: snapshot })
+				},
+				// Charged per request actually issued, not per tool call. One call can
+				// send a second request when the first is refused for its shape, so
+				// counting calls let a run exceed the cap it appears to enforce: the
+				// budget read 4 while up to 8 requests reached a paid provider. Counted
+				// here, immediately before each request, so the number the cap sees is
+				// the number the provider could bill for.
+				(isEdit) => {
+					imagesRemaining--
+					if (isEdit) editsRemaining--
+				},
+			)
+			if (asset) {
+				generatedAny = true
+				if (placeholderAt >= 0) {
+					completed.splice(placeholderAt, 1, assetPart(asset, editing))
+				} else completed.push(assetPart(asset, editing))
+				if (asset.size <= MAX_IMAGE_EDIT_SOURCE_BYTES) {
+					produced.push({
+						assetId: asset.id,
+						label: asset.prompt
+							? `你刚刚生成的图片，提示词：${
+								sanitizeSourceLabel(boundText(asset.prompt, MAX_SOURCE_LABEL_CHARS))
+							}`
+							: "你刚刚生成的图片",
+					})
+				}
+				// Durable before the next round begins: a failure mid-loop must not
+				// lose an image whose asset row already exists.
+				persist("streaming")
+			} else if (placeholderAt >= 0) {
+				const pending = completed[placeholderAt]
+				if (pending?.type === "image_generation") {
+					completed[placeholderAt] = {
+						...pending,
+						status: "failed",
+						message: error || "图片生成失败",
+					}
+					const snapshot = persist("streaming")
+					if (snapshot) await ctx.emit({ type: "message", message: snapshot })
+				}
+			}
+			return { kind: "result", result }
+		},
+	}
+
+	const askTool: ChatTool = {
+		name: ASK_USER_TOOL,
+		interrupts: true,
+		schema: () => askUserTool(),
+		execute: (call) => {
+			const questions = parseAskUserQuestions(call.arguments)
+			// A malformed question set is reported rather than paused on. Pausing on
+			// nothing would leave the reader a reply that can never be resumed,
+			// because there is no question for them to answer.
+			if (!questions) {
+				return Promise.resolve({
+					kind: "result",
+					result: toolFailure(
+						"questions were not valid; check the count, headers and option shape",
+						MAX_TOOL_ERROR_CHARS,
+					),
+				})
+			}
+			const requestId = `ask_${crypto.randomUUID()}`
+			completed.push({
+				type: "ask_user",
+				requestId,
+				toolCallId: `call_${requestId}`,
+				questions,
+				status: "pending",
+			})
+			return Promise.resolve({ kind: "interrupt" })
+		},
+	}
+
+	// Order is the order the model reads them in.
+	const tools: ChatTool[] = [askTool, imageTool]
+
+	for (;; round++) {
 		roundText = ""
 		roundReasoning = ""
+		dispatched = 0
+		produced = []
+		const offer = toolsAllowed ? offerTools(tools) : undefined
 		const completion = await requestCompletionRound(
 			ctx,
 			messages,
-			editsRemaining > 0 ? sources : [],
-			offerTools,
-			offerImageTool,
+			offer?.schemas ?? [],
 			allowToolRetry,
 			async (delta, fullSoFar) => {
 				roundText = fullSoFar
@@ -2024,27 +2152,9 @@ async function runTextCompletion(ctx: TextRunContext): Promise<ChatMessage> {
 		// Tool calls returned when the tool was not offered are ignored rather than
 		// executed: honouring them would reopen the loop the caps just closed, so
 		// the run would have no bound at all.
-		if (!offerTools || completion.toolCalls.length === 0) break
-		const acceptedCalls = completion.toolCalls.filter((call) =>
-			call.name === ASK_USER_TOOL || (offerImageTool && call.name === GENERATE_IMAGE_TOOL)
-		)
+		if (!offer || completion.toolCalls.length === 0) break
+		const acceptedCalls = completion.toolCalls.filter((call) => offer.has(call.name))
 		if (acceptedCalls.length === 0) break
-
-		const askCall = acceptedCalls.find((call) => call.name === ASK_USER_TOOL)
-		if (askCall) {
-			const questions = parseAskUserQuestions(askCall.arguments)
-			if (questions) {
-				const requestId = `ask_${crypto.randomUUID()}`
-				completed.push({
-					type: "ask_user",
-					requestId,
-					toolCallId: `call_${requestId}`,
-					questions,
-					status: "pending",
-				})
-				return persist("complete")!
-			}
-		}
 
 		messages.push({
 			role: "assistant",
@@ -2058,90 +2168,29 @@ async function runTextCompletion(ctx: TextRunContext): Promise<ChatMessage> {
 				function: { name: call.name, arguments: call.arguments },
 			})),
 		})
-		// The numbering the model answered against is the one it was shown when this
-		// round's request was built. Taken once, before any call runs: an image
-		// produced by an earlier call in the same round would shift the list, and
-		// resolving a later call against the shifted list silently redirects the edit
-		// onto a picture the model never named. New images join `sources` only after
-		// the whole round is done, in time for the next round's description.
-		const offered = editsRemaining > 0 ? sources.slice() : []
-		const produced: ImageSource[] = []
-		for (const [index, call] of acceptedCalls.entries()) {
-			// This id belongs to our rendered placeholder, not to the provider's
-			// transcript. Providers may omit or repeat tool-call ids; neither should
-			// make one completed image replace a different placeholder in the UI.
-			const generationId = `image_${round}_${index}`
-			let placeholderAt = -1
-			const { result, asset, error, editing } = await executeImageTool(
-				ctx,
-				call,
-				offered,
-				imagesRemaining,
-				editsRemaining,
-				generationId,
-				async (prompt, editing) => {
-					placeholderAt = completed.length
-					completed.push({
-						type: "image_generation",
-						generationId,
-						// Bounded to the same ceiling a stored asset's prompt gets. A
-						// failed generation keeps this part durably and every later request
-						// replays its prompt, so an unbounded one would be persisted once
-						// and then resent on every subsequent turn.
-						prompt: boundText(prompt, MAX_ASSET_PROMPT_CHARS),
-						status: "generating",
-						...(editing ? { editing: true } : {}),
-					})
-					const snapshot = persist("streaming")
-					if (snapshot) await ctx.emit({ type: "message", message: snapshot })
-				},
-				// Charged per request actually issued, not per tool call. One call can
-				// send a second request when the first is refused for its shape, so
-				// counting calls let a run exceed the cap it appears to enforce: the
-				// budget read 4 while up to 8 requests reached a paid provider. Counted
-				// here, immediately before each request, so the number the cap sees is
-				// the number the provider could bill for.
-				(editing) => {
-					imagesRemaining--
-					if (editing) editsRemaining--
-				},
-			)
-			if (asset) {
-				generatedAny = true
-				if (placeholderAt >= 0) {
-					completed.splice(placeholderAt, 1, assetPart(asset, editing))
-				} else completed.push(assetPart(asset, editing))
-				if (asset.size <= MAX_IMAGE_EDIT_SOURCE_BYTES) {
-					produced.push({
-						assetId: asset.id,
-						label: asset.prompt
-							? `你刚刚生成的图片，提示词：${
-								sanitizeSourceLabel(boundText(asset.prompt, MAX_SOURCE_LABEL_CHARS))
-							}`
-							: "你刚刚生成的图片",
-					})
-				}
-				// Durable before the next round begins: a failure mid-loop must not
-				// lose an image whose asset row already exists.
-				persist("streaming")
-			} else if (placeholderAt >= 0) {
-				const pending = completed[placeholderAt]
-				if (pending?.type === "image_generation") {
-					completed[placeholderAt] = {
-						...pending,
-						status: "failed",
-						message: error || "图片生成失败",
-					}
-					const snapshot = persist("streaming")
-					if (snapshot) await ctx.emit({ type: "message", message: snapshot })
-				}
+		// Ids are assigned above against the model's own ordering, so the transcript
+		// keeps referring to the same calls whatever order they then run in.
+		const callIds = new Map(
+			acceptedCalls.map((call, index) => [call, call.id || `call_${round}_${index}`]),
+		)
+		let paused = false
+		for (const call of offer.order(acceptedCalls, (candidate) => candidate.name)) {
+			const outcome = await offer.dispatch(call)
+			dispatched++
+			if (outcome.kind === "interrupt") {
+				paused = true
+				break
 			}
 			messages.push({
 				role: "tool",
-				tool_call_id: call.id || `call_${round}_${index}`,
-				content: result,
+				tool_call_id: callIds.get(call)!,
+				content: outcome.result,
 			})
 		}
+		// The reply is now waiting on the reader. Whatever the interrupting tool
+		// recorded is the end of this run; the rest of the round is abandoned
+		// because its results would answer a question nobody has answered yet.
+		if (paused) return persist("complete")!
 
 		// Newest first, matching how the history walk orders them, so the next
 		// round's "1" is the image this round just produced. That is what lets "now
@@ -2175,11 +2224,11 @@ async function runTextCompletion(ctx: TextRunContext): Promise<ChatMessage> {
 			}
 		}
 
-		// Either cap withdraws the tool and lets the model finish in prose. Failing
-		// here instead would throw away an answer that is already part-written and
+		// The image budget withdraws its own tool through `schema`. The round cap
+		// withdraws every tool and lets the model finish in prose: failing here
+		// instead would throw away an answer that is already part-written and
 		// part-illustrated, which is a worse outcome than one fewer picture.
-		if (imagesRemaining <= 0) offerImageTool = false
-		if (round + 1 >= MAX_IMAGE_TOOL_ROUNDS) offerTools = false
+		if (round + 1 >= MAX_IMAGE_TOOL_ROUNDS) toolsAllowed = false
 	}
 
 	// A run that produced an image and no prose is a complete answer; requiring

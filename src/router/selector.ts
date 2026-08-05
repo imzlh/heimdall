@@ -3,7 +3,7 @@ import type { ChannelCapabilities } from "../types/capability.ts"
 import type { ChannelHealth } from "../types/stats.ts"
 import { ENDPOINT_PROTOCOL, type EndpointKind } from "../types/protocol.ts"
 import { ROUTE_SELECTION_TIMEOUT_MS } from "../config/constants.ts"
-import { otherProtocol, resolveRoute } from "../core/compat.ts"
+import { otherProtocol, protocolSupportsEndpoint, resolveRoute } from "../core/compat.ts"
 import {
 	getOrInitHealth,
 	listChannels,
@@ -198,6 +198,7 @@ function balanceSorted(sorted: Candidate[], cursor: number): Candidate[] {
 export async function selectCandidates(
 	inbound: EndpointKind,
 	model: string,
+	options: { imageOperation?: "generations" | "edits" } = {},
 ): Promise<Candidate[]> {
 	const { channels, capabilities: capsMap, health: healthMap } = await readRouteSnapshot()
 	const now = Date.now()
@@ -208,8 +209,20 @@ export async function selectCandidates(
 	// Cooling channels, kept aside in case nothing else can serve the request.
 	const cooling: Candidate[] = []
 	for (const channel of channels) {
+		const caps = capsMap.get(channel.id)
 		const seenProtocols = new Set<string>()
 		for (const protocol of protocolOrder) {
+			// Generation and editing share the public `openai.images` endpoint kind,
+			// but they are different upstream endpoints, and a channel may serve
+			// either one alone. Each operation is gated on its own capability bit: an
+			// edit routed through a generation-only channel (notably SenseNova)
+			// returns a successful, unrelated new picture instead of failing loudly,
+			// and a generation routed through an edit-only channel is a request the
+			// upstream has no endpoint for.
+			if (inbound === "openai.images") {
+				const needed = options.imageOperation === "edits" ? "imageEdits" : "images"
+				if (!protocolSupportsEndpoint(channel, protocol, needed, caps)) continue
+			}
 			// `resolveRoute` may fall through to the sibling when the preferred
 			// protocol cannot serve this endpoint. Filter that result here so the
 			// two passes produce at most one candidate for each actual protocol.
@@ -217,7 +230,7 @@ export async function selectCandidates(
 				channel,
 				inbound,
 				model,
-				capsMap.get(channel.id),
+				caps,
 				protocol,
 			)
 			if (

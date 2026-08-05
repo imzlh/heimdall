@@ -202,8 +202,24 @@ export function modelSupportsOutputModality(
 	modality: string,
 	caps: ChannelCapabilities | undefined,
 ): boolean {
-	return modelOutputModalitySupport(modalitySource(channel, protocol, caps), model, modality) !==
+	return channelModelOutputModalitySupport(channel, protocol, model, modality, caps) !==
 		"unsupported"
+}
+
+/**
+ * Resolve a served model's tri-state modality verdict through protocol-list
+ * inheritance. Catalog building needs the distinction between `supported` and
+ * `unknown`; the older boolean helper intentionally collapses those two for
+ * compatibility checks.
+ */
+export function channelModelOutputModalitySupport(
+	channel: Channel,
+	protocol: WireProtocol,
+	model: string,
+	modality: string,
+	caps: ChannelCapabilities | undefined,
+): ModalitySupport {
+	return modelOutputModalitySupport(modalitySource(channel, protocol, caps), model, modality)
 }
 
 /**
@@ -327,7 +343,7 @@ function hasInferenceEndpoint(protocol: WireProtocol, endpoints: EndpointSupport
 	return protocol === "openai"
 		? Boolean(
 			endpoints.chat || endpoints.completions || endpoints.responses || endpoints.embeddings ||
-				endpoints.images,
+				endpoints.images || endpoints.imageEdits,
 		)
 		: Boolean(endpoints.messages)
 }
@@ -356,7 +372,7 @@ export function effectiveEndpoints(
 	// URL (or a manual model list) route traffic to a known 404 endpoint.
 	if (probed?.endpoints) {
 		const inferenceKeys = protocol === "openai"
-			? ["chat", "completions", "responses", "embeddings", "images"]
+			? ["chat", "completions", "responses", "embeddings", "images", "imageEdits"]
 			: ["messages"]
 		// Older snapshots may only contain a model-listing bit. Preserve the
 		// historical optimistic default in that case; an explicit inference key,
@@ -375,7 +391,7 @@ function supportedKinds(protocol: WireProtocol, ep: EndpointSupport): EndpointKi
 		if (ep.completions) out.push("openai.completions")
 		if (ep.responses) out.push("openai.responses")
 		if (ep.embeddings) out.push("openai.embeddings")
-		if (ep.images) out.push("openai.images")
+		if (ep.images || ep.imageEdits) out.push("openai.images")
 		if (ep.models) out.push("openai.models")
 	} else {
 		if (ep.messages) out.push("anthropic.messages")
@@ -391,6 +407,7 @@ function supportedKinds(protocol: WireProtocol, ep: EndpointSupport): EndpointKi
 const SUPPORTED_CONVERSIONS: ReadonlyArray<[EndpointKind, EndpointKind]> = [
 	["anthropic.messages", "openai.chat"],
 	["openai.chat", "anthropic.messages"],
+	["openai.chat", "openai.responses"],
 ]
 
 export function conversionSupported(from: EndpointKind, to: EndpointKind): boolean {
@@ -459,6 +476,7 @@ export function resolveRoute(
 			level: deriveLevel(upstreamProto, manual.level, probed),
 			baseUrl: normalizeBaseUrl(manual.baseUrl)!,
 			requiresConversion: target !== inbound,
+			target,
 		}
 	}
 	return null

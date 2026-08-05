@@ -42,6 +42,114 @@ function inbound(model: string, idempotencyKey = false, stream = false) {
 	return value
 }
 
+function imageChannel(id: string, model: string, priority: number): Channel {
+	return {
+		...channel(id, model, priority),
+		compat: { openai: { baseUrl: `https://${id}.example.com`, models: [model] } },
+	}
+}
+
+function imageInbound(
+	model: string,
+	operation: "generations" | "edits",
+	idempotencyKey = false,
+) {
+	const headers = new Headers({ "content-type": "application/json" })
+	if (idempotencyKey) headers.set("idempotency-key", "paid-image-request")
+	const value = parseInbound({
+		method: "POST",
+		path: `/v1/images/${operation}`,
+		headers,
+		bodyBytes: new TextEncoder().encode(JSON.stringify({
+			model,
+			prompt: "make it blue",
+			...(operation === "edits" ? { image: "data:image/png;base64,AA==" } : {}),
+		})),
+	})
+	assertExists(value)
+	return value
+}
+
+Deno.test({
+	name: "paid image 5xx never fans out even with an idempotency key",
+	permissions: { env: true, read: true, write: true },
+	fn: async () => {
+		const kv = await Deno.openKv(":memory:")
+		setKvForTesting(kv)
+		const hosts: string[] = []
+		const originalFetch = globalThis.fetch
+		try {
+			for (const [id, priority] of [["paid-a", 2], ["paid-b", 1]] as const) {
+				await upsertChannel(imageChannel(id, "image-m", priority))
+				await setCapabilities(id, {
+					probedAt: Date.now(),
+					openai: {
+						reachable: true,
+						endpoints: { images: true },
+						models: ["image-m"],
+					},
+				})
+			}
+			globalThis.fetch = ((input: string | URL | Request) => {
+				hosts.push(new URL(String(input instanceof Request ? input.url : input)).hostname)
+				return Promise.resolve(new Response("worker failed", { status: 503 }))
+			}) as typeof fetch
+
+			const response = await forwardInference(imageInbound("image-m", "generations", true))
+			await response.body?.cancel()
+			assertEquals(hosts, ["paid-a.example.com"])
+			assertEquals(response.status, 503)
+		} finally {
+			globalThis.fetch = originalFetch
+			await drainHealthSinkForTesting()
+			kv.close()
+		}
+	},
+})
+
+Deno.test({
+	name: "image edit bypasses higher-priority SenseNova generation-only source",
+	permissions: { env: true, read: true, write: true },
+	fn: async () => {
+		const kv = await Deno.openKv(":memory:")
+		setKvForTesting(kv)
+		const hosts: string[] = []
+		const originalFetch = globalThis.fetch
+		try {
+			await upsertChannel(imageChannel("sensenova", "shared-image-m", 100))
+			await upsertChannel(imageChannel("paid-editor", "shared-image-m", 1))
+			await setCapabilities("sensenova", {
+				probedAt: Date.now(),
+				openai: {
+					reachable: true,
+					endpoints: { images: true, imageEdits: false },
+					models: ["shared-image-m"],
+				},
+			})
+			await setCapabilities("paid-editor", {
+				probedAt: Date.now(),
+				openai: {
+					reachable: true,
+					endpoints: { images: true, imageEdits: true },
+					models: ["shared-image-m"],
+				},
+			})
+			globalThis.fetch = ((input: string | URL | Request) => {
+				hosts.push(new URL(String(input instanceof Request ? input.url : input)).hostname)
+				return Promise.resolve(Response.json({ data: [{ b64_json: "AA==" }] }))
+			}) as typeof fetch
+
+			const response = await forwardInference(imageInbound("shared-image-m", "edits"))
+			assertEquals(response.status, 200)
+			assertEquals(hosts, ["paid-editor.example.com"])
+		} finally {
+			globalThis.fetch = originalFetch
+			await drainHealthSinkForTesting()
+			kv.close()
+		}
+	},
+})
+
 Deno.test({
 	name: "a single 429 does not bench the only channel for the whole cooldown",
 	permissions: { env: true, read: true, write: true },

@@ -506,38 +506,33 @@ const PNG_BYTES = new Uint8Array([
 ])
 
 /**
- * The hostname the pinned fetch is asked for. It must be a name (not a literal
- * IP) so DNS resolution and address validation actually run, and it must not be
- * `localhost` or `*.local`, which `isSafeGeneratedImageUrl` rejects outright.
+ * The hostname the image fetch is asked for. A name rather than a literal IP, so
+ * certificate verification has something to check, and not `localhost` or
+ * `*.local`, which `isSafeGeneratedImageUrl` rejects outright.
  */
-const PINNED_HOST = "images.pinned-e2e.test"
+const IMAGE_HOST = "images.pinned-e2e.test"
 
-interface PinnedServer {
+interface ImageServer {
 	port: number
 	cert: string
-	/** `host` header values the server received, proving what the client sent. */
-	readonly hosts: readonly string[]
+	/** How many requests reached the server, proving there was no retry. */
+	readonly requests: number
 	shutdown(): Promise<void>
 }
 
-/**
- * An HTTPS server that returns a PNG, either with `content-length` or chunked.
- *
- * The pinned fetch parses HTTP/1.1 by hand, so both framings need to be exercised
- * over a real TLS stream rather than a fake duplex.
- */
-function startPinnedImageServer(framing: "identity" | "chunked"): PinnedServer {
-	const { cert, key } = testCert([PINNED_HOST])
+/** An HTTPS server that returns a PNG, either with `content-length` or chunked. */
+function startImageServer(framing: "identity" | "chunked"): ImageServer {
+	const { cert, key } = testCert([IMAGE_HOST])
 	const port = freePort()
-	const hosts: string[] = []
+	let requests = 0
 	const server = Deno.serve({
 		hostname: "127.0.0.1",
 		port,
 		cert,
 		key,
 		onListen: () => {},
-	}, (req) => {
-		hosts.push(req.headers.get("host") ?? "(none)")
+	}, () => {
+		requests++
 		if (framing === "identity") {
 			return new Response(PNG_BYTES, {
 				headers: {
@@ -559,113 +554,60 @@ function startPinnedImageServer(framing: "identity" | "chunked"): PinnedServer {
 	return {
 		port,
 		cert,
-		get hosts() {
-			return hosts
+		get requests() {
+			return requests
 		},
 		shutdown: () => server.shutdown().catch(() => {}),
 	}
 }
 
-interface PinnedDial {
-	ip: string
-	port: number
-	hostname: string
-}
-
 /**
- * Drive the pinned download against a real TLS server, recording what it dialled.
+ * Fetch a generated image over a real TLS connection to `server`.
  *
- * The connector performs the same two steps as production
- * (`defaultPinnedTlsConnector`): `Deno.connect` to a bare IP, then
- * `Deno.startTls` with the original hostname for SNI. Two deviations are
- * unavoidable in a test and are deliberately narrow:
- *
- *   - `caCerts` pins trust to the throwaway certificate instead of the system
- *     roots. Verification still runs, and it is the hostname from the URL that is
- *     verified against the certificate.
- *   - The socket is dialled at 127.0.0.1 while `remoteAddr` reports the public
- *     address that was validated. `pinnedHttpsGet` re-checks `remoteAddr` against
- *     the private-range blocklist, and a loopback peer would be rejected — as it
- *     should be. Only a globally routable listener could avoid this, which is not
- *     something a test can arrange.
- *
- * Everything else is the production path: the address the code chooses to dial,
- * the handshake, the hand-written request, and all response parsing.
+ * The listener is on loopback, which the URL gate refuses in production for the
+ * same reason it refuses `localhost` — so the address check alone is waived here
+ * (`allowLoopbackForTesting`). A hostname cannot stand in for it: behind a
+ * fake-IP DNS proxy every name resolves into a synthetic range that reaches no
+ * local listener. `caCerts` trusts the throwaway certificate, and verification
+ * itself is untouched: it runs against the address the URL names, via the IP SAN
+ * the certificate carries.
  */
-async function fetchPinnedImage(
-	server: PinnedServer,
-	opts: { publicIp?: string } = {},
-): Promise<{ bytes: Uint8Array; mime: string; name: string; dials: PinnedDial[] }> {
-	const publicIp = opts.publicIp ?? "93.184.216.34"
-	const dials: PinnedDial[] = []
-	const open: Deno.TlsConn[] = []
+async function fetchImageOverTls(
+	server: ImageServer,
+	caCerts: string[] = [server.cert],
+): Promise<{ bytes: Uint8Array; mime: string; name: string }> {
+	const url = `https://127.0.0.1:${server.port}/generated.png`
+	const client = Deno.createHttpClient({ caCerts })
 	try {
-		const result = await downloadGeneratedImageUrlForTesting(
-			`https://${PINNED_HOST}:${server.port}/generated.png`,
-			{
-				resolveDns: async (hostname, type) => {
-					assertEquals(hostname, PINNED_HOST, "the pinned fetch must resolve the URL's host")
-					return type === "A" ? [publicIp] : []
-				},
-				connect: async (ip, port, hostname) => {
-					dials.push({ ip, port, hostname })
-					const tcp = await Deno.connect({ hostname: "127.0.0.1", port, transport: "tcp" })
-					const tls = await Deno.startTls(tcp, {
-						hostname,
-						caCerts: [server.cert],
-						alpnProtocols: ["http/1.1"],
-					})
-					open.push(tls)
-					return {
-						readable: tls.readable,
-						writable: tls.writable,
-						remoteAddr: { transport: "tcp", hostname: ip, port },
-						close: () => tls.close(),
-					}
-				},
-			},
-		)
-		return { ...result, dials }
+		return await downloadGeneratedImageUrlForTesting(url, {
+			fetch: (input, init) => fetch(input, { ...init, client } as unknown as RequestInit),
+			allowLoopbackForTesting: true,
+		})
 	} finally {
-		for (const conn of open) {
-			try {
-				conn.close()
-			} catch {
-				// Already closed by the download path or the peer.
-			}
-		}
+		client.close()
 	}
 }
 
 /**
- * The pinned image fetch exists to stop DNS rebinding: it validates an address
- * and must then connect to that exact address, with SNI and certificate checks
- * still applied to the original hostname. Proving the handshake completes matters
- * because the whole mechanism is hand-rolled — `Deno.startTls` on a raw socket
- * plus manual HTTP/1.1 — and a mistake there fails every remote image, or worse,
- * silently drops the certificate check.
+ * HTTPS is what contains a URL chosen by an upstream: the host it names can only
+ * be reached if it proves ownership of that name. The gateway used to also pin
+ * the connection to a pre-validated IP, which broke every download behind a
+ * fake-IP DNS proxy; removing it leaves certificate verification as the whole
+ * defence, so proving it genuinely runs over a real handshake is what this test
+ * is for.
  */
-Deno.test("tls: the pinned image fetch completes a real handshake", async () => {
-	const server = startPinnedImageServer("identity")
+Deno.test("tls: a generated image is fetched over a verified TLS connection", async () => {
+	const server = startImageServer("identity")
 	try {
-		await withDeadline(60_000, "pinned image download", async () => {
-			const { bytes, mime, name, dials } = await fetchPinnedImage(server)
+		await withDeadline(60_000, "image download", async () => {
+			const { bytes, mime, name } = await fetchImageOverTls(server)
 
 			assertEquals(mime, "image/png")
 			assertEquals(name, "generated.png")
 			assertEquals(bytes, PNG_BYTES, "the decrypted image bytes must match what was served")
 
-			// The dialled address is the one DNS returned, not a re-resolved name:
-			// this is the anti-rebinding property.
-			assertEquals(dials.length, 1, `expected exactly one dial, got ${dials.length}`)
-			assertEquals(dials[0].ip, "93.184.216.34")
-			assertEquals(dials[0].port, server.port)
-			// SNI and certificate verification use the URL's hostname, never the IP.
-			assertEquals(dials[0].hostname, PINNED_HOST)
-
-			// The request that crossed the tunnel addressed the original host, so the
-			// upstream sees a normal virtual-host request.
-			assertEquals(server.hosts, [`${PINNED_HOST}:${server.port}`])
+			// Exactly one request reached the upstream: no retry, no second dial.
+			assertEquals(server.requests, 1)
 		})
 	} finally {
 		await server.shutdown()
@@ -674,19 +616,16 @@ Deno.test("tls: the pinned image fetch completes a real handshake", async () => 
 
 /**
  * Chunked responses are the default whenever a provider streams an image without
- * a known length, and the chunk parser is hand-written. Running it over TLS
- * checks that record boundaries — which do not line up with chunk boundaries —
- * are reassembled correctly.
+ * a known length. The body is size-capped as it is read, so the streaming path
+ * has to survive framing the transport chose rather than the caller.
  */
-Deno.test("tls: the pinned image fetch parses a chunked response", async () => {
-	const server = startPinnedImageServer("chunked")
+Deno.test("tls: a chunked generated image reassembles exactly", async () => {
+	const server = startImageServer("chunked")
 	try {
-		await withDeadline(60_000, "pinned chunked download", async () => {
-			const { bytes, mime, dials } = await fetchPinnedImage(server)
+		await withDeadline(60_000, "chunked download", async () => {
+			const { bytes, mime } = await fetchImageOverTls(server)
 			assertEquals(mime, "image/png")
 			assertEquals(bytes, PNG_BYTES, "chunked framing must reassemble to the exact image")
-			assertEquals(dials.length, 1)
-			assertEquals(dials[0].hostname, PINNED_HOST)
 		})
 	} finally {
 		await server.shutdown()
@@ -694,29 +633,23 @@ Deno.test("tls: the pinned image fetch parses a chunked response", async () => {
 })
 
 /**
- * Address validation must hold at the moment of dialling, not only at resolution
- * time. A hostname that resolves into a private range is the classic SSRF probe
- * for cloud metadata and internal services, and it must fail before any socket is
- * opened — the request must never reach a listener at all.
+ * An untrusted certificate must fail the download rather than fall back to an
+ * unverified connection. Without the IP guard this is the only thing standing
+ * between an upstream-chosen hostname and whatever answers it.
  */
-Deno.test("tls: the pinned image fetch refuses a private resolved address", async () => {
-	const server = startPinnedImageServer("identity")
+Deno.test("tls: an untrusted certificate fails the image download", async () => {
+	const server = startImageServer("identity")
 	try {
-		await withDeadline(60_000, "pinned private address", async () => {
+		await withDeadline(60_000, "untrusted certificate", async () => {
 			let failure: unknown
 			try {
-				// 169.254.169.254 is the cloud metadata endpoint this guard exists for.
-				await fetchPinnedImage(server, { publicIp: "169.254.169.254" })
+				// No `caCerts`: the throwaway certificate is not a system root, so
+				// verification must reject it.
+				await fetchImageOverTls(server, [])
 			} catch (err) {
 				failure = err
 			}
-			assert(failure instanceof Error, "a private resolved address must be rejected")
-			assertStringIncludes(failure.message, "disallowed address")
-			assertEquals(
-				server.hosts.length,
-				0,
-				"no request may reach the server when the address is disallowed",
-			)
+			assert(failure instanceof Error, "an untrusted certificate must fail the download")
 		})
 	} finally {
 		await server.shutdown()

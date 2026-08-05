@@ -220,16 +220,19 @@ Deno.test("admin UI round-trips scheduler/runtime settings and can disable email
 		checkinHour: 19,
 		rateLimitPerMin: 321,
 		logMaxMb: 64,
+		imageGenerationModel: "image-generator",
 	})
 	assertEquals(form.checkinCron, "0 19 * * *")
 	assertEquals(form.proxyRateLimit, 321)
 	assertEquals(form.logMaxMb, 64)
+	assertEquals(form.imageGenerationModel, "image-generator")
 
 	const enabled = buildSettingsBody(form)
 	assertEquals(enabled.checkinSchedulerEnabled, true)
 	assertEquals(enabled.checkinHour, 19)
 	assertEquals(enabled.rateLimitPerMin, 321)
 	assertEquals(enabled.logMaxMb, 64)
+	assertEquals(enabled.imageGenerationModel, "image-generator")
 
 	const disabled = buildSettingsBody({
 		...form,
@@ -239,6 +242,40 @@ Deno.test("admin UI round-trips scheduler/runtime settings and can disable email
 	})
 	assertEquals(disabled.email, { enabled: false })
 	assertEquals(disabled.checkinSchedulerEnabled, false)
+})
+
+Deno.test("admin UI owns image generation while chat exposes only conversational models", async () => {
+	const [adminHtml, chatHtml, chatJs, css] = await Promise.all([
+		Deno.readTextFile(new URL("../../../ui/index.html", import.meta.url)),
+		Deno.readTextFile(new URL("../../../ui/chat.html", import.meta.url)),
+		Deno.readTextFile(new URL("../../../ui/chat.js", import.meta.url)),
+		Deno.readTextFile(new URL("../../../ui/style.css", import.meta.url)),
+	])
+	assertEquals(adminHtml.includes('id="settings-image-generation-model"'), true)
+	assertEquals(chatHtml.includes("image-model-select"), false)
+	assertEquals(chatHtml.includes("setMode('image')"), false)
+	assertEquals(chatJs.includes("imageModelList"), false)
+	assertEquals(chatJs.includes("imageModel: this.imageModel"), false)
+
+	// Channel forms must fit their overlay instead of inheriting the narrow
+	// generic modal width or allowing grid children to force horizontal overflow.
+	assertEquals(css.includes("width: min(960px, calc(100vw - 48px))"), true)
+	assertEquals(css.includes(".channel-modal > *"), true)
+	// Matched without pinning indentation: the property under test is that the
+	// narrow-viewport override exists, not how deeply the rule happens to be
+	// indented, and an exact-whitespace match broke on a reformat that changed
+	// nothing about the stylesheet's behaviour.
+	assertEquals(
+		/\.modal-overlay \.channel-modal\s*\{\s*width:\s*100%;/.test(css),
+		true,
+	)
+})
+
+Deno.test("chat markdown renderer supports the marked v12 callback shape", async () => {
+	const source = await Deno.readTextFile(new URL("../../../ui/chat.js", import.meta.url))
+	assertEquals(source.includes("renderer.code = (codeOrToken, legacyLang)"), true)
+	assertEquals(source.includes("{ text: codeOrToken, lang: legacyLang }"), true)
+	assertEquals(source.includes("renderer.codespan = (codeOrToken)"), true)
 })
 
 Deno.test("admin UI initial loads are isolated from sibling failures", async () => {

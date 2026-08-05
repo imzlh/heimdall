@@ -27,7 +27,7 @@ import { serveStatic } from "hono/deno"
  *   A markdown image in a model reply is fetched the instant the message renders
  *   — no click, nothing visible — so an off-origin `src` would carry the
  *   conversation out in a query string and report the reader's address. Every
- *   legitimate image here is a gateway asset or an inline data URL.
+ *   legitimate image here is a gateway asset URL.
  * - `connect-src 'self'` for the same reason applied to fetch, XHR and
  *   WebSocket, which is where a script would send data if one ever ran.
  * - `object-src 'none'`, `base-uri 'none'`, `form-action 'none'` remove three
@@ -69,6 +69,11 @@ export function createStaticApp(): Hono {
 	app.use("/ui/*", async (c, next) => {
 		await next()
 		c.header("content-security-policy", CSP)
+		// UI files are deployed in place under stable names such as chat.js. Force
+		// browsers to revalidate them on refresh so a previous layout cannot keep
+		// running after the server has been upgraded. `no-cache` still permits a
+		// validated 304; it does not disable the browser cache outright.
+		c.header("cache-control", "no-cache")
 		// Defence in depth for a browser that ignores the policy, and against a
 		// response whose type is guessed rather than trusted.
 		c.header("x-content-type-options", "nosniff")

@@ -5,7 +5,7 @@ import {
 	toAnthropicModelList,
 	toOpenAIModelList,
 } from "../core/models/discovery.ts"
-import { parseEndpoint, parseInbound } from "../proxy/request.ts"
+import { decodeMultipartBody, parseEndpoint, parseInbound } from "../proxy/request.ts"
 import { forwardInference } from "../proxy/forward.ts"
 import { getSettings } from "../store/settings.ts"
 import { checkRateLimit } from "../util/ratelimit.ts"
@@ -258,12 +258,63 @@ export function createProxyApp(options: ProxyRoutesOptions = {}): Hono {
 			}
 		}
 
+		let multipart
+		const contentType = req.headers.get("content-type") ?? ""
+		const publicImageEdit = endpoint === "openai.images" &&
+			/images\/edits\/?$/.test(url.pathname)
+		if (publicImageEdit && !/^multipart\/form-data(?:;|$)/i.test(contentType)) {
+			// The OpenAI edit contract is multipart. Forwarding JSON or an untyped
+			// body cannot carry a real image file, but it can still reach a paid
+			// provider before being rejected there. Fail locally so a malformed
+			// public request never spends an edit attempt.
+			return c.json(
+				{
+					error: {
+						message: "image edits require multipart/form-data",
+						type: "invalid_request_error",
+					},
+				},
+				400,
+			)
+		}
+		if (publicImageEdit) {
+			try {
+				multipart = await decodeMultipartBody(bodyBytes ?? new Uint8Array(), contentType)
+			} catch {
+				return c.json(
+					{
+						error: {
+							message: "invalid multipart image edit request",
+							type: "invalid_request_error",
+						},
+					},
+					400,
+				)
+			}
+			const prompt = multipart.fields.find((part) => part.name === "prompt")?.value.trim()
+			const image = multipart.files.find((part) =>
+				(part.field === "image" || part.field === "image[]") && part.bytes.byteLength > 0
+			)
+			if (!prompt || !image) {
+				return c.json(
+					{
+						error: {
+							message: "multipart image edit requires a non-empty prompt and image file",
+							type: "invalid_request_error",
+						},
+					},
+					400,
+				)
+			}
+		}
+
 		const inbound = parseInbound({
 			method: req.method,
 			path: url.pathname,
 			search: url.search,
 			headers: req.headers,
 			bodyBytes,
+			multipart,
 		})
 		if (!inbound) {
 			return c.json(

@@ -4,6 +4,7 @@ import type { ChannelCapabilities } from "../types/capability.ts"
 import type { ChannelHealth } from "../types/stats.ts"
 import { setKvForTesting } from "../store/kv.ts"
 import { setHealth, upsertChannel } from "../store/channels.ts"
+import { setCapabilities } from "../store/capabilities.ts"
 import { createRouteSnapshotReader, resetRotationForTesting, selectCandidates } from "./selector.ts"
 
 interface Deferred<T> {
@@ -129,6 +130,58 @@ Deno.test("route snapshot bounds permanently stalled generations", async () => {
 		assertStrictEquals(read(), recoveryAttempt)
 	}
 	assertEquals(calls, { channels: 2, capabilities: 2, health: 2 })
+})
+
+Deno.test({
+	name: "image edits exclude generation-only channels before routing",
+	permissions: { env: true, read: true, write: true },
+	fn: async () => {
+		const kv = await Deno.openKv(":memory:")
+		setKvForTesting(kv)
+		const make = (id: string, priority: number): Channel => ({
+			id,
+			name: id,
+			enabled: true,
+			priority,
+			apiKey: `key-${id}`,
+			compat: { openai: { baseUrl: `https://${id}.example`, models: ["image-m"] } },
+			createdAt: "2026-01-01T00:00:00.000Z",
+			updatedAt: "2026-01-01T00:00:00.000Z",
+		})
+		try {
+			const senseNova = make("sensenova", 100)
+			const paidEditor = make("paid-editor", 1)
+			await upsertChannel(senseNova)
+			await upsertChannel(paidEditor)
+			await setCapabilities(senseNova.id, {
+				probedAt: 1,
+				openai: {
+					reachable: true,
+					endpoints: { images: true, imageEdits: false },
+					models: ["image-m"],
+				},
+			})
+			await setCapabilities(paidEditor.id, {
+				probedAt: 1,
+				openai: {
+					reachable: true,
+					endpoints: { images: false, imageEdits: true },
+					models: ["image-m"],
+				},
+			})
+
+			const generations = await selectCandidates("openai.images", "image-m", {
+				imageOperation: "generations",
+			})
+			assertEquals(generations.map((entry) => entry.route.channel.id), ["sensenova"])
+			const edits = await selectCandidates("openai.images", "image-m", {
+				imageOperation: "edits",
+			})
+			assertEquals(edits.map((entry) => entry.route.channel.id), ["paid-editor"])
+		} finally {
+			kv.close()
+		}
+	},
 })
 
 Deno.test({

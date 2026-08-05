@@ -7,6 +7,7 @@ import {
 	SSE_DONE,
 } from "../../streaming/sse.ts"
 import { anthropicStopToOpenAI, genId, openAIFinishToAnthropic } from "./shared.ts"
+import { ResponsesToChatStream } from "./responses.ts"
 
 /**
  * Streaming protocol conversion.
@@ -448,5 +449,6 @@ export function getStreamConverter(
 	if (inbound === target) return null
 	if (inbound === "anthropic.messages" && target === "openai.chat") return new AnthropicToOpenAI()
 	if (inbound === "openai.chat" && target === "anthropic.messages") return new OpenAIToAnthropic()
+	if (inbound === "openai.responses" && target === "openai.chat") return new ResponsesToChatStream()
 	return null
 }

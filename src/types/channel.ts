@@ -116,4 +116,6 @@ export interface ResolvedRoute {
 	baseUrl: string
 	/** Whether the inbound request must be converted to reach this upstream. */
 	requiresConversion: boolean
+	/** Exact upstream endpoint selected by compatibility resolution. */
+	target?: import("./protocol.ts").EndpointKind
 }

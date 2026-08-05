@@ -5,6 +5,8 @@ import { MODELS_CACHE_TTL_MS, PROXY_CONTROL_PLANE_TIMEOUT_MS } from "../../confi
 import { listChannels } from "../../store/channels.ts"
 import { listCapabilities } from "../../store/capabilities.ts"
 import {
+	canServeModel,
+	channelModelOutputModalitySupport,
 	effectiveModels,
 	isProtocolReachable,
 	mapRequestedModel,
@@ -27,6 +29,51 @@ import { normalizeModelId } from "./normalize.ts"
  */
 
 const PROTOCOLS: readonly WireProtocol[] = ["openai", "anthropic"]
+
+/**
+ * Conservative model-id evidence for generators on OpenAI-compatible listings
+ * that publish no modality metadata. The boundary characters matter: `fluxion`
+ * is not FLUX and `image-embedding` must not be promoted merely for containing
+ * the word image. Unknown custom ids stay available for an explicit admin pin,
+ * but are never selected automatically.
+ */
+const IMAGE_MODEL_ID_HINTS = [
+	/(?:^|[\/._:-])dall-e(?:$|[\/._:-])/i,
+	/(?:^|[\/._:-])gpt-image(?:$|[\/._:-])/i,
+	/(?:^|[\/._:-])imagen(?:$|[\/._:-])/i,
+	/(?:^|[\/._:-])flux(?:$|[\/._:-])/i,
+	/(?:^|[\/._:-])stable-(?:diffusion|image)(?:$|[\/._:-])/i,
+	/(?:^|[\/._:-])sdxl(?:$|[\/._:-])/i,
+	/(?:^|[\/._:-])seedream(?:$|[\/._:-])/i,
+	/(?:^|[\/._:-])ideogram(?:$|[\/._:-])/i,
+	/(?:^|[\/._:-])recraft(?:$|[\/._:-])/i,
+	/(?:^|[\/._:-])qwen-image(?:$|[\/._:-])/i,
+]
+
+export function modelIdLooksLikeImageGenerator(model: string): boolean {
+	return IMAGE_MODEL_ID_HINTS.some((pattern) => pattern.test(model))
+}
+
+/**
+ * Ids that name an editor specifically, for the same modality-free listings.
+ *
+ * Separate from the generator hints because the two sets are not the same: a
+ * relay may expose `image-editor` or `seededit` and no generator id at all.
+ * Checked only for the edit list, where the endpoint bit has already established
+ * that the channel edits — so the id only has to distinguish which of that
+ * channel's models is the editor, not whether editing exists.
+ */
+const IMAGE_EDIT_MODEL_ID_HINTS = [
+	/(?:^|[\/._:-])(?:image[-_]?)?edit(?:s|or|ing)?(?:$|[\/._:-])/i,
+	/(?:^|[\/._:-])seededit(?:$|[\/._:-])/i,
+	/(?:^|[\/._:-])kontext(?:$|[\/._:-])/i,
+	/(?:^|[\/._:-])inpaint(?:ing)?(?:$|[\/._:-])/i,
+]
+
+export function modelIdLooksLikeImageEditor(model: string): boolean {
+	return modelIdLooksLikeImageGenerator(model) ||
+		IMAGE_EDIT_MODEL_ID_HINTS.some((pattern) => pattern.test(model))
+}
 
 /** Narrows which of a channel's protocols may contribute models. */
 export interface ProtocolFilter {
@@ -123,12 +170,32 @@ export interface ModelCatalog {
 	 */
 	chat: string[]
 	/**
-	 * Subset of `public` that can generate images: served by a channel exposing
-	 * image generation, and not declared text-only by the upstream.
+	 * Conservative subset of `public` safe for automatic image generation:
+	 * served by an image endpoint and confirmed by output-modality metadata or a
+	 * well-known image-generator model id. Channel-level endpoint support alone
+	 * must not turn every unknown chat model into an image generator.
 	 */
 	images: string[]
+	/**
+	 * Reachable models routable to an image endpoint, including modality-unknown
+	 * custom ids. Only an administrator's explicit pin may use this wider list.
+	 */
+	imageCandidates: string[]
+	/**
+	 * Image models whose channel also answered on `images/edits`.
+	 *
+	 * Separate from `images` because editing is a different endpoint that plenty
+	 * of relays do not implement. An empty list means the gateway can generate but
+	 * not edit, and the image tool must not offer editing at all — promising an
+	 * edit it cannot perform costs the reader a full round trip to discover.
+	 */
+	imageEdits: string[]
 	/** Image models each channel serves, for same-origin preference. */
 	imagesByChannel: Map<string, string[]>
+	/** Image-edit models each channel serves, kept separate from generators. */
+	imageEditsByChannel: Map<string, string[]>
+	/** Explicit-pin candidates each channel can route to its image endpoint. */
+	imageCandidatesByChannel: Map<string, string[]>
 	/** Channels serving each chat-capable model, for the same purpose. */
 	channelsByModel: Map<string, string[]>
 }
@@ -162,9 +229,14 @@ export function buildModelCatalog(
 	const pubUnfiltered = new Set<string>()
 	const adm = new Set<string>()
 	const images = new Set<string>()
+	const imageCandidates = new Set<string>()
+	/** Models on a channel whose images/edits endpoint actually answered. */
+	const imageEdits = new Set<string>()
 	const chatCapable = new Set<string>()
 	/** Which channel serves each image model, for same-origin preference below. */
 	const imagesByChannel = new Map<string, string[]>()
+	const imageEditsByChannel = new Map<string, string[]>()
+	const imageCandidatesByChannel = new Map<string, string[]>()
 	/** Which channels serve each chat-capable model, for the same reason. */
 	const channelsByModel = new Map<string, string[]>()
 	for (const channel of channels) {
@@ -184,15 +256,71 @@ export function buildModelCatalog(
 		// upstream can advertise image generation for the channel while serving
 		// mostly text-only models, so per-model modality data narrows it further
 		// wherever the upstream published any.
+		const channelImageCandidates = channelModels(channel, caps, {
+			requireReachable: true,
+			requireEndpoint: "images",
+			requireOutputModality: "image",
+		})
+		for (const model of channelImageCandidates) {
+			imageCandidates.add(model)
+			imageCandidatesByChannel.set(channel.id, [
+				...(imageCandidatesByChannel.get(channel.id) ?? []),
+				model,
+			])
+			const upstreamModel = mapRequestedModel(channel, model)
+			const confirmed = PROTOCOLS.some((protocol) =>
+				isProtocolReachable(protocol, caps) &&
+				protocolSupportsEndpoint(channel, protocol, "images", caps) &&
+				canServeModel(channel, protocol, model, caps) &&
+				channelModelOutputModalitySupport(
+						channel,
+						protocol,
+						upstreamModel,
+						"image",
+						caps,
+					) === "supported"
+			)
+			if (!confirmed && !modelIdLooksLikeImageGenerator(upstreamModel)) continue
+			images.add(model)
+			imagesByChannel.set(channel.id, [...(imagesByChannel.get(channel.id) ?? []), model])
+		}
+		// Editing is collected independently of generation. Some paid providers
+		// expose `/images/edits` without `/images/generations`; nesting this inside
+		// `channelImageCandidates` silently hid those valid editors. Conversely,
+		// generation-only sources such as SenseNova never enter this list because
+		// the edit endpoint bit is mandatory.
 		for (
 			const model of channelModels(channel, caps, {
 				requireReachable: true,
-				requireEndpoint: "images",
+				requireEndpoint: "imageEdits",
 				requireOutputModality: "image",
 			})
 		) {
-			images.add(model)
-			imagesByChannel.set(channel.id, [...(imagesByChannel.get(channel.id) ?? []), model])
+			// Narrowed the same way generation is, and for the same reason. The
+			// endpoint bit is a property of the channel, not of the model, so on a
+			// relay that publishes no modality data every model it lists — including
+			// text-only ones — would qualify. The chosen editor is the first entry, so
+			// a text model sorting ahead of the real one would spend the run's single
+			// paid edit on a model that cannot edit.
+			const upstreamModel = mapRequestedModel(channel, model)
+			const confirmed = PROTOCOLS.some((protocol) =>
+				isProtocolReachable(protocol, caps) &&
+				protocolSupportsEndpoint(channel, protocol, "imageEdits", caps) &&
+				canServeModel(channel, protocol, model, caps) &&
+				channelModelOutputModalitySupport(
+						channel,
+						protocol,
+						upstreamModel,
+						"image",
+						caps,
+					) === "supported"
+			)
+			if (!confirmed && !modelIdLooksLikeImageEditor(upstreamModel)) continue
+			imageEdits.add(model)
+			imageEditsByChannel.set(channel.id, [
+				...(imageEditsByChannel.get(channel.id) ?? []),
+				model,
+			])
 		}
 		// A dedicated image generator is not a conversational model: asking it for
 		// a completion answers "model is not found", so listing it as a chat option
@@ -207,9 +335,22 @@ export function buildModelCatalog(
 		// which has already resolved reachability including its empty-catalogue
 		// fallback. Filtering twice would let a probe misfire empty the chat picker
 		// through this path after the fallback had just rescued it.
-		for (
-			const model of channelModels(channel, caps, { requireOutputModality: "text" })
-		) {
+		for (const model of channelModels(channel, caps, { requireOutputModality: "text" })) {
+			// A dedicated generator on a metadata-poor listing is identified by its
+			// model id. Do not put it in Chat merely because `text` was unknown, but
+			// an upstream's explicit text-output declaration outranks name inference.
+			const upstreamModel = mapRequestedModel(channel, model)
+			const textConfirmed = PROTOCOLS.some((protocol) =>
+				canServeModel(channel, protocol, model, caps) &&
+				channelModelOutputModalitySupport(
+						channel,
+						protocol,
+						upstreamModel,
+						"text",
+						caps,
+					) === "supported"
+			)
+			if (!textConfirmed && modelIdLooksLikeImageGenerator(upstreamModel)) continue
 			chatCapable.add(model)
 			channelsByModel.set(model, [...(channelsByModel.get(model) ?? []), channel.id])
 		}
@@ -221,12 +362,18 @@ export function buildModelCatalog(
 	// being so they cannot contradict each other after a fallback.
 	const servable = new Set(publicModels)
 	const imageModels = [...images].filter((model) => servable.has(model)).sort()
+	const candidateModels = [...imageCandidates].filter((model) => servable.has(model)).sort()
+	const editableModels = [...imageEdits].filter((model) => servable.has(model)).sort()
 	return {
 		public: publicModels,
 		admin: [...adm].sort(),
 		chat: publicModels.filter((model) => chatCapable.has(model)),
 		images: imageModels,
+		imageCandidates: candidateModels,
+		imageEdits: editableModels,
 		imagesByChannel,
+		imageEditsByChannel,
+		imageCandidatesByChannel,
 		channelsByModel,
 	}
 }
@@ -247,18 +394,41 @@ export function buildModelCatalog(
  * Order, not filter: a channel with no image model of its own must still be able
  * to illustrate an answer using another channel's.
  */
-export function orderImageModelsForChat(catalog: ModelCatalog, chatModel: string): string[] {
+function orderModelsForChat(
+	models: string[],
+	byChannel: ReadonlyMap<string, string[]>,
+	catalog: ModelCatalog,
+	chatModel: string,
+): string[] {
 	const channels = catalog.channelsByModel.get(chatModel)
-	if (!channels || channels.length === 0) return catalog.images
+	if (!channels || channels.length === 0) return models
 	const sameOrigin = new Set<string>()
 	for (const channelId of channels) {
-		for (const model of catalog.imagesByChannel.get(channelId) ?? []) sameOrigin.add(model)
+		for (const model of byChannel.get(channelId) ?? []) sameOrigin.add(model)
 	}
-	if (sameOrigin.size === 0) return catalog.images
+	if (sameOrigin.size === 0) return models
 	return [
-		...catalog.images.filter((model) => sameOrigin.has(model)),
-		...catalog.images.filter((model) => !sameOrigin.has(model)),
+		...models.filter((model) => sameOrigin.has(model)),
+		...models.filter((model) => !sameOrigin.has(model)),
 	]
+}
+
+export function orderImageModelsForChat(catalog: ModelCatalog, chatModel: string): string[] {
+	return orderModelsForChat(catalog.images, catalog.imagesByChannel, catalog, chatModel)
+}
+
+/** Edit-capable models, independently ordered from text-to-image generators. */
+export function orderImageEditModelsForChat(catalog: ModelCatalog, chatModel: string): string[] {
+	return orderModelsForChat(catalog.imageEdits, catalog.imageEditsByChannel, catalog, chatModel)
+}
+
+export function orderImageCandidatesForChat(catalog: ModelCatalog, chatModel: string): string[] {
+	return orderModelsForChat(
+		catalog.imageCandidates,
+		catalog.imageCandidatesByChannel,
+		catalog,
+		chatModel,
+	)
 }
 
 async function buildCatalog(): Promise<ModelCatalog> {
@@ -341,6 +511,31 @@ export async function getImageModels(chatModel?: string): Promise<string[]> {
 	// Ordered when the caller says which model holds the conversation, so a
 	// generation prefers the origin already answering for that conversation.
 	return chatModel ? orderImageModelsForChat(snapshot, chatModel) : snapshot.images
+}
+
+/** Wider endpoint-routable list used only to validate an explicit admin pin. */
+export async function getImageModelCandidates(chatModel?: string): Promise<string[]> {
+	const snapshot = await catalog.get()
+	return chatModel ? orderImageCandidatesForChat(snapshot, chatModel) : snapshot.imageCandidates
+}
+
+/** Models backed by a reachable `images/edits` endpoint. */
+export async function getImageEditModels(chatModel?: string): Promise<string[]> {
+	const snapshot = await catalog.get()
+	return chatModel ? orderImageEditModelsForChat(snapshot, chatModel) : snapshot.imageEdits
+}
+
+/**
+ * Whether any reachable channel can edit an existing image.
+ *
+ * False means the image tool must be offered as generation-only. `images/edits`
+ * is a separate endpoint that many OpenAI-compatible relays answer with 404, so
+ * this cannot be inferred from the ability to generate.
+ */
+export async function imageEditingAvailable(model?: string): Promise<boolean> {
+	const snapshot = await catalog.get()
+	if (snapshot.imageEdits.length === 0) return false
+	return model === undefined ? true : snapshot.imageEdits.includes(model)
 }
 
 /** Call after any channel/capability mutation so the next read recomputes. */

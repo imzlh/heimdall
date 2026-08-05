@@ -2,6 +2,8 @@ import { Hono } from "hono"
 import type { Settings } from "../../store/settings.ts"
 import { getSettings, updateSettings } from "../../store/settings.ts"
 import { newProxyApiKey } from "../../util/id.ts"
+import { getImageModelCandidates } from "../../core/models/discovery.ts"
+import { normalizeModelId } from "../../core/models/normalize.ts"
 
 /**
  * Global settings endpoints. The SMTP password is a secret: it is redacted on
@@ -24,6 +26,7 @@ const KEY_MASK = "••••••••"
  * inside the store's per-value limit.
  */
 const MAX_PROXY_KEY_CHARS = 4_096
+const MAX_MODEL_ID_CHARS = 512
 const MAX_EMAIL_HOST_CHARS = 253
 const MAX_EMAIL_ADDRESS_CHARS = 320
 const MAX_EMAIL_PASS_CHARS = 1_024
@@ -54,6 +57,20 @@ function settingsInputError(value: unknown): string | null {
 		value.proxyApiKey !== undefined && typeof value.proxyApiKey === "string" &&
 		value.proxyApiKey.length > MAX_PROXY_KEY_CHARS
 	) return `proxyApiKey must be at most ${MAX_PROXY_KEY_CHARS} characters`
+	if (value.imageGenerationModel !== undefined) {
+		if (typeof value.imageGenerationModel !== "string") {
+			return "imageGenerationModel must be a string"
+		}
+		if (value.imageGenerationModel.length > MAX_MODEL_ID_CHARS) {
+			return `imageGenerationModel must be at most ${MAX_MODEL_ID_CHARS} characters`
+		}
+	}
+	if (
+		value.imageGenerationEnabled !== undefined &&
+		typeof value.imageGenerationEnabled !== "boolean"
+	) {
+		return "imageGenerationEnabled must be a boolean"
+	}
 	if (value.email !== undefined) {
 		if (!isRecord(value.email)) return "email must be an object"
 		if (typeof value.email.enabled !== "boolean") return "email.enabled must be a boolean"
@@ -110,6 +127,8 @@ function settingsInputError(value: unknown): string | null {
 const SETTINGS_KEYS = [
 	"proxyApiKey",
 	"defaultCooldownMs",
+	"imageGenerationModel",
+	"imageGenerationEnabled",
 	"email",
 	"checkinSchedulerEnabled",
 	"checkinHour",
@@ -243,6 +262,17 @@ export function createSettingsApp(): Hono {
 			}, 400)
 		}
 		if (
+			patch.imageGenerationEnabled !== undefined &&
+			typeof patch.imageGenerationEnabled !== "boolean"
+		) {
+			return c.json({
+				error: {
+					message: "imageGenerationEnabled must be a boolean",
+					type: "invalid_request_error",
+				},
+			}, 400)
+		}
+		if (
 			Object.hasOwn(patch, "proxyApiKey") && patch.proxyApiKey !== undefined &&
 			typeof patch.proxyApiKey !== "string"
 		) {
@@ -252,6 +282,42 @@ export function createSettingsApp(): Hono {
 		}
 
 		const current = await getSettings()
+
+		if (patch.imageGenerationModel !== undefined) {
+			const selected = normalizeModelId(patch.imageGenerationModel)
+			if (!selected) {
+				// Clearing the field hands the choice back to the gateway. Use
+				// `imageGenerationEnabled: false` to switch generation off instead.
+				patch.imageGenerationModel = ""
+			} else {
+				// Only a pin the operator is actually changing is validated. Rejecting an
+				// unchanged one locked the whole settings page whenever the pinned
+				// channel went down: the console resends every field on every save, so
+				// editing the log size failed with an error about image generation, and
+				// the documented remedy — switching generation off — failed the same way
+				// because that request carries the pin too. The runtime already falls
+				// back to automatic selection when a pin stops being served, so a stale
+				// pin costs nothing until someone edits it.
+				const current = await getSettings()
+				const changed = normalizeModelId(current.imageGenerationModel) !== selected
+				if (changed) {
+					const candidates = await getImageModelCandidates()
+					if (!candidates.includes(selected)) {
+						return c.json({
+							error: {
+								message: candidates.length === 0
+									? "no reachable endpoint can generate images"
+									: `imageGenerationModel is not served by a reachable image-generation endpoint (available: ${
+										candidates.join(", ")
+									})`,
+								type: "invalid_request_error",
+							},
+						}, 400)
+					}
+				}
+				patch.imageGenerationModel = selected
+			}
+		}
 
 		// Disabling mail clears its stored credentials. Otherwise preserve the SMTP
 		// password when the client sends the redacted mask or leaves it empty.

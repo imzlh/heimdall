@@ -101,6 +101,16 @@ body {
 	min-width: 0;
 }
 
+/* refresh.css is loaded after this file and gives the sidebar a fixed 272px
+   width plus outer margins. Keep the collapsed state authoritative: otherwise
+   the invisible mobile drawer still occupies (and clips) most of the viewport. */
+body[x-data="chat()"] .sidebar.collapsed {
+	width: 0;
+	min-width: 0;
+	margin-left: 0;
+	margin-right: 0;
+}
+
 .sidebar-header {
 	padding: 20px 16px 12px;
 	display: flex;
@@ -271,6 +281,33 @@ body {
 	box-shadow: var(--shadow);
 }
 
+.sidebar-toggle .toggle-icon {
+	position: absolute;
+	inset: 50% auto auto 50%;
+	transform: translate(-50%, -50%);
+}
+
+.sidebar-toggle .toggle-icon.toggle-icon-enter,
+.sidebar-toggle .toggle-icon.toggle-icon-leave {
+	transition: opacity 130ms ease, transform 210ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.sidebar-toggle .toggle-icon.toggle-icon-enter-start,
+.sidebar-toggle .toggle-icon.toggle-icon-leave-end {
+	opacity: 0;
+	transform: translate(-50%, -50%) scale(0.72) rotate(var(--toggle-turn, -18deg));
+}
+
+.sidebar-toggle .toggle-icon.toggle-icon-enter-end,
+.sidebar-toggle .toggle-icon.toggle-icon-leave-start {
+	opacity: 1;
+	transform: translate(-50%, -50%) scale(1) rotate(0);
+}
+
+.toggle-icon-right {
+	--toggle-turn: 18deg;
+}
+
 .sidebar.collapsed ~ .sidebar-toggle {
 	left: 0;
 }
@@ -283,7 +320,9 @@ body {
 /* ── Main Chat Area ────────────────────────────────────────────────────────── */
 
 .chat-main {
-	flex: 1;
+	flex: 1 1 0;
+	width: 0;
+	max-width: 100%;
 	min-width: 0;
 	display: flex;
 	flex-direction: column;
@@ -433,33 +472,6 @@ body {
 	transition: all 0.2s ease;
 }
 
-.sys-panel .image-model-input {
-	width: 100%;
-	margin-top: 10px;
-	height: 42px;
-	padding: 0 14px;
-	background: var(--surface);
-	border: 1px solid var(--border);
-	border-radius: var(--radius-sm);
-	color: var(--text);
-}
-
-/* No channel advertises image generation, so there is nothing to choose. The
-   control stays visible rather than hidden: an absent picker looks like a
-   missing feature, while a disabled one plus its explanation points at the
-   channel configuration that actually needs fixing. */
-.sys-panel .image-model-input:disabled {
-	opacity: 0.6;
-	cursor: not-allowed;
-}
-
-.sys-panel .image-model-empty {
-	margin: 6px 0 0;
-	color: var(--text-muted);
-	font-size: 12px;
-	line-height: 1.5;
-}
-
 .sys-panel textarea:focus {
 	border-color: var(--accent);
 	box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.18);
@@ -468,6 +480,7 @@ body {
 /* ── Messages ──────────────────────────────────────────────────────────────── */
 
 .messages {
+	position: relative;
 	flex: 1;
 	/* min-height: 0 让 flex 子项真的可以收缩并自己滚动，而不是把输入区挤出视口 */
 	min-height: 0;
@@ -479,9 +492,17 @@ body {
 	overscroll-behavior: contain;
 	/* 预留滚动条槽位，消息流出现/消失滚动条时不再左右抖动 */
 	scrollbar-gutter: stable;
+	transition: opacity 150ms ease, transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.messages.is-conversation-loading {
+	opacity: 0.52;
+	transform: translateY(3px);
 }
 
 .empty-state {
+	position: absolute;
+	inset: 0;
 	display: flex;
 	flex-direction: column;
 	align-items: center;
@@ -490,6 +511,23 @@ body {
 	gap: 16px;
 	color: var(--text-secondary);
 	padding: 32px 24px;
+}
+
+.empty-state-enter,
+.empty-state-leave {
+	transition: opacity 180ms ease, transform 280ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.empty-state-enter-start,
+.empty-state-leave-end {
+	opacity: 0;
+	transform: translateY(8px) scale(0.985);
+}
+
+.empty-state-enter-end,
+.empty-state-leave-start {
+	opacity: 1;
+	transform: translateY(0) scale(1);
 }
 
 .empty-logo {
@@ -743,28 +781,1223 @@ body {
 	overflow-wrap: anywhere;
 }
 
+.reasoning-flow {
+	margin: 6px 0 12px;
+	color: var(--text-muted);
+	font-size: 13px;
+}
+
+.reasoning-placeholder {
+	display: inline-flex;
+	align-items: center;
+	min-height: 24px;
+}
+
+.reasoning-disclosure summary {
+	display: flex;
+	align-items: center;
+	width: fit-content;
+	max-width: min(100%, 640px);
+	min-height: 24px;
+	gap: 7px;
+	cursor: pointer;
+	user-select: none;
+	list-style: none;
+}
+
+.reasoning-disclosure summary::-webkit-details-marker {
+	display: none;
+}
+
+.reasoning-label {
+	min-width: 0;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.reasoning-flow.is-live > span,
+.reasoning-flow.is-live .reasoning-label {
+	color: transparent;
+	background: linear-gradient(
+		90deg,
+		var(--text-muted) 15%,
+		var(--text) 42%,
+		var(--text-muted) 68%
+	);
+	background-size: 240% 100%;
+	background-clip: text;
+	-webkit-background-clip: text;
+	animation: reasoning-flow 1.8s linear infinite;
+}
+
+.reasoning-chevron {
+	width: 6px;
+	height: 6px;
+	flex: 0 0 auto;
+	border-right: 1.5px solid currentColor;
+	border-bottom: 1.5px solid currentColor;
+	transform: rotate(45deg) translateY(-1px);
+	transition: transform 0.18s ease;
+}
+
+.reasoning-disclosure[open] .reasoning-chevron {
+	transform: rotate(225deg) translate(-1px, -1px);
+}
+
+.reasoning-content {
+	max-height: 320px;
+	overflow: auto;
+	margin: 7px 0 0 2px;
+	padding: 1px 0 1px 14px;
+	border-left: 1px solid var(--border);
+	color: var(--text-secondary);
+	line-height: 1.55;
+}
+
+.reasoning-content > :first-child {
+	margin-top: 0;
+}
+
+.reasoning-content > :last-child {
+	margin-bottom: 0;
+}
+
+@keyframes reasoning-flow {
+	to {
+		background-position: -240% 0;
+	}
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.reasoning-flow.is-live > span,
+	.reasoning-flow.is-live .reasoning-label {
+		animation: none;
+		color: var(--text-muted);
+		background: none;
+	}
+
+	.reasoning-chevron {
+		transition: none;
+	}
+}
+
 .asset-figure {
 	margin: 12px 0;
 }
 
 .asset-figure img {
 	display: block;
-	max-width: min(520px, 100%);
+	max-width: min(400px, 100%);
 	max-height: 420px;
 	object-fit: contain;
 	border-radius: var(--radius);
-	border: 1px solid var(--border);
+	border: 0;
 	background: var(--surface);
 }
 
-.asset-figure figcaption {
+/* A caption from the pre-toolbar renderer carried a filename and a reference
+   button, neither of which belongs under the picture. The current renderer emits
+   a caption only to mark an edited image, so that one is shown and everything
+   else stays hidden. */
+.asset-figure figcaption:not(.asset-edited) {
+	display: none !important;
+}
+
+.asset-figure figcaption.asset-edited {
 	margin-top: 6px;
-	font-size: 12px;
 	color: var(--text-muted);
+	font-size: 11px;
+	overflow-wrap: anywhere;
+}
+
+/* Compatibility for a browser still running the pre-toolbar renderer: never
+   let its reference action sit inside the image caption. The current renderer
+   creates no caption and only the icon button in `.msg-actions`. */
+.asset-figure figcaption button,
+.asset-figure figcaption [data-reference-asset-id] {
+	display: none !important;
+}
+
+.image-generation-card {
+	display: grid;
+	width: min(400px, 100%);
+	margin: 12px 0;
+}
+
+.image-generation-preview {
+	position: relative;
+	display: block;
+	width: 100%;
+	aspect-ratio: 1;
+	overflow: hidden;
+	border: 0;
+	border-radius: 18px;
+	background: color-mix(in srgb, var(--surface-2) 92%, var(--accent) 8%);
+}
+
+.image-generation-card.is-generating .image-generation-preview::after {
+	content: "";
+	position: absolute;
+	inset: 0;
+	background: linear-gradient(
+		105deg,
+		transparent 30%,
+		color-mix(in srgb, var(--text) 7%, transparent) 46%,
+		transparent 62%
+	);
+	transform: translateX(-100%);
+	animation: image-generation-shimmer 1.8s ease-in-out infinite;
+}
+
+.image-generation-status {
+	position: absolute;
+	left: 14px;
+	bottom: 14px;
+	display: inline-flex;
+	align-items: center;
+	gap: 7px;
+	padding: 7px 10px;
+	border-radius: 999px;
+	background: color-mix(in srgb, var(--surface) 88%, transparent);
+	box-shadow: 0 4px 18px rgba(0, 0, 0, 0.08);
+	backdrop-filter: blur(8px);
+	white-space: nowrap;
+	font-size: 12px;
+	font-weight: 600;
+	color: var(--text-secondary);
+}
+
+.image-generation-spinner {
+	width: 10px;
+	height: 10px;
+	border-radius: 50%;
+	background: var(--accent);
+	box-shadow: 0 0 0 4px color-mix(in srgb, var(--accent) 15%, transparent);
+	animation: image-generation-pulse 1.2s ease-in-out infinite;
+}
+
+.image-generation-failure {
+	display: flex;
+	align-items: flex-start;
+	gap: 9px;
+	width: min(400px, 100%);
+	margin: 10px 0;
+	padding: 10px 12px;
+	border: 0;
+	border-radius: 14px;
+	background: color-mix(in srgb, var(--danger) 7%, transparent);
+	color: var(--danger);
+}
+
+.image-generation-failure-icon {
+	flex: 0 0 auto;
+	font-weight: 700;
+}
+
+.image-generation-failure-copy {
+	min-width: 0;
+	display: grid;
+	gap: 2px;
+}
+
+.image-generation-failure-copy strong {
+	font-size: 12px;
+}
+
+.image-generation-failure-copy small {
+	color: var(--text-muted);
+	font-size: 11px;
+	overflow-wrap: anywhere;
+}
+
+@keyframes image-generation-shimmer {
+	to {
+		transform: translateX(100%);
+	}
+}
+
+@keyframes image-generation-pulse {
+	50% {
+		opacity: 0.45;
+		transform: scale(0.82);
+	}
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.image-generation-card.is-generating .image-generation-preview::after,
+	.image-generation-spinner {
+		animation: none;
+	}
 }
 
 .message-error {
 	color: var(--danger);
+}
+
+/* ── Ask user tool ───────────────────────────────────────────────────────── */
+
+.ask-user-card {
+	position: relative;
+	display: grid;
+	width: min(640px, 100%);
+	margin: 16px 0 10px;
+	overflow: hidden;
+	border: 1px solid color-mix(in srgb, var(--accent) 24%, var(--border));
+	border-radius: 20px;
+	background:
+		linear-gradient(145deg, color-mix(in srgb, var(--accent) 7%, transparent), transparent 42%),
+		color-mix(in srgb, var(--surface) 96%, var(--surface-2));
+	box-shadow: 0 16px 42px rgba(0, 0, 0, 0.14), 0 1px 0 rgba(255, 255, 255, 0.04) inset;
+}
+
+.ask-user-heading {
+	display: grid;
+	grid-template-columns: auto minmax(0, 1fr) auto;
+	align-items: center;
+	gap: 12px;
+	padding: 18px 20px 16px;
+	border-bottom: 1px solid color-mix(in srgb, var(--border) 74%, transparent);
+}
+
+.ask-user-heading-icon {
+	display: grid;
+	width: 38px;
+	height: 38px;
+	place-items: center;
+	border-radius: 12px;
+	background: color-mix(in srgb, var(--accent) 15%, var(--surface));
+	color: var(--accent);
+}
+
+.ask-user-heading-icon svg {
+	width: 21px;
+	height: 21px;
+}
+
+.ask-user-heading-copy {
+	min-width: 0;
+}
+
+.ask-user-eyebrow {
+	display: block;
+	margin-bottom: 1px;
+	color: var(--accent);
+	font-size: 12px;
+	font-weight: 750;
+	letter-spacing: 0.09em;
+	line-height: 1.4;
+	text-transform: uppercase;
+}
+
+.ask-user-heading h3 {
+	color: var(--text);
+	font-size: 16px;
+	font-weight: 720;
+	line-height: 1.4;
+}
+
+.ask-user-heading p {
+	margin-top: 2px;
+	color: var(--text-muted);
+	font-size: 11px;
+	line-height: 1.45;
+}
+
+.ask-user-count {
+	min-width: 45px;
+	padding: 5px 8px;
+	border: 1px solid color-mix(in srgb, var(--accent) 18%, var(--border));
+	border-radius: 999px;
+	background: color-mix(in srgb, var(--accent) 7%, transparent);
+	color: var(--text-secondary);
+	font-size: 10px;
+	font-variant-numeric: tabular-nums;
+	font-weight: 700;
+	text-align: center;
+}
+
+/**
+ * One question at a time.
+ *
+ * Answered steps collapse to a single recap line and upcoming ones are not shown
+ * at all, so the question being asked is the only thing occupying space. This is
+ * what lets the composer below stay the sole text input: with exactly one
+ * question active, whatever the user types unambiguously answers it.
+ */
+.ask-user-step.is-upcoming {
+	display: none;
+}
+
+/* The active question fades in where the previous one collapsed away, so
+   advancing reads as one movement rather than two unrelated jumps. Slightly
+   faster than the island itself and started after it, so the height settles
+   first and the content lands into a stable box. */
+.ask-user-step.is-active > .ask-user-question {
+	animation: ask-user-step-in 0.3s var(--island-ease, ease-out) both;
+	animation-delay: 0.06s;
+}
+
+@keyframes ask-user-step-in {
+	from {
+		opacity: 0;
+		transform: translateY(7px);
+	}
+	to {
+		opacity: 1;
+		transform: translateY(0);
+	}
+}
+
+/* A recap line arriving in place of the question it replaces. */
+.ask-user-step.is-done > .ask-user-recap {
+	animation: ask-user-recap-in 0.26s var(--island-ease, ease-out) both;
+}
+
+@keyframes ask-user-recap-in {
+	from {
+		opacity: 0;
+	}
+	to {
+		opacity: 1;
+	}
+}
+
+/**
+ * Options arrive in a short stagger.
+ *
+ * `--option-index` is set per button in the markup; before this it was set and
+ * never read, so the declared stagger did nothing at all. Capped by using a small
+ * step: four options finish within 90ms of each other, which reads as one gesture
+ * rather than a queue.
+ */
+.ask-user-step.is-active .ask-user-option {
+	animation: ask-user-option-in 0.26s var(--island-ease, ease-out) both;
+	animation-delay: calc(var(--option-index, 0) * 34ms + 0.1s);
+}
+
+@keyframes ask-user-option-in {
+	from {
+		opacity: 0;
+		transform: translateY(4px);
+	}
+	to {
+		opacity: 1;
+		transform: translateY(0);
+	}
+}
+
+.ask-user-recap {
+	display: flex;
+	align-items: baseline;
+	gap: 8px;
+	width: 100%;
+	padding: 9px 20px;
+	border: 0;
+	border-bottom: 1px solid color-mix(in srgb, var(--border) 55%, transparent);
+	background: transparent;
+	color: var(--text-muted);
+	font: inherit;
+	font-size: 12px;
+	text-align: left;
+	cursor: pointer;
+}
+
+.ask-user-recap:hover:not(:disabled) {
+	background: color-mix(in srgb, var(--accent) 6%, transparent);
+}
+
+.ask-user-recap-mark {
+	display: inline-flex;
+	flex: 0 0 auto;
+	transform: translateY(2px);
+	color: var(--accent);
+}
+
+.ask-user-recap-mark svg {
+	width: 13px;
+	height: 13px;
+}
+
+.ask-user-recap small {
+	flex: 0 0 auto;
+	font-size: 11px;
+	font-weight: 650;
+}
+
+.ask-user-recap strong {
+	overflow: hidden;
+	flex: 1 1 auto;
+	color: var(--text-secondary);
+	font-size: 12px;
+	font-weight: 600;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.ask-user-recap em {
+	flex: 0 0 auto;
+	color: var(--accent);
+	font-size: 11px;
+	font-style: normal;
+	font-weight: 650;
+}
+
+/**
+ * Points at the composer, which is where every answer is typed.
+ *
+ * Centred with a downward arrow rather than left-aligned bold text: as a plain
+ * line directly under the option list it read as one more option, which is the
+ * opposite of what it says. It carries no rule of its own — the dock's option
+ * list is already bounded top and bottom, so a third divider here stacked three
+ * lines in a row.
+ */
+.ask-user-typehint {
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	gap: 5px;
+	margin: 11px 0 0;
+	color: var(--text-muted);
+	font-size: 11.5px;
+	font-weight: 400;
+	text-align: center;
+}
+
+.ask-user-typehint svg {
+	width: 13px;
+	height: 13px;
+	flex: 0 0 auto;
+	stroke-linecap: round;
+	stroke-linejoin: round;
+	opacity: 0.75;
+}
+
+/**
+ * `<fieldset>` needs its UA styling fully reset, not just its border.
+ *
+ * Clearing `border` alone left the element's default `min-inline-size:
+ * min-content` and background in place, which rendered the question and its
+ * options inside a stray lighter rounded panel nested in the card — visible as a
+ * second surface with its own corners around content that is already on one.
+ *
+ * `display: grid` additionally opts the box out of the special fieldset layout in
+ * which a `<legend>` is placed in the *border* box: as a plain grid item the
+ * question label sits inside the padding it was given, instead of riding up
+ * against the sticky header directly above it.
+ */
+.ask-user-question {
+	display: grid;
+	min-width: 0;
+	min-inline-size: 0;
+	margin: 0;
+	padding: 18px 20px 20px;
+	border: 0;
+	background: transparent;
+}
+
+.ask-user-question + .ask-user-question {
+	border-top: 1px solid color-mix(in srgb, var(--border) 70%, transparent);
+}
+
+.ask-user-question-meta {
+	display: flex;
+	align-items: center;
+	gap: 7px;
+	width: 100%;
+	margin: 0;
+	padding: 0;
+	color: var(--text-muted);
+	font-size: 10px;
+	font-weight: 700;
+	letter-spacing: 0.04em;
+	line-height: 1.4;
+	text-transform: uppercase;
+}
+
+.ask-user-question-index {
+	display: inline-grid;
+	width: 19px;
+	height: 19px;
+	place-items: center;
+	border-radius: 6px;
+	background: color-mix(in srgb, var(--accent) 11%, var(--surface-2));
+	color: var(--accent);
+	font-size: 9px;
+	font-variant-numeric: tabular-nums;
+}
+
+/**
+ * "可多选" marker.
+ *
+ * Multi-select is otherwise invisible until the second click reveals that the
+ * first selection stayed, by which point the user has already assumed the
+ * question was single-choice and moved on.
+ */
+.ask-user-hint {
+	padding: 2px 6px;
+	border-radius: 999px;
+	background: color-mix(in srgb, var(--accent) 10%, transparent);
+	color: var(--accent);
+	font-size: 9px;
+	font-style: normal;
+	font-weight: 750;
+}
+
+.ask-user-prompt {
+	margin: 7px 0 12px;
+	color: var(--text);
+	font-size: 14px;
+	font-weight: 620;
+	line-height: 1.55;
+}
+
+.ask-user-options {
+	display: grid;
+	grid-template-columns: minmax(0, 1fr);
+	gap: 8px;
+}
+
+.ask-user-option {
+	display: flex;
+	align-items: flex-start;
+	min-width: 0;
+	min-height: 58px;
+	gap: 10px;
+	padding: 11px 12px;
+	text-align: left;
+	border: 1px solid color-mix(in srgb, var(--border) 88%, transparent);
+	border-radius: 13px;
+	background: color-mix(in srgb, var(--surface-2) 52%, transparent);
+	color: var(--text-secondary);
+	cursor: pointer;
+	transition: border-color 0.16s ease, background 0.16s ease, color 0.16s ease,
+		transform 0.16s ease, box-shadow 0.16s ease;
+}
+
+.ask-user-option:hover {
+	border-color: color-mix(in srgb, var(--accent) 36%, var(--border));
+	background: color-mix(in srgb, var(--accent) 7%, var(--surface-2));
+	color: var(--text);
+	transform: translateY(-1px);
+}
+
+.ask-user-option:focus-visible {
+	outline: 2px solid var(--accent);
+	outline-offset: 2px;
+}
+
+.ask-user-option.selected {
+	border-color: color-mix(in srgb, var(--accent) 72%, transparent);
+	background: color-mix(in srgb, var(--accent) 12%, var(--surface));
+	color: var(--text);
+	box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 24%, transparent) inset;
+}
+
+.ask-user-option-marker {
+	position: relative;
+	flex: 0 0 auto;
+	width: 17px;
+	height: 17px;
+	margin-top: 1px;
+	border: 1.5px solid color-mix(in srgb, var(--text-muted) 64%, transparent);
+	border-radius: 50%;
+	background: color-mix(in srgb, var(--surface) 70%, transparent);
+	transition: border-color 0.16s ease, background 0.16s ease;
+}
+
+.ask-user-option-marker.is-multi {
+	border-radius: 5px;
+}
+
+.ask-user-option-marker:not(.is-multi)::after {
+	position: absolute;
+	inset: 3px;
+	border-radius: 50%;
+	background: var(--accent);
+	content: "";
+	opacity: 0;
+	transform: scale(0.45);
+	transition: opacity 0.15s ease, transform 0.15s ease;
+}
+
+/* Matches the radio dot's transition. Without it the multi-select tick popped in
+   at full size while the single-select dot eased, so the two kinds of option gave
+   different feedback for the same click. */
+.ask-user-option-marker svg {
+	width: 100%;
+	height: 100%;
+	stroke: white;
+	stroke-linecap: round;
+	stroke-linejoin: round;
+	stroke-width: 2;
+	opacity: 0;
+	transform: scale(0.6);
+	transition: opacity 0.15s ease, transform 0.15s ease;
+}
+
+.ask-user-option.selected .ask-user-option-marker {
+	border-color: var(--accent);
+}
+
+.ask-user-option.selected .ask-user-option-marker.is-multi {
+	background: var(--accent);
+}
+
+.ask-user-option.selected .ask-user-option-marker:not(.is-multi)::after,
+.ask-user-option.selected .ask-user-option-marker svg {
+	opacity: 1;
+	transform: scale(1);
+}
+
+.ask-user-option-copy {
+	display: grid;
+	min-width: 0;
+	gap: 2px;
+}
+
+.ask-user-option strong {
+	overflow-wrap: anywhere;
+	font-size: 12px;
+	font-weight: 680;
+	line-height: 1.4;
+}
+
+.ask-user-option small {
+	display: block;
+	overflow-wrap: anywhere;
+	color: var(--text-muted);
+	font-size: 11px;
+	font-weight: 400;
+	line-height: 1.4;
+}
+
+/**
+ * An option with no description is one line, not two.
+ *
+ * The description is `x-if`d rather than `x-show`n precisely so this matches:
+ * `x-show` would leave an empty `<small>` in the DOM, every option would keep the
+ * two-line height, and a bare label would render floating in whitespace. Placed
+ * after the base rule so it wins the same-specificity tie on `min-height`.
+ */
+.ask-user-option:not(:has(small)) {
+	min-height: 44px;
+	align-items: center;
+}
+
+.ask-user-option:disabled {
+	opacity: 0.5;
+	cursor: default;
+	transform: none;
+}
+
+/**
+ * The answered trace: one quiet line, not a card.
+ *
+ * The reply is already visible in the assistant's next turn, and the answer used
+ * to be shown twice over — once as this block and again as a user bubble. Both
+ * were removed in favour of a single inline line that says what was chosen
+ * without competing with the conversation around it.
+ */
+.ask-user-answered {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: baseline;
+	gap: 6px 14px;
+	margin: 8px 0 2px;
+	padding: 7px 12px;
+	border-radius: 10px;
+	background: color-mix(in srgb, var(--surface) 70%, transparent);
+	color: var(--text-muted);
+	font-size: 12px;
+}
+
+.ask-user-answered > svg {
+	width: 13px;
+	height: 13px;
+	flex: 0 0 auto;
+	/* Optical alignment: baseline on a flex item puts the glyph too low. */
+	transform: translateY(2px);
+	color: var(--accent);
+}
+
+.ask-user-answered-item {
+	display: inline-flex;
+	align-items: baseline;
+	gap: 5px;
+	min-width: 0;
+}
+
+.ask-user-answered-item small {
+	flex: 0 0 auto;
+	color: var(--text-muted);
+	font-size: 11px;
+	font-weight: 650;
+}
+
+.ask-user-answered-item strong {
+	overflow-wrap: anywhere;
+	color: var(--text-secondary);
+	font-size: 12px;
+	font-weight: 600;
+}
+
+.ask-user-dock .ask-user-card {
+	width: 100%;
+	margin: 0;
+}
+
+@media (max-width: 560px) {
+	.ask-user-card {
+		margin: 12px 0 8px;
+		border-radius: 16px;
+	}
+
+	.ask-user-heading {
+		grid-template-columns: auto minmax(0, 1fr);
+		padding: 15px;
+	}
+
+	.ask-user-heading-icon {
+		width: 34px;
+		height: 34px;
+	}
+
+	.ask-user-count {
+		display: none !important;
+	}
+
+	.ask-user-question {
+		padding: 16px 15px 18px;
+	}
+
+	.ask-user-options {
+		grid-template-columns: 1fr;
+	}
+
+	.ask-user-option {
+		min-height: 50px;
+	}
+
+	.ask-user-dock {
+		max-height: min(48dvh, 460px);
+		margin-bottom: -1px;
+	}
+}
+
+/* Pending questions are not a card placed above the composer. The composer is
+   the island: its base stays anchored while this reveal grows from that base. */
+
+/**
+ * The composer and the question above it are one surface.
+ *
+ * Laid out as a grid whose first row is the dock, because a
+ * `grid-template-rows: 0fr → 1fr` transition animates to the content's *real*
+ * height. Answering a question swaps a full question block for a one-line recap,
+ * so that height changes a lot at exactly the moment the interaction most needs
+ * motion — previously it jumped instantly, since `max-height` cannot animate to
+ * an unknown height without a hardcoded guess that clips tall questions.
+ */
+/**
+ * The island is one continuous surface, not a card that appears above another.
+ *
+ * Everything that moves when a question opens or closes shares one duration and
+ * one curve, declared here as custom properties so the dock and the composer
+ * cannot drift apart. Earlier revisions ran the dock's entrance as a keyframe
+ * animation while the height ran as a transition: two independent timelines, so
+ * the panel grew as an empty box and its contents arrived a beat later.
+ *
+ * The curve is a soft overshoot-free ease-out — the height is the thing being
+ * read, and a spring on height reads as a wobble rather than as weight.
+ */
+.composer-island {
+	--island-duration: 0.42s;
+	--island-ease: cubic-bezier(0.32, 0.72, 0, 1);
+	display: grid;
+	width: min(860px, 100%);
+	grid-template-rows: 0fr auto;
+	margin: 0 auto;
+	/* Deliberately NOT `overflow: hidden`. The dock's own slot already clips the
+	   animated row, so clipping here bought nothing and broke the reasoning-effort
+	   menu, which is absolutely positioned above the composer and was silently cut
+	   off — the button toggled, the panel was just never painted. */
+	border: 1px solid color-mix(in srgb, var(--border) 76%, transparent);
+	border-radius: 25px;
+	background: var(--chat-raised, var(--input-bg));
+	box-shadow: 0 12px 38px rgba(0, 0, 0, 0.18);
+	transform-origin: bottom center;
+	isolation: isolate;
+	transition: grid-template-rows var(--island-duration) var(--island-ease),
+		border-radius var(--island-duration) var(--island-ease),
+		box-shadow var(--island-duration) var(--island-ease),
+		border-color 0.22s ease,
+		background 0.22s ease;
+}
+
+.composer-island > .input-box {
+	width: 100%;
+	max-width: none;
+	margin: 0;
+	border: 0;
+	background: transparent;
+	box-shadow: none;
+	backdrop-filter: none;
+	-webkit-backdrop-filter: none;
+}
+
+.composer-island.is-asking {
+	grid-template-rows: 1fr auto;
+	border-color: color-mix(in srgb, var(--accent) 20%, var(--border));
+	border-radius: 26px;
+	background: color-mix(in srgb, var(--chat-raised, var(--input-bg)) 96%, var(--accent) 4%);
+	box-shadow: 0 24px 64px rgba(0, 0, 0, 0.24);
+}
+
+.composer-island:focus-within {
+	border-color: color-mix(in srgb, var(--accent) 38%, var(--border));
+	box-shadow: 0 18px 48px rgba(0, 0, 0, 0.2);
+}
+
+/**
+ * The dock has no entrance animation of its own.
+ *
+ * Its height comes from the island's grid row and its fade rides the same
+ * timeline, so there is exactly one thing moving. `max-height` is deliberately
+ * absent: it would cap the row at a fixed value, so a short question animated as
+ * though it were 640px tall and the growth stopped matching the content. The
+ * scroll ceiling lives on the slot instead, which is not the animated box.
+ */
+/**
+ * The dock has no entrance animation of its own.
+ *
+ * Its height comes from the island's grid row and its fade rides the same
+ * timeline, so there is exactly one thing moving. Scrolling lives here rather
+ * than on the animated row above: `overflow-y: auto` on that row would make it a
+ * scroll container, giving it a definite block size — and a definite size is
+ * exactly what prevents a `0fr → 1fr` row from interpolating at all.
+ */
+.ask-user-dock {
+	position: relative;
+	z-index: 1;
+	width: 100%;
+	max-height: min(60dvh, 640px);
+	margin: 0;
+	overflow-x: hidden;
+	overflow-y: auto;
+	border: 0;
+	border-radius: 0;
+	background: transparent;
+	box-shadow: none;
+	opacity: 1;
+	transform: translateY(0);
+	overscroll-behavior: contain;
+	scrollbar-gutter: stable both-edges;
+	transition: opacity var(--island-duration) var(--island-ease),
+		transform var(--island-duration) var(--island-ease);
+}
+
+/* Closed state: the slot's row is collapsing, so the contents travel with it
+   instead of vanishing at the moment the height starts to change. */
+.composer-island:not(.is-asking) .ask-user-dock {
+	opacity: 0;
+	transform: translateY(8px);
+}
+
+/**
+ * The animated row clips, but must NOT scroll.
+ *
+ * `overflow-y: auto` here made this a scroll container, which gives the box a
+ * definite block size — and a definite size is precisely what stops a `0fr → 1fr`
+ * row from interpolating, so the height jumped straight to its final value. That
+ * is why the expansion never animated no matter how the transition was declared.
+ * `clip` gives the clipping the collapse needs without establishing a scrollport.
+ */
+.composer-island > .ask-user-dock-slot {
+	min-height: 0;
+	/* Rounds the top corners, which the island itself used to do before its
+	   `overflow: hidden` was removed for the reasoning menu. Only the top: the
+	   bottom of this slot meets the composer, not the island's edge. */
+	border-radius: 24px 24px 0 0;
+	overflow: clip;
+}
+
+/* Scrolling belongs to the dock, one level inside the animated row. */
+
+.ask-user-dock .ask-user-card {
+	display: block;
+	width: 100%;
+	margin: 0;
+	overflow: visible;
+	border: 0;
+	border-radius: 0;
+	background: transparent;
+	box-shadow: none;
+}
+
+.ask-user-dock .ask-user-heading {
+	position: sticky;
+	top: 0;
+	z-index: 2;
+	display: grid;
+	grid-template-columns: auto minmax(0, 1fr) auto;
+	align-items: center;
+	gap: 10px;
+	padding: 17px 20px 14px;
+	border-bottom: 0;
+	background: color-mix(in srgb, var(--chat-raised, var(--input-bg)) 94%, transparent);
+	backdrop-filter: blur(20px);
+}
+
+.ask-user-status-dot {
+	width: 8px;
+	height: 8px;
+	border-radius: 50%;
+	background: var(--accent);
+	box-shadow: 0 0 0 5px color-mix(in srgb, var(--accent) 14%, transparent);
+}
+
+.ask-user-dock .ask-user-heading-copy {
+	display: grid;
+	gap: 1px;
+}
+
+.ask-user-dock .ask-user-heading h3 {
+	font-size: 15px;
+	font-weight: 680;
+	line-height: 1.35;
+}
+
+.ask-user-dock .ask-user-heading p {
+	margin: 0;
+	font-size: 12px;
+	line-height: 1.45;
+}
+
+.ask-user-dock .ask-user-count {
+	min-width: 40px;
+	padding: 4px 8px;
+	border: 0;
+	background: color-mix(in srgb, var(--text) 6%, transparent);
+	font-size: 12px;
+}
+
+.ask-user-dock .ask-user-question {
+	padding: 14px 20px 18px;
+}
+
+.ask-user-dock .ask-user-question + .ask-user-question {
+	border-top: 1px solid color-mix(in srgb, var(--border) 58%, transparent);
+}
+
+.ask-user-dock .ask-user-question-meta {
+	gap: 8px;
+	font-size: 13px;
+	font-weight: 620;
+	letter-spacing: 0;
+	line-height: 1.4;
+	text-transform: none;
+}
+
+.ask-user-dock .ask-user-question-index {
+	width: 20px;
+	height: 20px;
+	border-radius: 50%;
+	font-size: 11px;
+}
+
+.ask-user-dock .ask-user-hint {
+	padding: 2px 7px;
+	font-size: 11px;
+}
+
+.ask-user-dock .ask-user-prompt {
+	margin: 9px 0 14px;
+	font-size: 16px;
+	font-weight: 650;
+	line-height: 1.5;
+}
+
+.ask-user-dock .ask-user-options {
+	display: grid;
+	grid-template-columns: minmax(0, 1fr);
+	gap: 0;
+	overflow: visible;
+	border-top: 1px solid color-mix(in srgb, var(--border) 68%, transparent);
+	border-bottom: 1px solid color-mix(in srgb, var(--border) 68%, transparent);
+	border-radius: 0;
+}
+
+.ask-user-dock .ask-user-option,
+.ask-user-dock .ask-user-option:not(:has(small)) {
+	min-height: 52px;
+	align-items: center;
+	gap: 12px;
+	padding: 11px 2px;
+	border: 0;
+	border-bottom: 1px solid color-mix(in srgb, var(--border) 56%, transparent);
+	border-radius: 0;
+	background: transparent;
+	transform: none;
+}
+
+.ask-user-dock .ask-user-option:last-child {
+	border-bottom: 0;
+}
+
+.ask-user-dock .ask-user-option:hover {
+	border-color: color-mix(in srgb, var(--border) 56%, transparent);
+	background: color-mix(in srgb, var(--accent) 6%, transparent);
+	transform: none;
+}
+
+.ask-user-dock .ask-user-option.selected {
+	background: color-mix(in srgb, var(--accent) 10%, transparent);
+	box-shadow: none;
+}
+
+.ask-user-dock .ask-user-option-marker {
+	width: 18px;
+	height: 18px;
+	margin: 0;
+}
+
+.ask-user-dock .ask-user-option-copy {
+	gap: 3px;
+}
+
+.ask-user-dock .ask-user-option strong {
+	font-size: 14px;
+	font-weight: 620;
+	line-height: 1.4;
+}
+
+.ask-user-dock .ask-user-option small {
+	font-size: 13px;
+	line-height: 1.5;
+}
+
+.ask-user-dock .ask-user-recap {
+	padding: 11px 22px;
+	font-size: 13px;
+}
+
+.ask-user-dock .ask-user-recap small,
+.ask-user-dock .ask-user-recap em {
+	font-size: 12px;
+}
+
+.ask-user-dock .ask-user-recap strong {
+	font-size: 13px;
+}
+
+.ask-user-dock .ask-user-typehint {
+	margin-top: 12px;
+	font-size: 12.5px;
+}
+
+@media (max-width: 560px) {
+	/* The ceiling belongs to the dock, which is the scroll container. Putting it on
+	   the slot would give the animated row a definite size and kill the expansion. */
+	.ask-user-dock {
+		max-height: min(60dvh, 540px);
+		border-radius: 0;
+	}
+
+	.ask-user-dock .ask-user-heading {
+		grid-template-columns: auto minmax(0, 1fr) auto;
+		padding: 15px 15px 12px;
+	}
+
+	.ask-user-dock .ask-user-count {
+		display: inline-block !important;
+	}
+
+	.ask-user-dock .ask-user-question {
+		padding: 15px 15px 18px;
+	}
+
+	.composer-island.is-asking {
+		border-radius: 22px;
+	}
+}
+
+/**
+ * Reduced motion keeps *shape*, drops *travel*.
+ *
+ * The blanket `transition-duration: 0.01ms !important` in `refresh.css` is the
+ * right default for decorative motion, but applying it to the island's expansion
+ * removed the one cue that says "this panel grew out of the composer you were
+ * already looking at". Windows itself works this way: turning animations off
+ * still keeps essential feedback like a button's press response.
+ *
+ * So size and opacity stay, at a shortened duration. What goes is translation and
+ * staggering — vestibular triggers are movement across the screen, not a box
+ * changing size in place. WCAG 2.3.3 targets exactly that distinction.
+ */
+@media (prefers-reduced-motion: reduce) {
+	/* Content arrives without sliding. Not `animation: none`: these keyframes use
+	   `both`, so removing them entirely would leave the opacity:0 start frame
+	   applied and the content simply would not appear. */
+	.ask-user-step.is-active > .ask-user-question,
+	.ask-user-step.is-done > .ask-user-recap,
+	.ask-user-step.is-active .ask-user-option {
+		animation-delay: 0ms !important;
+		animation-duration: 140ms !important;
+		animation-name: ask-user-fade-in !important;
+	}
+
+	/* The expansion itself survives, shortened. `!important` is required: it is
+	   competing with the global reset, not with an authored rule. */
+	.input-area .composer-island {
+		transition-duration: 200ms !important;
+	}
+
+	.input-area .composer-island .input-box textarea,
+	.ask-user-dock {
+		transition-duration: 160ms !important;
+	}
+
+	/* Travel is what reduced motion is actually about, so the dock only fades. */
+	.composer-island:not(.is-asking) .ask-user-dock {
+		transform: none;
+	}
+
+	.input-area .composer-island:not(.is-asking):focus-within,
+	.input-area .composer-island.is-asking:focus-within {
+		transform: none;
+	}
+
+	/* Selection feedback is the closest thing here to a button's press response —
+	   the reason to keep it is the same reason Windows keeps that one. Without it a
+	   click on an option is indistinguishable from a click that did not register. */
+	.ask-user-option,
+	.ask-user-option-marker,
+	.ask-user-option-marker svg,
+	.ask-user-option-marker:not(.is-multi)::after {
+		transition-duration: 120ms !important;
+	}
+
+	/* Hover lift is decoration, not feedback. */
+	.ask-user-option:hover {
+		transform: none;
+	}
+
+	/* The send button's press response: the direct analogue of the one animation
+	   Windows keeps when animations are switched off. A control that does not
+	   acknowledge a press reads as broken, which is a worse accessibility outcome
+	   than a 100ms scale. */
+	.input-area .composer-island .send-btn {
+		transition-duration: 100ms !important;
+	}
+}
+
+@keyframes ask-user-fade-in {
+	from {
+		opacity: 0;
+	}
+	to {
+		opacity: 1;
+	}
 }
 
 /* ── Code Blocks ───────────────────────────────────────────────────────────── */
@@ -893,20 +2126,38 @@ body {
 	border-color: var(--text-muted);
 }
 
+.conv-item.disabled {
+	opacity: 0.55;
+	cursor: not-allowed;
+}
+
+.conv-item.disabled .conv-title {
+	cursor: not-allowed !important;
+}
+
 /* ── Streaming Cursor ──────────────────────────────────────────────────────── */
 
 .cursor {
 	display: inline-block;
 	width: 8px;
 	height: 16px;
-	background: var(--accent);
+	background: transparent;
 	margin-left: 4px;
 	border-radius: 2px;
-	/* 硬闪 step-end 比较刺眼，改成呼吸式淡入淡出，信息量相同但更安静。
-	   refresh.css 的 prefers-reduced-motion 规则会用 !important 把动画停掉，
-	   届时光标以静态方块常驻，仍然可见。 */
-	animation: cursorBreathe 1.2s ease-in-out infinite;
 	vertical-align: middle;
+}
+
+/* Keep the cursor's status pulse on a child layer. Alpine owns opacity and
+   transform on `.cursor` while it enters and leaves; putting both animations on
+   the same element made the perpetual keyframes override the fade transition. */
+.cursor::after {
+	content: "";
+	display: block;
+	width: 100%;
+	height: 100%;
+	border-radius: inherit;
+	background: var(--accent);
+	animation: cursorBreathe 1.2s ease-in-out infinite;
 }
 
 @keyframes cursorBreathe {
@@ -975,23 +2226,75 @@ body {
 	flex-wrap: wrap;
 }
 
+.reference-strip {
+	max-width: 880px;
+	margin: 0 auto 8px;
+	padding: 0 4px;
+	border: 0;
+	background: transparent;
+}
+
+.reference-strip-enter,
+.reference-strip-leave {
+	transition: opacity 180ms ease, transform 240ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.reference-strip-enter-start,
+.reference-strip-leave-end {
+	opacity: 0;
+	transform: translateY(6px) scale(0.985);
+}
+
+.reference-strip-enter-end,
+.reference-strip-leave-start {
+	opacity: 1;
+	transform: translateY(0) scale(1);
+}
+
+.reference-strip-label {
+	display: flex;
+	align-items: baseline;
+	gap: 8px;
+	margin-bottom: 8px;
+	color: var(--text);
+	font-size: 12px;
+}
+
+.reference-strip-label span {
+	color: var(--text-muted);
+}
+
+.reference-strip .asset-strip {
+	max-width: none;
+	margin: 0;
+}
+
+.reference-asset-chip small {
+	flex: 0 0 auto;
+	padding: 2px 6px;
+	border-radius: 999px;
+	background: color-mix(in srgb, var(--accent) 15%, transparent);
+	color: var(--accent);
+	font-size: 10px;
+}
+
 .asset-chip {
 	display: inline-flex;
 	align-items: center;
 	gap: 8px;
 	max-width: 260px;
-	height: 38px;
-	padding: 4px 8px;
-	background: var(--surface);
-	border: 1px solid var(--border);
+	height: 34px;
+	padding: 3px 7px;
+	background: var(--surface-2);
+	border: 0;
 	border-radius: var(--radius-sm);
 	color: var(--text-secondary);
 	font-size: 12px;
 }
 
 .asset-chip img {
-	width: 28px;
-	height: 28px;
+	width: 26px;
+	height: 26px;
 	object-fit: cover;
 	border-radius: 6px;
 }
@@ -1030,9 +2333,7 @@ body {
 }
 
 .input-box:focus-within {
-	box-shadow:
-		0 0 0 3px rgba(59, 130, 246, 0.2),
-		var(--shadow-lg);
+	box-shadow: var(--shadow-lg);
 }
 
 .input-box textarea {
@@ -1076,6 +2377,119 @@ body {
 .attach-btn:hover {
 	background: var(--border);
 	color: var(--text);
+}
+
+.reasoning-control {
+	position: relative;
+	flex: 0 0 auto;
+}
+
+.reasoning-btn {
+	position: relative;
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	width: 38px;
+	height: 38px;
+	padding: 0;
+	border: 0;
+	border-radius: 50%;
+	background: transparent;
+	color: var(--text-secondary);
+	cursor: pointer;
+	transition: background 0.2s ease, color 0.2s ease;
+}
+
+.reasoning-btn .reasoning-level-icon {
+	position: absolute;
+	inset: 50% auto auto 50%;
+	transform: translate(-50%, -50%);
+}
+
+.reasoning-btn .reasoning-level-icon.level-icon-enter,
+.reasoning-btn .reasoning-level-icon.level-icon-leave {
+	transition: opacity 130ms ease, transform 210ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.reasoning-btn .reasoning-level-icon.level-icon-enter-start,
+.reasoning-btn .reasoning-level-icon.level-icon-leave-end {
+	opacity: 0;
+	transform: translate(-50%, -50%) scale(0.72) rotate(-10deg);
+}
+
+.reasoning-btn .reasoning-level-icon.level-icon-enter-end,
+.reasoning-btn .reasoning-level-icon.level-icon-leave-start {
+	opacity: 1;
+	transform: translate(-50%, -50%) scale(1) rotate(0);
+}
+
+.reasoning-btn:hover,
+.reasoning-btn.active {
+	background: var(--border);
+	color: var(--text);
+}
+
+.reasoning-btn svg,
+.reasoning-menu svg {
+	width: 18px;
+	height: 18px;
+	flex: 0 0 auto;
+}
+
+.reasoning-menu {
+	position: absolute;
+	left: 0;
+	bottom: calc(100% + 10px);
+	z-index: 30;
+	display: grid;
+	width: 172px;
+	padding: 6px;
+	border: 0;
+	border-radius: 14px;
+	background: var(--surface);
+	box-shadow: 0 14px 40px rgba(0, 0, 0, 0.24);
+}
+
+.reasoning-menu button {
+	display: flex;
+	align-items: center;
+	gap: 10px;
+	width: 100%;
+	padding: 9px 10px;
+	border: 0;
+	border-radius: 9px;
+	background: transparent;
+	color: var(--text-secondary);
+	font: inherit;
+	text-align: left;
+	cursor: pointer;
+}
+
+.reasoning-menu button:hover,
+.reasoning-menu button.selected {
+	background: var(--surface-2);
+	color: var(--text);
+}
+
+.reasoning-menu button.selected svg {
+	color: var(--accent);
+}
+
+.reasoning-menu button span {
+	display: flex;
+	align-items: baseline;
+	justify-content: space-between;
+	gap: 12px;
+	width: 100%;
+}
+
+.reasoning-menu strong {
+	font-size: 14px;
+}
+
+.reasoning-menu small {
+	color: var(--text-muted);
+	font-size: 11px;
 }
 
 .send-btn {
@@ -1238,10 +2652,17 @@ body {
 }
 
 .editor-primary {
+	display: grid;
+	min-width: 116px;
+	place-items: center;
 	border: none;
 	background: var(--accent);
 	color: #ffffff;
 	box-shadow: 0 4px 12px rgba(59, 130, 246, 0.2);
+}
+
+.editor-primary-label {
+	grid-area: 1 / 1;
 }
 .editor-primary:hover:not(:disabled) {
 	background: var(--accent-hover);
@@ -1327,11 +2748,18 @@ html {
 		box-shadow: var(--shadow-lg);
 	}
 
+	/* A fixed drawer must not take part in the flex width calculation. */
+	.chat-main {
+		width: 100%;
+		flex-basis: 100%;
+	}
+
 	/* 已删除此处重复的 .sidebar.collapsed（与基础规则完全相同）
 	   和 .model-select { flex: 1 1 auto }（被 refresh.css 的 flex: 0 1 320px 覆盖）。 */
 
+	/* The top bar already exposes the drawer toggle at this breakpoint. */
 	.sidebar-toggle {
-		left: 256px;
+		display: none;
 	}
 
 	.top-bar {
@@ -1584,19 +3012,6 @@ textarea:focus-visible,
 	position: relative;
 }
 
-.msg-row[aria-busy="true"] .msg-body::before {
-	content: "";
-	position: absolute;
-	top: 2px;
-	bottom: 2px;
-	left: -12px;
-	width: 2px;
-	border-radius: 999px;
-	background: var(--accent);
-	opacity: 0.55;
-	animation: busyPulse 1.6s ease-in-out infinite;
-}
-
 /* 会话列表加载中：轻微降透明表示"内容还没定稿"。
    不加 pointer-events: none —— loading 只在启动期为真（chat.js init 的 finally
    里清掉），且那段时间 .loading-overlay 已铺满全屏，再禁用点击既无收益，
@@ -1643,6 +3058,7 @@ textarea:focus-visible,
 .asset-chip button[aria-disabled="true"],
 .asset-chip[aria-disabled="true"],
 .attach-btn[aria-disabled="true"],
+.reasoning-btn[aria-disabled="true"],
 .send-btn[aria-disabled="true"],
 .editor-primary[aria-disabled="true"],
 button:disabled {
@@ -1656,14 +3072,16 @@ button:disabled {
    同特异度但位置更靠后，写在这里也争不过，靠上面的 opacity 表达禁用即可。） */
 .msg-actions button[aria-disabled="true"]:hover,
 .attach-btn[aria-disabled="true"]:hover,
-.attach-btn:disabled:hover {
+.attach-btn:disabled:hover,
+.reasoning-btn:disabled:hover {
 	background: transparent;
 	color: var(--text-muted);
 	transform: none;
 }
 
 .attach-btn:disabled,
-.attach-btn[aria-disabled="true"] {
+.attach-btn[aria-disabled="true"],
+.reasoning-btn:disabled {
 	/* refresh.css 把 .attach-btn 背景改成 transparent 且没写禁用态，这里补上 */
 	opacity: 0.45;
 	cursor: not-allowed;
@@ -1716,6 +3134,7 @@ button:disabled {
 	}
 
 	.input-box .attach-btn,
+	.input-box .reasoning-btn,
 	.input-box .send-btn {
 		width: 40px;
 		min-width: 40px;
@@ -1832,5 +3251,23 @@ button:disabled {
 @supports (height: 100dvh) {
 	.chat-main {
 		height: 100dvh;
+	}
+}
+
+/* `refresh.css` owns the composer's width at every step, including this one — it
+   loads later at equal specificity, so a width here would simply be dead. Keep
+   only what it does not set. */
+.input-area .composer-island.is-asking {
+	border-radius: 29px;
+}
+
+/* The composer stays fully usable while a question is pending — it is the only
+   place an answer is ever typed. Earlier revisions hid every child here and
+   swapped in a dedicated submit bar, which is what made the feature read as a
+   modal with its own second input rather than as a tool. */
+
+@media (max-width: 560px) {
+	.input-area .composer-island.is-asking {
+		width: 100%;
 	}
 }

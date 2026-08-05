@@ -112,6 +112,16 @@ export const PROXY_REQUEST_BODY_TIMEOUT_MS = 120_000
 export const GENERATED_IMAGE_DOWNLOAD_TIMEOUT_MS = 30_000
 /** Maximum size for a single uploaded or generated chat asset. */
 export const MAX_CHAT_ASSET_BYTES = 25 * 1024 * 1024
+/**
+ * Ceiling on a source image sent upstream for image-to-image generation.
+ *
+ * Far below `MAX_CHAT_ASSET_BYTES` on purpose. A stored asset costs disk once,
+ * but every edit uploads the source again as a multipart binary attachment. At
+ * the 25 MiB an upload is allowed to be, one edit would already exceed the body
+ * limits many providers enforce. 6 MiB comfortably holds a photograph or a
+ * screenshot at native resolution while keeping repeated edit requests bounded.
+ */
+export const MAX_IMAGE_EDIT_SOURCE_BYTES = 6 * 1024 * 1024
 /** Maximum attachments accepted in one chat turn. */
 export const MAX_CHAT_ASSETS_PER_MESSAGE = 8
 /** Maximum combined attachment bytes accepted in one chat turn. */
@@ -201,6 +211,26 @@ export const MAX_SSE_FRAME_CHARS = 1024 * 1024
 export const MAX_CHAT_JSON_REQUEST_BYTES = 256 * 1024
 /** Maximum text frame accepted by the chat WebSocket. */
 export const MAX_CHAT_WS_MESSAGE_CHARS = 256 * 1024
+
+/**
+ * `ask_user` question and answer bounds.
+ *
+ * Shared rather than local to the orchestrator because three layers enforce
+ * them independently — the tool schema and its parser, the WebSocket payload
+ * validator, and the store transaction that accepts the answers. When those
+ * numbers were written out separately, raising the question cap in one place
+ * left the socket rejecting the fourth answer of a question set the model was
+ * already allowed to ask.
+ *
+ * Questions and options multiply rather than add: every option is enumerated in
+ * each request that offers the tool, and every answer is replayed in each later
+ * round. Options may be zero, which is an open question answered by typing.
+ */
+export const MAX_ASK_USER_QUESTIONS = 4
+export const MAX_ASK_USER_OPTIONS = 4
+export const MAX_ASK_USER_ANSWER_CHARS = 2_000
+/** Bound for one question's `id`, which is generated but arrives back from a client. */
+export const MAX_ASK_USER_QUESTION_ID_CHARS = 80
 /** Maximum body accepted from compact probe/plugin HTTP calls. */
 export const MAX_COMPACT_RESPONSE_BYTES = 2 * 1024 * 1024
 /** Upper bound for a plugin-provided model discovery hook. */

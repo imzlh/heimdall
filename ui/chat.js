@@ -2,31 +2,89 @@ marked.setOptions({ breaks: true, gfm: true })
 
 const renderer = new marked.Renderer()
 
-renderer.code = ({ text, lang }) => {
-	const language = lang && hljs.getLanguage(lang) ? lang : "plaintext"
+/**
+ * Copy payloads for rendered code blocks, keyed by a token minted here.
+ *
+ * Bounded because a long conversation re-renders continuously: only the blocks
+ * still on screen can be clicked, so old entries are dead weight.
+ */
+const copyPayloads = new Map()
+let copyKeySeq = 0
+const MAX_COPY_PAYLOADS = 500
+
+/**
+ * Marked <=12 calls renderer.code(code, infostring); newer releases pass one
+ * token object. The page intentionally pins v12, but accepting both shapes
+ * keeps a CDN/cache skew from turning a fenced block into an empty black box.
+ */
+renderer.code = (codeOrToken, legacyLang) => {
+	const token = codeOrToken && typeof codeOrToken === "object"
+		? codeOrToken
+		: { text: codeOrToken, lang: legacyLang }
+	const text = typeof token.text === "string" ? token.text : String(token.text ?? "")
+	const info = typeof token.lang === "string" ? token.lang.trim() : ""
+	// An info string may contain metadata after the language name. Highlight.js
+	// only accepts the first word as a language id.
+	const requestedLanguage = info.split(/\s+/, 1)[0]
+	const language = requestedLanguage && hljs.getLanguage(requestedLanguage)
+		? requestedLanguage
+		: "plaintext"
 	const highlighted = language === "plaintext"
 		? escHtml(text)
 		: hljs.highlight(text, { language }).value
+	// The text to copy is held here rather than in a DOM attribute. Markdown
+	// rendering passes a model's raw HTML through, and the sanitizer admits
+	// `button`, `class` and `data-*`, so a model could otherwise emit its own
+	// `.code-copy` button labelled "复制代码" whose payload was a shell command —
+	// the reader pastes something the page never showed them. A key that only
+	// this function can mint cannot be forged in model text.
+	const copyKey = `c${++copyKeySeq}`
+	copyPayloads.set(copyKey, text)
+	if (copyPayloads.size > MAX_COPY_PAYLOADS) {
+		const oldest = copyPayloads.keys().next().value
+		if (oldest !== undefined) copyPayloads.delete(oldest)
+	}
 	return `<div class="code-block">
         <div class="code-header">
-            <span class="code-lang">${escHtml(lang || language)}</span>
-            <button class="code-copy" data-code="${
-		encodeURIComponent(text)
+            <span class="code-lang">${escHtml(info || language)}</span>
+            <button class="code-copy" data-copy-key="${
+		escAttr(copyKey)
 	}" type="button" title="复制代码" aria-label="复制代码">
 			<span class="copy-glyph"></span>
 		</button>
         </div>
-        <pre><code class="hljs language-${escHtml(language)}">${highlighted}</code></pre>
+        <pre><code class="hljs language-${escAttr(language)}">${highlighted}</code></pre>
     </div>`
 }
 
-renderer.codespan = ({ text }) => `<code class="inline-code">${escHtml(text)}</code>`
+renderer.codespan = (codeOrToken) => {
+	const text = codeOrToken && typeof codeOrToken === "object" ? codeOrToken.text : codeOrToken
+	return `<code class="inline-code">${escHtml(String(text ?? ""))}</code>`
+}
 marked.use({ renderer })
+
+// `x-html` replaces a message whenever another reasoning delta arrives. Keep
+// the reader's disclosure choice outside that subtree so an expanded long
+// thought does not snap closed on every streaming update.
+const openReasoningIds = new Set()
+document.addEventListener("toggle", (event) => {
+	const disclosure = event.target
+	if (!(disclosure instanceof HTMLDetailsElement)) return
+	const reasoningId = disclosure.dataset.reasoningId
+	if (!reasoningId) return
+	if (disclosure.open) openReasoningIds.add(reasoningId)
+	else openReasoningIds.delete(reasoningId)
+}, true)
 
 document.addEventListener("click", (event) => {
 	const btn = event.target.closest?.(".code-copy")
 	if (!btn) return
-	copyText(decodeURIComponent(btn.dataset.code || "")).then(() => {
+	// Only a button this page rendered has a key in the map. A model-authored
+	// `.code-copy` carries none and is ignored, so the label a reader clicks
+	// always matches what lands on their clipboard.
+	const payload = copyPayloads.get(btn.dataset.copyKey ?? "")
+	if (payload === undefined) return
+	copyText(payload).then(() => {
 		btn.classList.add("copied")
 		btn.title = "已复制"
 		btn.setAttribute("aria-label", "已复制")
@@ -35,7 +93,7 @@ document.addEventListener("click", (event) => {
 			btn.title = "复制代码"
 			btn.setAttribute("aria-label", "复制代码")
 		}, 1200)
-	})
+	}).catch(() => {})
 })
 
 // ── Tunables ────────────────────────────────────────────────────────────────
@@ -61,6 +119,14 @@ const REQUEST_TIMEOUT_MS = 60000
 const MAX_ASSET_BYTES = 25 * 1024 * 1024
 const MAX_TOTAL_ASSET_BYTES = 25 * 1024 * 1024
 const MAX_ASSETS_PER_MESSAGE = 8
+/** Mirrors the stricter source-image limit used by the image editing tool. */
+const MAX_EDIT_SOURCE_BYTES = 6 * 1024 * 1024
+/** Only the newest four images are enumerated to the image editing tool. */
+const MAX_EDIT_SOURCES = 4
+/** Bound untrusted localStorage text while still covering the server WS limit. */
+const MAX_PENDING_TEXT_CHARS = 256 * 1024
+/** Mirrors MAX_ASK_USER_ANSWER_CHARS; the server rejects anything longer. */
+const MAX_ASK_ANSWER_CHARS = 2000
 /** Only these render inline server-side, so reject the rest before uploading. */
 const ACCEPTED_ASSET_TYPES = ["image/png", "image/jpeg", "image/webp", "image/gif"]
 const ACCEPTED_ASSET_LABEL = "PNG / JPEG / WebP / GIF"
@@ -102,6 +168,18 @@ function removePref(name) {
 
 function delay(ms) {
 	return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+/** Let Alpine commit a class change and the browser paint its starting frame. */
+function nextPaint() {
+	if (typeof requestAnimationFrame !== "function") return Promise.resolve()
+	return new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+}
+
+async function waitForConversationExit() {
+	if (globalThis.matchMedia?.("(prefers-reduced-motion: reduce)").matches) return
+	await nextPaint()
+	await delay(150)
 }
 
 /** Exponential backoff with ±30% jitter, clamped to the configured ceiling. */
@@ -256,26 +334,68 @@ function validateChatFile(file, state) {
 	return ""
 }
 
+/**
+ * Normalize an asset before it enters composer state.
+ *
+ * Drafts live in localStorage and are therefore not trusted as rendering input.
+ * In particular, never reuse a persisted URL directly in an <img src>: rebuild
+ * the same-origin asset URL from the id that the server will validate on send.
+ */
+function normalizeComposerAsset(asset) {
+	if (!asset || typeof asset !== "object") return null
+	const id = typeof asset.id === "string"
+		? asset.id.trim()
+		: (typeof asset.assetId === "string" ? asset.assetId.trim() : "")
+	const mime = typeof asset.mime === "string" ? asset.mime.toLowerCase() : ""
+	if (!id || id.length > 200 || !ACCEPTED_ASSET_TYPES.includes(mime)) return null
+	const size = Number(asset.size)
+	return {
+		id,
+		kind: asset.kind === "generated_image" ? "generated_image" : "image",
+		mime,
+		name: typeof asset.name === "string" && asset.name.trim()
+			? asset.name.trim().slice(0, 200)
+			: (asset.kind === "generated_image" ? "生成图片" : "参考图片"),
+		url: `/api/chat/assets/${encodeURIComponent(id)}`,
+		...(Number.isFinite(size) && size > 0 ? { size } : {}),
+		...(typeof asset.prompt === "string" ? { prompt: asset.prompt.slice(0, 2000) } : {}),
+		...(asset.reused ? { reused: true } : {}),
+	}
+}
+
+/** Restore only a bounded, unique, valid composer asset set from a draft. */
+function normalizeComposerAssets(assets) {
+	if (!Array.isArray(assets)) return []
+	const out = []
+	const seen = new Set()
+	let knownBytes = 0
+	for (const raw of assets) {
+		const asset = normalizeComposerAsset(raw)
+		if (!asset || seen.has(asset.id)) continue
+		if (out.length >= MAX_ASSETS_PER_MESSAGE) break
+		const size = Number(asset.size) || 0
+		if (size > MAX_ASSET_BYTES || knownBytes + size > MAX_TOTAL_ASSET_BYTES) continue
+		seen.add(asset.id)
+		knownBytes += size
+		out.push(asset)
+	}
+	return out
+}
+
 function chat() {
 	return {
 		conversations: [],
 		currentId: null,
 		currentConv: null,
 		model: "",
-		imageModel: "",
 		systemPrompt: "",
+		reasoningEffort: "medium",
+		showReasoningMenu: false,
 		input: "",
-		mode: "text",
 		selectedAssets: [],
 		uploadingAssets: false,
 		uploadFailures: [],
 		modelList: [],
-		/**
-		 * Models whose channel actually exposes image generation. Kept separate
-		 * from `modelList` because a text-only model picked as the image model is
-		 * only refused after a full round trip, so the picker must not offer one.
-		 */
-		imageModelList: [],
 		loading: true,
 		conversationLoading: false,
 		conversationsFailed: false,
@@ -299,6 +419,8 @@ function chat() {
 		convAbort: null,
 		/** Send generation; a stop or newer send invalidates a pending send. */
 		sendSeq: 0,
+		/** Composer snapshot retained until the server confirms the user message. */
+		pendingComposer: null,
 		atBottom: true,
 		pendingBelow: false,
 		scrollBound: false,
@@ -306,13 +428,12 @@ function chat() {
 		badFrames: 0,
 		badFrameNotifiedAt: 0,
 		settingsSaveQueues: {},
+		askDrafts: {},
 
 		async init() {
 			this.theme = readPref("hm_theme", "dark") === "light" ? "light" : "dark"
 			this.model = readPref("hm_model", "")
-			this.imageModel = ""
 			this.systemPrompt = ""
-			this.mode = "text"
 			removePref("hm_chat_mode")
 			removePref("hm_image_model")
 			removePref("hm_sys")
@@ -339,51 +460,15 @@ function chat() {
 				this.modelList = Array.isArray(data.data)
 					? data.data.map((m) => ({ id: m.id, name: m.id }))
 					: []
-				// Absent `imageModels` means nothing advertises image generation.
-				// Falling back to the chat list here would put the guesswork this
-				// endpoint exists to remove straight back into the picker.
-				this.imageModelList = Array.isArray(data.imageModels)
-					? data.imageModels.map((id) => ({ id, name: id }))
-					: []
 				this.reconcileSelectedModel()
 			} catch {
 				this.modelList = []
-				this.imageModelList = []
 			}
 		},
 
 		reconcileSelectedModel() {
 			const available = new Set(this.modelList.map((item) => item.id))
 			if (!available.has(this.model)) this.model = this.modelList[0]?.id || ""
-			// Validated against the image list, not the chat list: a model that can
-			// be chatted with is not thereby able to generate an image.
-			if (this.imageModel && !this.canGenerateImages(this.imageModel)) this.imageModel = ""
-		},
-
-		/** Is this model served by a channel that exposes image generation? */
-		canGenerateImages(model) {
-			return this.imageModelList.some((item) => item.id === model)
-		},
-
-		/**
-		 * Label for the "no explicit image model" option.
-		 *
-		 * The two modes resolve an empty selection differently, so one label cannot
-		 * describe both. In image mode it falls back to the chat model, which is
-		 * only a valid choice when that model can generate images; saying so up
-		 * front is what keeps the empty selection from being the same trap the
-		 * capability list exists to close, because a request sent to a text-only
-		 * model comes back "model is not found" after a full round trip. In text
-		 * mode the server picks a capable model for the image tool on its own, so
-		 * an empty selection is always safe there.
-		 */
-		imageModelPlaceholder() {
-			if (this.imageModelList.length === 0) return "暂无可用图片模型"
-			if (this.mode !== "image") return "配图模型：自动选择"
-			if (this.model && !this.canGenerateImages(this.model)) {
-				return "图片模型：请选择（当前模型不支持生成图片）"
-			}
-			return "图片模型：使用当前模型"
 		},
 
 		/** Load the conversation list; a failure is retryable, not terminal. */
@@ -414,6 +499,10 @@ function chat() {
 		},
 
 		async newConversation() {
+			if (this.streaming || this.pendingComposer) {
+				this.toast("请先停止当前生成，再新建对话")
+				return false
+			}
 			if (this.currentId) {
 				this.saveDraft(this.currentId)
 				await this.saveSettings()
@@ -427,8 +516,7 @@ function chat() {
 							? this.model
 							: (this.modelList[0]?.id || ""),
 						systemPrompt: "",
-						mode: "text",
-						imageModel: "",
+						reasoningEffort: this.reasoningEffort,
 					}),
 				})
 				this.upsertConversation(data.conversation)
@@ -444,6 +532,13 @@ function chat() {
 
 		async switchConversation(id, prefetched = null, skipCurrentSave = false) {
 			if (!id) return
+			if (
+				!skipCurrentSave && id !== this.currentId &&
+				(this.streaming || this.pendingComposer)
+			) {
+				this.toast("请先停止当前生成，再切换对话")
+				return false
+			}
 			if (!skipCurrentSave && this.currentId && this.currentId !== id) {
 				this.saveDraft(this.currentId)
 				await this.saveSettings()
@@ -458,15 +553,23 @@ function chat() {
 			this.currentId = id
 			this.error = ""
 			this.lastNotice = ""
-			this.conversationLoading = true
+			const shouldAnimateSwap = Boolean(this.currentConv)
+			if (shouldAnimateSwap) this.conversationLoading = true
 			this.atBottom = true
 			this.pendingBelow = false
 			try {
-				const data = prefetched
-					? { conversation: prefetched }
-					: await apiChat(`/api/chat/conversations/${encodeURIComponent(id)}`, {}, {
+				// Fetch while the old transcript fades. Even a prefetched conversation waits
+				// for a painted exit frame; otherwise Alpine swaps both states in one batch
+				// and the declared CSS transition never has a visible starting value.
+				const dataPromise = prefetched
+					? Promise.resolve({ conversation: prefetched })
+					: apiChat(`/api/chat/conversations/${encodeURIComponent(id)}`, {}, {
 						signal: abort.signal,
 					})
+				const [data] = await Promise.all([
+					dataPromise,
+					shouldAnimateSwap ? waitForConversationExit() : Promise.resolve(),
+				])
 				// A newer switch won the race: discard this response entirely.
 				if (generation !== this.convGeneration) return
 				this.currentConv = normalizeConversation(data.conversation)
@@ -475,12 +578,12 @@ function chat() {
 					? conversationModel
 					: (this.modelList[0]?.id || "")
 				this.systemPrompt = this.currentConv.systemPrompt || ""
-				this.mode = this.currentConv.mode === "image" ? "image" : "text"
-				this.imageModel = this.canGenerateImages(this.currentConv.imageModel)
-					? this.currentConv.imageModel
-					: ""
-				this.restoreDraft(id)
+				this.reasoningEffort = this.currentConv.reasoningEffort || "medium"
+				const hasPendingDraft = this.restoreDraft(id)
 				this.upsertConversation(this.currentConv)
+				if (hasPendingDraft) void this.resyncCurrentConversation()
+				await nextPaint()
+				if (generation === this.convGeneration) this.conversationLoading = false
 				this.$nextTick(() => {
 					this.scrollToBottom()
 					this.autoResize(this.$refs.inputEl)
@@ -495,6 +598,10 @@ function chat() {
 		},
 
 		async deleteConversation(id) {
+			if (this.streaming || this.pendingComposer) {
+				this.toast("请先停止当前生成，再删除对话")
+				return
+			}
 			const conv = this.conversations.find((c) => c.id === id)
 			const label = conv?.title ? `「${conv.title}」` : "此对话"
 			if (!confirm(`确定删除${label}？删除后无法恢复。`)) return
@@ -507,6 +614,8 @@ function chat() {
 				return
 			}
 			removePref(this.draftKey(id))
+			removePref(this.pendingDraftKey(id))
+			if (this.pendingComposer?.conversationId === id) this.pendingComposer = null
 			this.conversations = this.conversations.filter((c) => c.id !== id)
 			if (this.currentId === id) {
 				this.currentConv = null
@@ -519,6 +628,7 @@ function chat() {
 		},
 
 		async editConvTitle(conv) {
+			if (this.streaming || this.pendingComposer) return
 			const title = prompt("编辑对话标题:", conv.title)
 			if (title === null) return
 			if (!title.trim()) {
@@ -544,13 +654,13 @@ function chat() {
 		},
 
 		async saveSettings() {
+			if (this.streaming || this.pendingComposer || this.pendingAskPart) return
 			if (!this.currentConv) return
 			const id = this.currentConv.id
 			const settings = {
 				model: this.model,
 				systemPrompt: this.systemPrompt,
-				mode: this.mode,
-				imageModel: this.imageModel,
+				reasoningEffort: this.reasoningEffort,
 			}
 			Object.assign(this.currentConv, settings)
 			this.upsertConversation(this.currentConv)
@@ -573,13 +683,27 @@ function chat() {
 			}
 		},
 
-		setMode(mode) {
-			this.mode = mode === "image" ? "image" : "text"
-			this.saveSettings()
+		reasoningEffortLabel(value = this.reasoningEffort) {
+			return value === "low" ? "快速" : value === "high" ? "思考" : "默认"
+		},
+
+		setReasoningEffort(value) {
+			if (
+				!["low", "medium", "high"].includes(value) || this.streaming ||
+				this.pendingComposer || this.pendingAskPart
+			) return
+			this.reasoningEffort = value
+			this.showReasoningMenu = false
+			void this.saveSettings()
+			this.$nextTick(() => this.$refs.inputEl?.focus())
 		},
 
 		draftKey(id) {
 			return `hm_chat_draft:${id}`
+		},
+
+		pendingDraftKey(id) {
+			return `hm_chat_pending:${id}`
 		},
 
 		saveDraft(id = this.currentId) {
@@ -602,13 +726,43 @@ function chat() {
 			this.selectedAssets = []
 			try {
 				const draft = JSON.parse(readPref(this.draftKey(id), "null"))
-				if (!draft || typeof draft !== "object") return
-				this.input = typeof draft.input === "string" ? draft.input : ""
-				this.selectedAssets = Array.isArray(draft.selectedAssets)
-					? draft.selectedAssets.filter((asset) => asset && typeof asset.id === "string")
-					: []
+				if (draft && typeof draft === "object") {
+					this.input = typeof draft.input === "string" ? draft.input : ""
+					this.selectedAssets = normalizeComposerAssets(draft.selectedAssets)
+				}
 			} catch {
 				removePref(this.draftKey(id))
+			}
+
+			try {
+				const stored = JSON.parse(readPref(this.pendingDraftKey(id), "null"))
+				if (!stored || typeof stored !== "object" || stored.conversationId !== id) {
+					if (stored !== null) removePref(this.pendingDraftKey(id))
+					return false
+				}
+				const text = typeof stored.text === "string"
+					? stored.text.slice(0, MAX_PENDING_TEXT_CHARS)
+					: ""
+				const assets = normalizeComposerAssets(stored.assets)
+				if (!text.trim() && assets.length === 0) {
+					removePref(this.pendingDraftKey(id))
+					return false
+				}
+				const knownUserMessageIds = Array.isArray(stored.knownUserMessageIds)
+					? [
+						...new Set(stored.knownUserMessageIds.filter((value) =>
+							typeof value === "string" && value.length > 0 && value.length <= 200
+						)),
+					].slice(0, 200)
+					: []
+				this.pendingComposer = { conversationId: id, text, assets, knownUserMessageIds }
+				// A reload may happen after persistence but before the WS acknowledgement.
+				// If REST already contains the turn, it is confirmed and must not reappear.
+				if (this.acknowledgePendingComposer(this.currentMessages)) return false
+				return true
+			} catch {
+				removePref(this.pendingDraftKey(id))
+				return false
 			}
 		},
 
@@ -619,8 +773,7 @@ function chat() {
 				title: conv.title,
 				model: conv.model,
 				systemPrompt: conv.systemPrompt,
-				mode: conv.mode,
-				imageModel: conv.imageModel,
+				reasoningEffort: conv.reasoningEffort || "medium",
 				createdAt: conv.createdAt,
 				updatedAt: conv.updatedAt,
 				messageCount: conv.messages?.length ?? conv.messageCount ?? 0,
@@ -634,6 +787,253 @@ function chat() {
 
 		get currentMessages() {
 			return this.currentConv?.messages || []
+		},
+
+		get pendingAskPart() {
+			for (let i = this.currentMessages.length - 1; i >= 0; i--) {
+				const part = (this.currentMessages[i]?.content || []).find((item) =>
+					item.type === "ask_user" && item.status === "pending"
+				)
+				if (part) return part
+			}
+			return null
+		},
+
+		hasPendingAsk(message) {
+			return Boolean(
+				(message?.content || []).some((part) =>
+					part.type === "ask_user" && part.status === "pending"
+				),
+			)
+		},
+
+		/**
+		 * Whether this user message is an answer to an ask_user question.
+		 *
+		 * Such a message is stored and replayed like any other user turn — that is what
+		 * keeps the model's transcript and a REST reader's history honest — but it is
+		 * not something the reader typed into the composer, so rendering it as a user
+		 * bubble showed the same answer twice: once in the assistant's summary and
+		 * again as prose the user appears to have written. The summary is the canonical
+		 * display, so the bubble is suppressed rather than the message.
+		 */
+		isAskResponseMessage(message) {
+			const response = message?.metadata?.askUserResponse
+			return Boolean(
+				message?.role === "user" && response && typeof response === "object" &&
+					typeof response.requestId === "string",
+			)
+		},
+
+		askAnswer(part, questionId) {
+			return this.askDrafts[part?.requestId]?.[questionId] || ""
+		},
+
+		/**
+		 * The one question currently being asked.
+		 *
+		 * Questions are presented one at a time rather than as a form of up to four.
+		 * That is what lets the main composer be the only place text is ever typed:
+		 * with a single question outstanding, whatever the user writes unambiguously
+		 * answers *it*, so the dock needs no input of its own and the composer never has
+		 * to be disabled.
+		 *
+		 * Derived from the drafts rather than tracked as an index, so there is no cursor
+		 * to fall out of step with the answers — revising an earlier answer (which
+		 * clears it) simply makes that question active again.
+		 */
+		get activeAskQuestion() {
+			const part = this.pendingAskPart
+			if (!part) return null
+			return (part.questions || []).find((question) => !this.askAnswer(part, question.id).trim()) ??
+				null
+		},
+
+		askQuestionState(part, question) {
+			if (!this.askAnswer(part, question.id).trim()) {
+				return this.activeAskQuestion?.id === question.id ? "active" : "upcoming"
+			}
+			return "done"
+		},
+
+		setAskAnswer(part, questionId, value) {
+			if (!part?.requestId || part.status !== "pending" || this.streaming) return
+			this.askDrafts = {
+				...this.askDrafts,
+				[part.requestId]: {
+					...(this.askDrafts[part.requestId] || {}),
+					[questionId]: String(value || "").slice(0, MAX_ASK_ANSWER_CHARS),
+				},
+			}
+		},
+
+		/**
+		 * Reopen an already-answered question.
+		 *
+		 * Clearing the draft is what makes it active again, because `activeAskQuestion`
+		 * is derived from the drafts. Answers after it are kept: the questions are
+		 * independent, so revising the first is not a reason to discard the third.
+		 */
+		reopenAskQuestion(part, question) {
+			if (!part?.requestId || part.status !== "pending" || this.streaming) return
+			this.setAskAnswer(part, question.id, "")
+			this.$nextTick(() => this.$refs.inputEl?.focus())
+		},
+
+		/**
+		 * Commit whatever is in the composer as the active question's answer.
+		 *
+		 * Returns true when it consumed the keystroke, so the composer's Enter handler
+		 * can tell "answered a question" from "sent a message" without duplicating the
+		 * pending-ask check.
+		 */
+		answerActiveFromComposer() {
+			const part = this.pendingAskPart
+			const question = this.activeAskQuestion
+			if (!part || !question || this.streaming) return false
+			const text = this.input.trim()
+			if (!text) return false
+			this.setAskAnswer(part, question.id, text)
+			this.input = ""
+			this.saveDraft()
+			this.$nextTick(() => {
+				this.autoResize(this.$refs.inputEl)
+				// The last answer arms the submit button; anything earlier moves to the
+				// next question, and focus belongs in the composer either way.
+				this.$refs.inputEl?.focus()
+			})
+			return true
+		},
+
+		/**
+		 * The chosen labels of a multi-select question.
+		 *
+		 * Derived from the draft string rather than stored beside it, so there is one
+		 * source of truth: the user may also type into the same field, and a separate
+		 * selection set would then disagree with the text that actually gets sent.
+		 * Labels are sanitized server-side to contain no comma, so splitting on one is
+		 * unambiguous for anything the model offered — text the user typed themselves
+		 * simply matches no option and highlights nothing, which is correct.
+		 */
+		askSelected(part, question) {
+			if (!question?.multiSelect) return []
+			return this.askAnswer(part, question.id).split(/[,，]/).map((piece) => piece.trim()).filter(
+				Boolean,
+			)
+		},
+
+		askIsChosen(part, question, label) {
+			return question?.multiSelect
+				? this.askSelected(part, question).includes(label)
+				: this.askAnswer(part, question.id) === label
+		},
+
+		askCompletedCount(part) {
+			return (part?.questions || []).filter((question) => this.askAnswer(part, question.id).trim())
+				.length
+		},
+
+		askStoredAnswer(part, questionId) {
+			return (part?.answers || []).find((answer) => answer.questionId === questionId)?.value || ""
+		},
+
+		/**
+		 * Apply a click on one option.
+		 *
+		 * Single-select replaces the answer, which also lets a second click on the
+		 * same button be a no-op rather than a toggle to empty — the question is
+		 * required, so emptying it only disables the submit button.
+		 * Multi-select toggles, and rebuilds the value in the order the options were
+		 * offered rather than the order they were clicked, so the answer reads the way
+		 * the question does.
+		 */
+		toggleAskOption(part, question, label) {
+			if (!question?.multiSelect) {
+				this.setAskAnswer(part, question.id, label)
+				return
+			}
+			const chosen = new Set(this.askSelected(part, question))
+			if (chosen.has(label)) chosen.delete(label)
+			else chosen.add(label)
+			const ordered = (question.options || []).map((option) => option.label).filter((item) =>
+				chosen.has(item)
+			)
+			this.setAskAnswer(part, question.id, ordered.join(", "))
+		},
+
+		askReady(part) {
+			return Boolean(part?.questions?.length) &&
+				part.questions.every((question) => this.askAnswer(part, question.id).trim())
+		},
+
+		async submitAskUser(part) {
+			if (
+				this.streaming || part?.status !== "pending" ||
+				this.pendingAskPart?.requestId !== part.requestId || !this.askReady(part)
+			) return
+			if (!this.model) {
+				this.error = "没有可用模型，请先配置并启用至少一个渠道"
+				return
+			}
+			const answers = part.questions.map((question) => ({
+				questionId: question.id,
+				value: this.askAnswer(part, question.id).trim(),
+			}))
+			this.stickToBottom()
+			this.error = ""
+			this.lastNotice = ""
+			this.cancelReconnect()
+			this.wsIntentionalClose = false
+			const seq = ++this.sendSeq
+			this.streaming = true
+			if (!(await this.openSocketWithRetry(seq))) return
+			if (this.sendSeq !== seq || !this.ws || this.ws.readyState !== WebSocket.OPEN) {
+				this.streaming = false
+				return
+			}
+			this.streaming = true
+			try {
+				this.ws.send(JSON.stringify({
+					type: "send",
+					conversationId: this.currentId,
+					model: this.model,
+					systemPrompt: this.systemPrompt,
+					reasoningEffort: this.reasoningEffort,
+					askResponse: { requestId: part.requestId, answers },
+				}))
+				this.setConnection("online")
+			} catch {
+				this.streaming = false
+				this.setNotice("回答未发送，请检查连接后重试")
+			}
+		},
+
+		referenceAssetCanEdit(asset, index) {
+			const outsideNewestFour = index < Math.max(0, this.selectedAssets.length - MAX_EDIT_SOURCES)
+			return !outsideNewestFour && !(Number(asset?.size) > MAX_EDIT_SOURCE_BYTES)
+		},
+
+		referenceAssetBadge(asset, index) {
+			const size = Number(asset?.size)
+			if (this.referenceAssetCanEdit(asset, index) && (!Number.isFinite(size) || size <= 0)) {
+				return "待校验"
+			}
+			return this.referenceAssetCanEdit(asset, index) ? "参考图" : "仅看图"
+		},
+
+		referenceAssetHint(asset, index) {
+			const size = Number(asset?.size)
+			if (index < Math.max(0, this.selectedAssets.length - MAX_EDIT_SOURCES)) {
+				return `可供多模态模型查看；图生图只使用最近选择的 ${MAX_EDIT_SOURCES} 张候选图`
+			}
+			if (!Number.isFinite(size) || size <= 0) {
+				return `随下一条消息发送；图生图时由后端校验是否不超过 ${
+					formatBytes(MAX_EDIT_SOURCE_BYTES)
+				}`
+			}
+			return size > MAX_EDIT_SOURCE_BYTES
+				? `图片超过 ${formatBytes(MAX_EDIT_SOURCE_BYTES)}，可供多模态模型查看，但不能作为图生图源图`
+				: "随下一条消息发送，可供模型查看或作为图生图源图"
 		},
 
 		toggleTheme() {
@@ -662,7 +1062,7 @@ function chat() {
 		async chooseFiles(event) {
 			const files = Array.from(event.target.files || [])
 			event.target.value = ""
-			if (!files.length || this.uploadingAssets) return
+			if (!files.length || this.uploadingAssets || this.streaming || this.pendingComposer) return
 			this.error = ""
 			const rejected = []
 			const accepted = []
@@ -693,7 +1093,9 @@ function chat() {
 						return data.asset
 					},
 					(asset) => {
-						this.selectedAssets.push(asset)
+						const normalized = normalizeComposerAsset(asset)
+						if (!normalized || this.selectedAssets.some((item) => item.id === normalized.id)) return
+						this.selectedAssets.push(normalized)
 						this.saveDraft()
 					},
 				)
@@ -742,8 +1144,79 @@ function chat() {
 		},
 
 		removeSelectedAsset(id) {
-			this.selectedAssets = this.selectedAssets.filter((a) => a.id !== id)
+			if (this.streaming || this.uploadingAssets || this.pendingComposer || this.pendingAskPart) {
+				return
+			}
+			this.selectedAssets = this.selectedAssets.filter((asset) => asset.id !== id)
 			this.saveDraft()
+		},
+
+		/**
+		 * Reuse one image already present in the transcript as input to the next
+		 * turn. The wire format stays the ordinary `assetIds` list: a vision model
+		 * can inspect it, while an image tool can choose it as an edit source.
+		 */
+		addReferenceAsset(detail) {
+			if (this.streaming) {
+				this.toast("请先停止当前生成，再选择参考图")
+				return
+			}
+			if (this.pendingAskPart) {
+				this.toast("请先回答上方问题，再选择参考图")
+				return
+			}
+			if (this.uploadingAssets) {
+				this.toast("图片正在上传，请稍候")
+				return
+			}
+			if (this.pendingComposer) {
+				this.toast("正在等待服务器确认上一条消息")
+				return
+			}
+			const assetId = typeof detail === "string" ? detail : detail?.assetId
+			if (!assetId) return
+			if (this.selectedAssets.some((asset) => asset.id === assetId)) {
+				this.toast("这张图片已在参考图中")
+				this.$nextTick(() => this.$refs.inputEl?.focus())
+				return
+			}
+			if (this.selectedAssets.length >= MAX_ASSETS_PER_MESSAGE) {
+				this.error = `单条消息最多选择 ${MAX_ASSETS_PER_MESSAGE} 张图片`
+				return
+			}
+			let source
+			for (const message of this.currentMessages) {
+				const part = (message.content || []).find((candidate) =>
+					candidate.type === "asset" && candidate.assetId === assetId &&
+					candidate.mime?.startsWith("image/")
+				)
+				if (part) {
+					source = part
+					break
+				}
+			}
+			if (!source) {
+				this.error = "找不到这张图片，请刷新对话后重试"
+				return
+			}
+			const selected = normalizeComposerAsset({
+				id: source.assetId,
+				kind: source.kind,
+				mime: source.mime,
+				name: source.name || (source.kind === "generated_image" ? "生成图片" : "参考图片"),
+				url: source.url,
+				prompt: source.prompt,
+				reused: true,
+			})
+			if (!selected) {
+				this.error = "这张图片不能作为参考图"
+				return
+			}
+			this.selectedAssets.push(selected)
+			this.error = ""
+			this.saveDraft()
+			this.toast("已加入参考图")
+			this.$nextTick(() => this.$refs.inputEl?.focus())
 		},
 
 		// ── Composer ────────────────────────────────────────────────────────
@@ -766,33 +1239,184 @@ function chat() {
 				return
 			}
 			event.preventDefault()
+			// While a question is outstanding, Enter answers it instead of sending a
+			// message. This is the whole point of asking one question at a time: the
+			// composer stays the only input, and its meaning is unambiguous because
+			// exactly one question is waiting.
+			if (this.answerActiveFromComposer()) return
 			this.send()
+		},
+
+		/**
+		 * What the send button does right now.
+		 *
+		 * The composer is the only input in every state, so the button has to mean
+		 * three things: answer the outstanding question, submit a completed answer set,
+		 * or send an ordinary message. Deriving it in one place keeps the label, the
+		 * disabled state and the click handler from disagreeing.
+		 */
+		get composerAction() {
+			const part = this.pendingAskPart
+			if (!part) return "send"
+			if (this.activeAskQuestion) return this.input.trim() ? "answer" : "answer-empty"
+			return "submit"
+		},
+
+		get composerDisabled() {
+			if (this.streaming || this.uploadingAssets || this.pendingComposer) return true
+			switch (this.composerAction) {
+				case "answer":
+					return false
+				case "answer-empty":
+					return true
+				case "submit":
+					return !this.askReady(this.pendingAskPart)
+				default:
+					return !this.model || (!this.input.trim() && this.selectedAssets.length === 0)
+			}
+		},
+
+		composerActionLabel() {
+			switch (this.composerAction) {
+				case "answer":
+				case "answer-empty":
+					return "提交这个回答"
+				case "submit":
+					return "回答完成，继续"
+				default:
+					return this.pendingComposer ? "等待服务器确认消息" : "发送消息（Enter）"
+			}
+		},
+
+		/** Single click target for the send button, whatever it currently means. */
+		composerSubmit() {
+			if (this.composerDisabled) return
+			if (this.composerAction === "submit") {
+				void this.submitAskUser(this.pendingAskPart)
+				return
+			}
+			if (this.answerActiveFromComposer()) return
+			void this.send()
 		},
 
 		async send() {
 			const text = this.input.trim()
-			if (this.streaming || this.uploadingAssets || (!text && this.selectedAssets.length === 0)) return
+			if (
+				this.streaming || this.pendingComposer || this.pendingAskPart || this.uploadingAssets ||
+				(!text && this.selectedAssets.length === 0)
+			) {
+				return
+			}
 			if (!this.model) {
 				this.error = "没有可用模型，请先配置并启用至少一个渠道"
 				return
 			}
-			const assetIds = this.selectedAssets.map((a) => a.id)
+			// Snapshot before newConversation(): switching into the newly-created
+			// conversation restores its (empty) draft and clears the visible composer.
+			const selectedAssets = this.selectedAssets.slice()
+			// Establish the conversation before clearing the composer. If creation
+			// fails, the user's text and selected images remain exactly where they are.
+			if (!this.currentConv && !(await this.newConversation())) return
+			if (!this.currentConv || !this.currentId) return
+			const draftConversationId = this.currentId
+			const assetIds = selectedAssets.map((a) => a.id)
 			this.input = ""
 			this.selectedAssets = []
 			this.saveDraft()
 			// Sending is an explicit intent to follow the newest output.
 			this.stickToBottom()
-			await this.sendToCurrent(text, assetIds)
+			// Persist before ws.send(): an immediate server frame can otherwise arrive
+			// before the acknowledgement snapshot exists, and a refresh can lose it.
+			this.persistPendingComposer({
+				conversationId: draftConversationId,
+				text,
+				assets: selectedAssets,
+				knownUserMessageIds: this.currentMessages
+					.filter((message) => message.role === "user" && message.id)
+					.map((message) => message.id),
+			})
+			const sent = await this.sendToCurrent(text, assetIds)
+			if (!sent) this.restorePendingComposer()
+		},
+
+		persistPendingComposer(pending) {
+			this.pendingComposer = pending
+			try {
+				writePref(this.pendingDraftKey(pending.conversationId), JSON.stringify(pending))
+			} catch { /* unserializable snapshot: keep the in-memory recovery copy */ }
+		},
+
+		clearPendingComposer() {
+			const conversationId = this.pendingComposer?.conversationId
+			if (conversationId) removePref(this.pendingDraftKey(conversationId))
+			this.pendingComposer = null
+		},
+
+		pendingComposerMatches(message) {
+			const pending = this.pendingComposer
+			if (
+				!pending || !message || message.role !== "user" ||
+				message.conversationId !== pending.conversationId
+			) return false
+			if (message.id && pending.knownUserMessageIds.includes(message.id)) return false
+			if (plainText(message).trim() !== pending.text.trim()) return false
+			const actual = assetIdsOf(message)
+			const expected = pending.assets.map((asset) => asset.id)
+			return actual.length === expected.length &&
+				actual.every((id, index) => id === expected[index])
+		},
+
+		acknowledgePendingComposer(messages) {
+			if (!this.pendingComposer) return false
+			const list = Array.isArray(messages) ? messages : [messages]
+			if (!list.some((message) => this.pendingComposerMatches(message))) return false
+			this.clearPendingComposer()
+			return true
+		},
+
+		restorePendingComposer() {
+			const pending = this.pendingComposer
+			if (!pending) return
+			this.clearPendingComposer()
+			this.restoreUnsentComposer(pending.conversationId, pending.text, pending.assets)
+		},
+
+		restoreUnsentComposer(conversationId, text, assets) {
+			const restoredAssets = normalizeComposerAssets(assets)
+			if (this.currentId === conversationId) {
+				if (text && !this.input.trim()) this.input = text
+				else if (text && !this.input.includes(text)) this.input = `${text}\n${this.input}`.trim()
+				this.selectedAssets = normalizeComposerAssets([
+					...restoredAssets,
+					...this.selectedAssets,
+				])
+				this.saveDraft(conversationId)
+				this.$nextTick(() => {
+					this.autoResize(this.$refs.inputEl)
+					this.$refs.inputEl?.focus()
+				})
+				return
+			}
+			// The user switched conversations while connection attempts were pending.
+			// Preserve the unsent turn in its original draft without disturbing the
+			// composer they are currently looking at.
+			writePref(
+				this.draftKey(conversationId),
+				JSON.stringify({
+					input: text,
+					selectedAssets: restoredAssets,
+				}),
+			)
 		},
 
 		async sendToCurrent(text, assetIds = []) {
-			if (this.streaming || (!text.trim() && assetIds.length === 0)) return
+			if (this.streaming || (!text.trim() && assetIds.length === 0)) return false
 			if (!this.model) {
 				this.error = "没有可用模型，请先配置并启用至少一个渠道"
-				return
+				return false
 			}
-			if (!this.currentConv && !(await this.newConversation())) return
-			if (!this.currentConv) return
+			if (!this.currentConv && !(await this.newConversation())) return false
+			if (!this.currentConv) return false
 			this.error = ""
 			this.lastNotice = ""
 			this.cancelReconnect()
@@ -803,25 +1427,31 @@ function chat() {
 				type: "send",
 				conversationId: this.currentConv.id,
 				model: this.model,
-				imageModel: this.imageModel.trim(),
 				systemPrompt: this.systemPrompt,
+				reasoningEffort: this.reasoningEffort,
 				text: text.trim(),
 				assetIds,
-				mode: this.mode,
 			}
-			if (!(await this.openSocketWithRetry(seq))) return
+			if (!(await this.openSocketWithRetry(seq))) return false
 			// Stop (or a newer send) may have superseded this attempt while we
 			// awaited CONNECTING — do not deliver a send the user already cancelled.
-			if (this.sendSeq !== seq) return
+			if (this.sendSeq !== seq) return false
 			if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
 				this.streaming = false
-				return
+				return false
 			}
 			// A retried attempt cleared the gate via settleFail; re-arm it.
 			this.streaming = true
-			this.ws.send(JSON.stringify(payload))
+			try {
+				this.ws.send(JSON.stringify(payload))
+			} catch {
+				this.streaming = false
+				this.setNotice("消息未发送，请检查连接后重试")
+				return false
+			}
 			this.setConnection("online")
 			this.$nextTick(() => this.autoResize(this.$refs.inputEl))
+			return true
 		},
 
 		/** Bounded connect attempts with backoff for one send. */
@@ -1003,7 +1633,12 @@ function chat() {
 					// A live socket took over the run again; polling is redundant.
 					if (this.streaming) return
 				}
-				this.setNotice("生成仍在后台进行，请稍后刷新页面查看完整结果")
+				if (this.pendingComposer?.conversationId === id) {
+					this.restorePendingComposer()
+					this.setNotice("消息未被服务器确认，已恢复到输入框，请检查连接后重试")
+				} else {
+					this.setNotice("生成仍在后台进行，请稍后刷新页面查看完整结果")
+				}
 			} finally {
 				this.resyncing = false
 			}
@@ -1016,6 +1651,7 @@ function chat() {
 		applyRemoteConversation(conv) {
 			if (!conv) return false
 			const next = normalizeConversation(conv)
+			this.acknowledgePendingComposer(next.messages)
 			if (this.currentConv && this.currentConv.id === next.id) {
 				this.currentConv.title = next.title
 				this.currentConv.updatedAt = next.updatedAt
@@ -1025,7 +1661,8 @@ function chat() {
 			}
 			this.upsertConversation(this.currentConv)
 			this.autoScrollIfSticky()
-			return next.messages.some((m) => m.status === "streaming")
+			return next.messages.some((m) => m.status === "streaming") ||
+				this.pendingComposer?.conversationId === next.id
 		},
 
 		// ── Server Frames ───────────────────────────────────────────────────
@@ -1067,18 +1704,30 @@ function chat() {
 				this.upsertConversation(this.currentConv)
 			} else if (event.type === "message") {
 				this.flushDeltas()
+				this.acknowledgePendingComposer(event.message)
 				this.mergeMessage(event.message)
 			} else if (event.type === "delta") {
 				// Batched: applying every frame directly re-renders the whole list.
-				this.queueDelta(event.messageId, event.text)
+				this.queueDelta(event.messageId, event.text, "text")
+				return
+			} else if (event.type === "reasoning_delta") {
+				this.queueDelta(event.messageId, event.text, "reasoning")
 				return
 			} else if (event.type === "done") {
 				this.discardDeltas(event.message?.id)
 				this.mergeMessage(event.message)
 				this.streaming = false
+				this.clearPendingComposer()
 				this.cancelReconnect()
 				if (event.message.status === "error") {
 					this.error ||= "生成失败：请检查渠道状态或稍后重试"
+				} else if (this.hasPendingAsk(event.message)) {
+					this.toast("等待你的回答")
+					this.$nextTick(() => {
+						document.querySelector(
+							".ask-user-dock .ask-user-option, .ask-user-dock textarea",
+						)?.focus()
+					})
 				} else {
 					this.toast("完成")
 				}
@@ -1086,15 +1735,21 @@ function chat() {
 				this.discardDeltas(event.message?.id)
 				if (event.message) this.mergeMessage(event.message)
 				this.streaming = false
+				this.clearPendingComposer()
 				this.cancelReconnect()
 				this.toast("已停止")
 			} else if (event.type === "error") {
 				this.flushDeltas()
+				// Before the user-message event, an error means validation failed and
+				// nothing was persisted. Restore the exact composer snapshot. Once that
+				// event has arrived pendingComposer is already null, so an upstream
+				// generation error cannot create a duplicate draft.
+				this.restorePendingComposer()
 				this.error = event.message || "生成失败，请稍后重试"
 				this.streaming = false
 				this.cancelReconnect()
 			} else if (event.type === "asset") {
-				this.appendAssetPart(event.messageId, event.asset)
+				this.appendAssetPart(event.messageId, event.asset, event.generationId)
 			}
 			this.autoScrollIfSticky()
 		},
@@ -1111,29 +1766,50 @@ function chat() {
 		 * is committed ahead of it; anything that arrives afterwards starts a new
 		 * text run, because `flushDeltas` extends only the trailing part.
 		 */
-		appendAssetPart(messageId, asset) {
+		appendAssetPart(messageId, asset, generationId) {
 			if (!asset) return
-			this.toast("图片已生成")
-			if (!messageId) return
+			if (!messageId) {
+				this.toast("图片已生成")
+				return
+			}
 			this.flushDeltas()
 			const msg = this.currentMessages.find((m) => m.id === messageId)
 			if (!msg || !Array.isArray(msg.content)) return
 			// The terminal frame re-sends the whole content, so this must be
 			// idempotent or a resumed run would show the same image twice.
 			if (msg.content.some((part) => part.type === "asset" && part.assetId === asset.id)) return
-			msg.content.push({
+			const placeholderAt = generationId
+				? msg.content.findIndex((part) =>
+					part.type === "image_generation" && part.generationId === generationId
+				)
+				: -1
+			// Taken from the placeholder this replaces, which is the only thing here
+			// that knows an edit was asked for. The server persists the same flag on
+			// the finished part, so carrying it keeps local state equal to what the
+			// terminal frame will deliver instead of briefly disagreeing with it.
+			const editing = placeholderAt >= 0 && Boolean(msg.content[placeholderAt].editing)
+			this.toast(editing ? "图片已修改" : "图片已生成")
+			const image = {
 				type: "asset",
 				assetId: asset.id,
 				kind: asset.kind,
 				mime: asset.mime,
 				name: asset.name,
 				url: asset.url,
-			})
+				prompt: asset.prompt,
+				...(editing ? { editing: true } : {}),
+			}
+			if (placeholderAt >= 0) msg.content.splice(placeholderAt, 1, image)
+			else msg.content.push(image)
 		},
 
-		queueDelta(messageId, text) {
+		queueDelta(messageId, text, type = "text") {
 			if (!messageId || typeof text !== "string" || !text) return
-			deltaBuffer.set(messageId, (deltaBuffer.get(messageId) || "") + text)
+			const entries = deltaBuffer.get(messageId) || []
+			const tail = entries[entries.length - 1]
+			if (tail?.type === type) tail.text += text
+			else entries.push({ type, text })
+			deltaBuffer.set(messageId, entries)
 			if (deltaTimer !== null) return
 			deltaTimer = setTimeout(() => {
 				deltaTimer = null
@@ -1147,19 +1823,20 @@ function chat() {
 			const batch = Array.from(deltaBuffer.entries())
 			deltaBuffer.clear()
 			let applied = false
-			for (const [messageId, text] of batch) {
+			for (const [messageId, entries] of batch) {
 				const msg = this.currentMessages.find((m) => m.id === messageId)
 				if (!msg) continue
-				// Appended to the LAST part, not the first: an answer may already
-				// contain an image generated mid-reply, and growing the leading text
-				// run would render the prose that follows the image above it instead.
-				const tail = msg.content[msg.content.length - 1]
-				let textPart = tail && tail.type === "text" ? tail : null
-				if (!textPart) {
-					textPart = { type: "text", text: "" }
-					msg.content.push(textPart)
+				for (const entry of entries) {
+					// Extend only a trailing part of the same type. Images and transitions
+					// between reasoning and answer text must stay in event order.
+					const tail = msg.content[msg.content.length - 1]
+					let part = tail && tail.type === entry.type ? tail : null
+					if (!part) {
+						part = { type: entry.type, text: "" }
+						msg.content.push(part)
+					}
+					part.text += entry.text
 				}
-				textPart.text += text
 				applied = true
 			}
 			if (applied) this.autoScrollIfSticky()
@@ -1186,6 +1863,13 @@ function chat() {
 			const idx = this.currentConv.messages.findIndex((m) => m.id === msg.id)
 			if (idx >= 0) this.currentConv.messages.splice(idx, 1, msg)
 			else this.currentConv.messages.push(msg)
+			for (const part of msg.content || []) {
+				if (part.type === "ask_user" && part.status === "answered") {
+					const next = { ...this.askDrafts }
+					delete next[part.requestId]
+					this.askDrafts = next
+				}
+			}
 			this.upsertConversation(this.currentConv)
 		},
 
@@ -1214,6 +1898,13 @@ function chat() {
 			try {
 				// conversationId lets the server abort a run detached by a reconnect.
 				socket.send(JSON.stringify({ type: "stop", conversationId: this.currentId || undefined }))
+				if (this.pendingComposer) {
+					// A stop can win before the server emits its first message. In that
+					// case no terminal event exists, so use the same bounded REST resync
+					// that resolves a disconnected send and restores an unpersisted draft.
+					this.streaming = false
+					void this.resyncCurrentConversation()
+				}
 			} catch {
 				this.streaming = false
 			}
@@ -1225,7 +1916,14 @@ function chat() {
 				this.error = "没有可用模型，请先配置并启用至少一个渠道"
 				return
 			}
-			const prev = [...this.currentMessages].reverse().find((message) => message.role === "user")
+			// An ask-response message is stored like any other user turn but was never
+			// typed into the composer, and it is not rendered as one either. Retrying it
+			// would resend the joined answer labels as a fresh ordinary message — text
+			// the user never wrote, forked from a turn they cannot see. Skip past it to
+			// the last message they actually composed.
+			const prev = [...this.currentMessages].reverse().find((message) =>
+				message.role === "user" && !this.isAskResponseMessage(message)
+			)
 			if (!prev) {
 				this.error = "没有可重试的用户消息"
 				return
@@ -1351,6 +2049,13 @@ function chat() {
 			return renderMessage(msg)
 		},
 
+		/** Images in one message become ordinary actions below that message. */
+		messageImageAssets(msg) {
+			return (msg?.content || []).filter((part) =>
+				part.type === "asset" && part.assetId && part.mime?.startsWith("image/")
+			)
+		},
+
 		// ── Scrolling ───────────────────────────────────────────────────────
 
 		/** Track whether the reader is parked at the bottom of the transcript. */
@@ -1432,10 +2137,33 @@ function chat() {
 			this.ensureJumpButton().style.display = show ? "block" : "none"
 		},
 
+		/**
+		 * Grow the composer to fit its content.
+		 *
+		 * The height is measured with the transition suppressed, because the measuring
+		 * step itself writes a height: with `height: auto` mid-measure the browser would
+		 * start animating toward that intermediate value and every keystroke would
+		 * produce a visible flinch. The real value is written on the next frame with the
+		 * transition restored, so the growth animates from the previous height to the
+		 * new one — one movement, matching the island expanding around it.
+		 */
 		autoResize(el) {
 			if (!el) return
+			const maxHeight = 144
+			const previous = el.style.height
+			el.style.transition = "none"
 			el.style.height = "auto"
-			el.style.height = `${Math.min(el.scrollHeight, 200)}px`
+			// Read once, while the box is auto-sized: this is the only moment
+			// `scrollHeight` reports the content's own height rather than whatever height
+			// was just written to the element.
+			const measured = el.scrollHeight
+			el.style.height = previous
+			// Force the restored height to be committed before the animated one lands,
+			// or the browser coalesces both writes and there is nothing to animate from.
+			void el.offsetHeight
+			el.style.transition = ""
+			el.style.height = `${Math.min(measured, maxHeight)}px`
+			el.style.overflowY = measured > maxHeight ? "auto" : "hidden"
 		},
 
 		formatTime(ts) {
@@ -1458,8 +2186,9 @@ function normalizeConversation(conv) {
 	return {
 		...conv,
 		systemPrompt: conv?.systemPrompt || "",
-		mode: conv?.mode === "image" ? "image" : "text",
-		imageModel: conv?.imageModel || "",
+		reasoningEffort: ["low", "medium", "high"].includes(conv?.reasoningEffort)
+			? conv.reasoningEffort
+			: "medium",
 		messages: Array.isArray(conv?.messages) ? conv.messages.map(normalizeMessage) : [],
 	}
 }
@@ -1476,7 +2205,7 @@ function normalizeConversation(conv) {
  * Messages already held that the page does not mention are kept, in place, and
  * the page's own entries are applied in the order the server sent them. The
  * page wins on conflict — it is the authoritative copy of what it contains.
- * Conversation-level fields (title, model, mode) come from the incoming payload
+ * Conversation-level fields (title and model) come from the incoming payload
  * for the same reason.
  */
 function mergeConversationPage(current, incoming) {
@@ -1573,15 +2302,50 @@ function messageSignature(msg) {
 			const text = part.text || ""
 			// Length plus digest: appended deltas and in-place edits both change it.
 			sig += `|t${text.length}:${hashText(text)}`
+		} else if (part.type === "reasoning") {
+			const text = part.text || ""
+			sig += `|r${text.length}:${hashText(text)}`
 		} else if (part.type === "asset") {
 			// The prompt is rendered, so it has to key the cache: an asset gaining a
-			// description without the id changing would otherwise render stale.
-			sig += `|a${part.assetId || part.url || ""}:${part.mime || ""}:${part.prompt || ""}`
+			// description without the id changing would otherwise render stale. So does
+			// `editing`, which adds the edited caption.
+			sig += `|a${part.assetId || part.url || ""}:${part.mime || ""}:${part.prompt || ""}:${
+				part.editing ? "e" : ""
+			}`
+		} else if (part.type === "image_generation") {
+			// `editing` changes the rendered wording, so it keys the cache too.
+			sig += `|g${part.generationId || ""}:${part.status || ""}:${part.prompt || ""}:${
+				part.message || ""
+			}:${part.editing ? "e" : ""}`
+		} else if (part.type === "ask_user") {
+			// `questions` keys the cache because the card renders their labels,
+			// descriptions and multi-select state. A re-sent part whose requestId and
+			// status are unchanged but whose questions differ would otherwise keep
+			// rendering from the stale copy.
+			sig += `|q${part.requestId || ""}:${part.status || ""}:${
+				JSON.stringify(part.questions || [])
+			}:${JSON.stringify(part.answers || [])}`
 		} else {
 			sig += `|${part.type}:${part.message || ""}`
 		}
 	}
 	return sig
+}
+
+/**
+ * Keep a live reasoning trace compact while it is still useful as a glanceable
+ * summary. Once it grows past this point the stable label is less distracting
+ * than continuously reflowing a long internal trace.
+ */
+const LONG_REASONING_CHARS = 160
+
+function reasoningLiveSummary(text) {
+	const summary = String(text || "")
+		.replace(/```[\s\S]*?```/g, " 代码片段 ")
+		.replace(/[*_`#>\[\]]/g, "")
+		.replace(/\s+/g, " ")
+		.trim()
+	return summary || "正在思考"
 }
 
 function renderMessage(msg) {
@@ -1590,12 +2354,47 @@ function renderMessage(msg) {
 	const cached = renderCache.get(key)
 	if (cached && cached.signature === signature) return cached.html
 	const html = []
-	for (const part of msg.content || []) {
+	const content = msg.content || []
+	const hasVisibleOutput = content.some((part) =>
+		(part.type === "text" || part.type === "reasoning") ? Boolean(part.text) : true
+	)
+	if (msg.role === "assistant" && msg.streaming && !hasVisibleOutput) {
+		html.push(
+			'<div class="reasoning-flow reasoning-placeholder is-live" role="status"><span>正在思考</span></div>',
+		)
+	}
+	for (const [partIndex, part] of content.entries()) {
 		if (part.type === "text") {
 			html.push(
 				msg.role === "assistant"
 					? marked.parse(part.text || "")
 					: `<p>${escHtml(part.text || "")}</p>`,
+			)
+		} else if (part.type === "reasoning") {
+			const reasoning = part.text || ""
+			const longReasoning = reasoning.length > LONG_REASONING_CHARS
+			const reasoningId = `${msg.id || "message"}:${partIndex}`
+			// The message remains `streaming` while answer text is arriving. Reasoning
+			// is live only until a later visible part appears; at the first answer
+			// token its label must settle immediately instead of claiming it is still
+			// thinking for the duration of the whole reply.
+			const reasoningLive = msg.streaming &&
+				!content.slice(partIndex + 1).some((later) =>
+					(later.type === "text" || later.type === "reasoning") ? Boolean(later.text) : true
+				)
+			const label = reasoningLive
+				? (longReasoning ? "正在思考" : reasoningLiveSummary(reasoning))
+				: "思考完成"
+			html.push(
+				`<details class="reasoning-flow reasoning-disclosure${
+					reasoningLive ? " is-live" : " is-complete"
+				}${longReasoning ? " is-long" : ""}" data-reasoning-id="${escAttr(reasoningId)}"${
+					openReasoningIds.has(reasoningId) ? " open" : ""
+				}><summary><span class="reasoning-label">${
+					escHtml(label)
+				}</span><span class="reasoning-chevron" aria-hidden="true"></span></summary><div class="reasoning-content">${
+					marked.parse(reasoning)
+				}</div></details>`,
 			)
 		} else if (part.type === "asset") {
 			if (part.mime?.startsWith("image/")) {
@@ -1603,16 +2402,46 @@ function renderMessage(msg) {
 				// description of the picture, so it belongs in `alt`, where a filename
 				// like "generated.png" tells a screen-reader user nothing at all.
 				const described = part.prompt || part.name || "image"
+				// An edited picture says so on the picture itself. The distinction only
+				// existed on the in-flight placeholder, which is replaced the instant the
+				// image arrives — so after a reload, or once the toast had gone, an edit
+				// and a brand-new picture were identical. That matters because the way an
+				// edit fails is by returning a plausible but unrelated new image, and this
+				// caption is the only place a reader could notice.
+				const caption = part.editing
+					? '<figcaption class="asset-edited">已按你的要求修改</figcaption>'
+					: ""
 				html.push(
 					`<figure class="asset-figure"><img src="${escAttr(part.url)}" alt="${
 						escAttr(described)
-					}" loading="lazy"><figcaption>${escHtml(described)}</figcaption></figure>`,
+					}" loading="lazy">${caption}</figure>`,
 				)
 			} else {
 				html.push(
 					`<p><a href="${escAttr(part.url)}" target="_blank" rel="noopener noreferrer">${
 						escHtml(part.name || part.mime)
 					}</a></p>`,
+				)
+			}
+		} else if (part.type === "image_generation") {
+			const failed = part.status === "failed"
+			const editing = Boolean(part.editing)
+			const title = failed
+				? (editing ? "图片修改未完成" : "图片生成未完成")
+				: (editing ? "正在修改图片" : "正在生成图片")
+			if (failed) {
+				html.push(
+					`<div class="image-generation-failure" role="status"><span class="image-generation-failure-icon" aria-hidden="true">!</span><span class="image-generation-failure-copy"><strong>${
+						escHtml(title)
+					}</strong><small>${escHtml(part.message || "请稍后重试")}</small></span></div>`,
+				)
+			} else {
+				html.push(
+					`<figure class="image-generation-card is-generating" role="status" aria-label="${
+						escAttr(title)
+					}"><div class="image-generation-preview"><span class="image-generation-status"><span class="image-generation-spinner" aria-hidden="true"></span>${
+						escHtml(title)
+					}</span></div></figure>`,
 				)
 			}
 		} else if (part.type === "error") {
@@ -1681,6 +2510,7 @@ function sanitizeHtml(html) {
 		"BR",
 		"STRONG",
 		"EM",
+		"SMALL",
 		"CODE",
 		"PRE",
 		"DIV",
@@ -1705,6 +2535,8 @@ function sanitizeHtml(html) {
 		"FIGCAPTION",
 		"IMG",
 		"BUTTON",
+		"DETAILS",
+		"SUMMARY",
 	])
 	const attrs = new Set([
 		"class",
@@ -1714,10 +2546,16 @@ function sanitizeHtml(html) {
 		"src",
 		"alt",
 		"loading",
-		"data-code",
+		// A key, not a payload: it only resolves for a code block this page
+		// rendered, so a model-authored copy button carries nothing to copy.
+		"data-copy-key",
+		"data-reasoning-id",
 		"type",
 		"title",
+		"role",
 		"aria-label",
+		"aria-hidden",
+		"open",
 	])
 	doc.body.querySelectorAll("*").forEach((el) => {
 		if (!allowed.has(el.tagName)) {

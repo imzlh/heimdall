@@ -2,11 +2,13 @@ import type { EndpointKind } from "../../types/protocol.ts"
 import type { AntRequest, AntResponse, OAIChatRequest, OAIChatResponse } from "./types.ts"
 import { anthropicRequestToOpenAI, anthropicResponseToOpenAI } from "./to-openai.ts"
 import { openAIRequestToAnthropic, openAIResponseToAnthropic } from "./to-anthropic.ts"
+import { responsesResponseToChat } from "./responses.ts"
 
 export * from "./types.ts"
 export { anthropicRequestToOpenAI, anthropicResponseToOpenAI } from "./to-openai.ts"
 export { openAIRequestToAnthropic, openAIResponseToAnthropic } from "./to-anthropic.ts"
 export { getStreamConverter, type StreamConverter } from "./stream.ts"
+export * from "./responses.ts"
 
 /**
  * A non-streaming converter pair for one `inbound -> upstream` route. The proxy
@@ -42,6 +44,13 @@ export function getConverter(
 		return {
 			convertRequest: (b) => openAIRequestToAnthropic(b as OAIChatRequest),
 			convertResponse: (b) => anthropicResponseToOpenAI(b as AntResponse),
+		}
+	}
+
+	if (inbound === "openai.chat" && target === "openai.responses") {
+		return {
+			convertRequest: (b) => b,
+			convertResponse: (b) => responsesResponseToChat(b as Record<string, unknown>),
 		}
 	}
 

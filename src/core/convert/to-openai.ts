@@ -14,6 +14,7 @@ import {
 	anthropicStopToOpenAI,
 	antImageSourceToUrl,
 	antToolResultToText,
+	convertReasoningRequest,
 	copyPassthroughFields,
 	genId,
 	openAIUsageFromAnthropic,
@@ -119,8 +120,11 @@ export function anthropicRequestToOpenAI(req: AntRequest): OAIChatRequest {
 	if (req.tool_choice) out.tool_choice = antToolChoiceToOpenAI(req.tool_choice)
 	// Note: Anthropic top_k has no OpenAI equivalent and is intentionally dropped.
 	// Forward generic sampling/control fields (response_format, seed, …) that the
-	// field-by-field mapping above would otherwise silently discard.
-	copyPassthroughFields(req, out)
+	// field-by-field mapping above would otherwise silently discard, then turn an
+	// extended-thinking request into the label OpenAI models take — dropping it
+	// left the client unable to tell a declined thought from a discarded request.
+	copyPassthroughFields(req, out, "openai")
+	convertReasoningRequest(req as Record<string, unknown>, out, "openai")
 	return out
 }
 

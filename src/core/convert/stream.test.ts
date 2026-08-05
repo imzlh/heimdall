@@ -1,4 +1,5 @@
 import { assertEquals } from "@std/assert"
+import { assertThrows } from "@std/assert"
 import type { SseEvent } from "../../streaming/sse.ts"
 import { SseParser } from "../../streaming/sse.ts"
 import { getStreamConverter, type StreamConverter } from "./stream.ts"
@@ -89,6 +90,58 @@ Deno.test("anthropic.messages -> openai.chat: text stream produces chunks + DONE
 	const usageChunk = dataEvents.map((e) => e.data).map((d) => d === "[DONE]" ? null : JSON.parse(d))
 		.find((o) => o && o.usage)
 	assertEquals(usageChunk.usage, { prompt_tokens: 7, completion_tokens: 4, total_tokens: 11 })
+})
+
+Deno.test("openai.responses -> openai.chat: text, tool calls and usage become chat chunks", () => {
+	const conv = getStreamConverter("openai.responses", "openai.chat")!
+	const events = drive(conv, [
+		'event: response.created\ndata: {"type":"response.created","response":{"id":"resp_1","model":"m"}}\n\n',
+		'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"Hi"}\n\n',
+		'event: response.output_item.added\ndata: {"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","call_id":"call_1","name":"draw"}}\n\n',
+		'event: response.function_call_arguments.delta\ndata: {"type":"response.function_call_arguments.delta","output_index":1,"delta":"{\\"x\\":1}"}\n\n',
+		'event: response.completed\ndata: {"type":"response.completed","response":{"usage":{"input_tokens":5,"output_tokens":6}}}\n\n',
+	])
+	const payloads = events.filter((event) => event.data !== "[DONE]").map((event) =>
+		JSON.parse(event.data)
+	)
+	assertEquals(payloads.some((payload) => payload.choices?.[0]?.delta?.content === "Hi"), true)
+	assertEquals(
+		payloads.some((payload) => payload.choices?.[0]?.delta?.tool_calls?.[0]?.id === "call_1"),
+		true,
+	)
+	assertEquals(payloads.find((payload) => payload.usage)?.usage, {
+		prompt_tokens: 5,
+		completion_tokens: 6,
+		total_tokens: 11,
+	})
+	assertEquals(events.at(-1)?.data, "[DONE]")
+})
+
+Deno.test("openai.responses -> openai.chat: argument deltas follow output_index", () => {
+	const conv = getStreamConverter("openai.responses", "openai.chat")!
+	const events = drive(conv, [
+		'event: response.output_item.added\ndata: {"type":"response.output_item.added","output_index":7,"item":{"type":"function_call","call_id":"call_a","name":"a"}}\n\n',
+		'event: response.output_item.added\ndata: {"type":"response.output_item.added","output_index":2,"item":{"type":"function_call","call_id":"call_b","name":"b"}}\n\n',
+		'event: response.function_call_arguments.delta\ndata: {"type":"response.function_call_arguments.delta","output_index":7,"delta":"A"}\n\n',
+		'event: response.function_call_arguments.delta\ndata: {"type":"response.function_call_arguments.delta","output_index":2,"delta":"B"}\n\n',
+		'event: response.completed\ndata: {"type":"response.completed","response":{}}\n\n',
+	])
+	const deltas = events.filter((event) => event.data !== "[DONE]").map((event) =>
+		JSON.parse(event.data).choices?.[0]?.delta?.tool_calls?.[0]
+	).filter((call) => call?.function?.arguments)
+	assertEquals(deltas, [
+		{ index: 0, function: { arguments: "A" } },
+		{ index: 1, function: { arguments: "B" } },
+	])
+})
+
+Deno.test("openai.responses -> openai.chat: truncated stream is not forged complete", () => {
+	const conv = getStreamConverter("openai.responses", "openai.chat")!
+	conv.transform({
+		event: "response.output_text.delta",
+		data: '{"type":"response.output_text.delta","delta":"partial"}',
+	})
+	assertThrows(() => conv.flush(), Error, "before a terminal event")
 })
 
 Deno.test("anthropic.messages -> openai.chat: cache tokens fold into prompt_tokens", () => {

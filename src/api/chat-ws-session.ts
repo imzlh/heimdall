@@ -1,6 +1,12 @@
-import type { ChatServerEvent, ChatWsClientEvent } from "../types/chat.ts"
+import type { ChatAskUserAnswer, ChatServerEvent, ChatWsClientEvent } from "../types/chat.ts"
 import type { EmitChatEvent, SendChatInput } from "../chat/orchestrator.ts"
-import { MAX_CHAT_ASSETS_PER_MESSAGE, MAX_CHAT_WS_MESSAGE_CHARS } from "../config/constants.ts"
+import {
+	MAX_ASK_USER_ANSWER_CHARS,
+	MAX_ASK_USER_QUESTION_ID_CHARS,
+	MAX_ASK_USER_QUESTIONS,
+	MAX_CHAT_ASSETS_PER_MESSAGE,
+	MAX_CHAT_WS_MESSAGE_CHARS,
+} from "../config/constants.ts"
 import { normalizeModelId } from "../core/models/normalize.ts"
 
 export type ChatWsSendFn = (
@@ -36,6 +42,43 @@ function optionalString(
 	return value
 }
 
+function optionalAskResponse(
+	record: Record<string, unknown>,
+): { requestId: string; answers: ChatAskUserAnswer[] } | undefined {
+	const raw = record.askResponse
+	if (raw === undefined) return undefined
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+		throw new Error("askResponse must be an object")
+	}
+	const response = raw as Record<string, unknown>
+	const requestId = optionalString(response, "requestId")?.trim()
+	if (!requestId || requestId.length > 200) throw new Error("askResponse.requestId is invalid")
+	if (
+		!Array.isArray(response.answers) || response.answers.length < 1 ||
+		response.answers.length > MAX_ASK_USER_QUESTIONS
+	) {
+		throw new Error(
+			`askResponse.answers must contain one to ${MAX_ASK_USER_QUESTIONS} answers`,
+		)
+	}
+	const answers = response.answers.map((rawAnswer) => {
+		if (!rawAnswer || typeof rawAnswer !== "object" || Array.isArray(rawAnswer)) {
+			throw new Error("askResponse answer is invalid")
+		}
+		const answer = rawAnswer as Record<string, unknown>
+		const questionId = optionalString(answer, "questionId")?.trim()
+		const value = optionalString(answer, "value")?.trim()
+		if (
+			!questionId || questionId.length > MAX_ASK_USER_QUESTION_ID_CHARS || !value ||
+			value.length > MAX_ASK_USER_ANSWER_CHARS
+		) {
+			throw new Error("askResponse answer is invalid")
+		}
+		return { questionId, value }
+	})
+	return { requestId, answers }
+}
+
 export function validateChatWsClientEvent(payload: unknown): ChatWsClientEvent {
 	if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
 		throw new Error("websocket event must be an object")
@@ -53,9 +96,6 @@ export function validateChatWsClientEvent(payload: unknown): ChatWsClientEvent {
 	if (!model) {
 		throw new Error("model is required and must be at most 512 characters")
 	}
-	if (record.imageModel !== undefined && !normalizeModelId(record.imageModel)) {
-		throw new Error("imageModel must be at most 512 characters")
-	}
 	const assetIds = record.assetIds
 	if (assetIds !== undefined) {
 		if (
@@ -65,19 +105,23 @@ export function validateChatWsClientEvent(payload: unknown): ChatWsClientEvent {
 			throw new Error(`assetIds must contain at most ${MAX_CHAT_ASSETS_PER_MESSAGE} ids`)
 		}
 	}
-	const mode = record.mode
-	if (mode !== undefined && mode !== "text" && mode !== "image") {
-		throw new Error("mode must be 'text' or 'image'")
+	const reasoningEffort = optionalString(record, "reasoningEffort")
+	if (reasoningEffort !== undefined && !["low", "medium", "high"].includes(reasoningEffort)) {
+		throw new Error("reasoningEffort must be low, medium, or high")
 	}
 	return {
 		type: "send",
 		model,
 		conversationId: optionalString(record, "conversationId"),
 		systemPrompt: optionalString(record, "systemPrompt"),
+		reasoningEffort: reasoningEffort as "low" | "medium" | "high" | undefined,
 		text: optionalString(record, "text"),
 		assetIds: assetIds as string[] | undefined,
-		mode,
-		imageModel: optionalString(record, "imageModel"),
+		askResponse: optionalAskResponse(record),
+		// `mode` and `imageModel` belonged to the removed direct-image UI. Ignore
+		// them even when an old cached page still sends them: every web-chat turn
+		// is a text-model turn, and image generation is reached only when that
+		// model calls the server-owned generate_image tool.
 	}
 }
 

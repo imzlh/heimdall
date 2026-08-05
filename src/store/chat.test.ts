@@ -91,6 +91,7 @@ Deno.test({
 				title: "T",
 				model: "m",
 				systemPrompt: "sys",
+				reasoningEffort: "high",
 				mode: "image",
 				imageModel: "img",
 			})
@@ -113,6 +114,7 @@ Deno.test({
 			const detail = getChatConversationDetail(conv.id)
 			assertExists(detail)
 			assertEquals(detail.systemPrompt, "sys")
+			assertEquals(detail.reasoningEffort, "high")
 			assertEquals(detail.mode, "image")
 			assertEquals(detail.imageModel, "img")
 			assertEquals(detail.messages.map((m) => m.id), [user.id, assistant.id])
@@ -124,11 +126,13 @@ Deno.test({
 			assertEquals(summaries[0].lastMessagePreview, "world")
 			assertEquals(summaries[0].mode, "image")
 			assertEquals(summaries[0].imageModel, "img")
+			assertEquals(summaries[0].reasoningEffort, "high")
 
-			updateChatConversation(conv.id, { mode: "text", imageModel: "" })
+			updateChatConversation(conv.id, { mode: "text", imageModel: "", reasoningEffort: "low" })
 			const updated = getChatConversationDetail(conv.id)
 			assertEquals(updated?.mode, "text")
 			assertEquals(updated?.imageModel, "")
+			assertEquals(updated?.reasoningEffort, "low")
 		} finally {
 			resetChatStoreForTesting()
 			await Deno.remove(dir, { recursive: true })
@@ -467,7 +471,15 @@ Deno.test({
 				conversationId: conv.id,
 				role: "assistant",
 				status: "streaming",
-				content: [{ type: "text", text: "partial" }],
+				content: [
+					{ type: "text", text: "partial" },
+					{
+						type: "image_generation",
+						generationId: "image_0_0",
+						prompt: "a lighthouse",
+						status: "generating",
+					},
+				],
 			})
 			const fresh = addChatMessage({
 				conversationId: conv.id,
@@ -484,7 +496,16 @@ Deno.test({
 			const aged = finalizeStaleStreamingMessages(conv.id, { olderThanMs: 0 })
 			assertEquals(aged.length, 2)
 			assertEquals(getChatMessage(stuck.id)?.status, "complete")
-			assertEquals(getChatMessage(stuck.id)?.content, [{ type: "text", text: "partial" }])
+			assertEquals(getChatMessage(stuck.id)?.content, [
+				{ type: "text", text: "partial" },
+				{
+					type: "image_generation",
+					generationId: "image_0_0",
+					prompt: "a lighthouse",
+					status: "failed",
+					message: "生成已中断",
+				},
+			])
 			assertEquals(getChatMessage(fresh.id)?.status, "complete")
 			assertEquals(listChatMessages(conv.id).every((m) => m.status !== "streaming"), true)
 
@@ -675,7 +696,12 @@ Deno.test({
 				conversationId: conv.id,
 				role: "assistant",
 				status: "streaming",
-				content: [{ type: "text", text: "partial" }],
+				content: [{
+					type: "image_generation",
+					generationId: "image_0_0",
+					prompt: "a lighthouse",
+					status: "generating",
+				}],
 			})
 			const staleAt = Date.now() - STALE_STREAMING_MS - 5_000
 			backdateMessage(dbPath, stuck.id, staleAt)
@@ -686,7 +712,13 @@ Deno.test({
 			assertExists(detail)
 			assertEquals(detail.messages.length, 1)
 			assertEquals(detail.messages[0].status, "complete")
-			assertEquals(detail.messages[0].content, [{ type: "text", text: "partial" }])
+			assertEquals(detail.messages[0].content, [{
+				type: "image_generation",
+				generationId: "image_0_0",
+				prompt: "a lighthouse",
+				status: "failed",
+				message: "生成已中断",
+			}])
 
 			// ...but the read left the database untouched.
 			assertEquals(readMessageUpdatedAt(dbPath, stuck.id), staleAt)

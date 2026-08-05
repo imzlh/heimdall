@@ -25,8 +25,8 @@
 			defer
 			src="https://cdn.jsdelivr.net/npm/alpinejs@3/dist/cdn.min.js"
 		></script>
-		<link rel="stylesheet" href="/ui/chat.css">
-		<link rel="stylesheet" href="/ui/refresh.css">
+		<link rel="stylesheet" href="/ui/chat.css?v=20260805-13">
+		<link rel="stylesheet" href="/ui/refresh.css?v=20260805-13">
 	</head>
 	<body
 		x-data="chat()"
@@ -48,7 +48,11 @@
 			aria-label="会话"
 		>
 			<div class="sidebar-header">
-				<button class="sidebar-new" type="button" aria-label="新对话（Ctrl+N）" aria-keyshortcuts="Control+N" @click="newConversation(); if (window.innerWidth <= 980) sidebarCollapsed = true">
+				<button class="sidebar-new" type="button" aria-label="新对话（Ctrl+N）"
+					:disabled="streaming || pendingComposer"
+					:aria-disabled="streaming || pendingComposer ? 'true' : 'false'"
+					aria-keyshortcuts="Control+N"
+					@click="newConversation(); if (window.innerWidth <= 980) sidebarCollapsed = true">
                     <svg
                         width="16"
                         height="16"
@@ -89,12 +93,14 @@
 				aria-label="历史会话"
 				:aria-busy="loading ? 'true' : 'false'"
 			>
-				<template x-for="conv in conversations" :key="conv.id">
+				<template x-for="(conv, convIndex) in conversations" :key="conv.id">
 					<div
 						class="conv-item"
+						:style="`--conv-index: ${convIndex}`"
 						role="listitem"
-						:class="{ active: currentId === conv.id }"
-						@click="switchConversation(conv.id); if (window.innerWidth <= 980) sidebarCollapsed = true"
+						:class="{ active: currentId === conv.id, disabled: (streaming || pendingComposer) && currentId !== conv.id }"
+						:aria-disabled="(streaming || pendingComposer) && currentId !== conv.id ? 'true' : 'false'"
+						@click="if (!streaming && !pendingComposer) { switchConversation(conv.id); if (window.innerWidth <= 980) sidebarCollapsed = true }"
 					>
 						<svg
 							class="conv-icon"
@@ -114,6 +120,7 @@
 							x-text="conv.title"
 							@dblclick.stop="editConvTitle(conv)"
 							@keydown.f2.prevent.stop="editConvTitle(conv)"
+							:disabled="streaming || pendingComposer"
 							:aria-current="currentId === conv.id ? 'true' : null"
 							aria-keyshortcuts="F2"
 							:title="'打开对话：' + conv.title + '（双击或按 F2 重命名）'"
@@ -123,6 +130,7 @@
 							class="conv-del"
 							type="button"
 							@click.stop="deleteConversation(conv.id)"
+							:disabled="streaming || pendingComposer"
 							title="删除对话"
 							:aria-label="'删除对话：' + conv.title"
 						>
@@ -144,11 +152,18 @@
 			</div>
 
 			<div
-				class="sidebar-footer"
+				class="sidebar-footer ui-collapse"
 				x-show="conversationsFailed"
+				x-transition:enter="ui-collapse-enter"
+				x-transition:enter-start="ui-collapse-enter-start"
+				x-transition:enter-end="ui-collapse-enter-end"
+				x-transition:leave="ui-collapse-leave"
+				x-transition:leave-start="ui-collapse-leave-start"
+				x-transition:leave-end="ui-collapse-leave-end"
 				style="border-top: 1px solid var(--border)"
 			>
-				<p class="empty-sub" role="alert" style="margin-bottom: 10px">会话列表加载失败，可能是网络或服务异常。</p>
+				<p class="empty-sub" role="alert"
+					style="margin-bottom: 10px">会话列表加载失败，可能是网络或服务异常。</p>
 				<button
 					class="editor-secondary"
 					type="button"
@@ -160,8 +175,14 @@
 			</div>
 
 			<div
-				class="sidebar-footer"
+				class="sidebar-footer ui-collapse"
 				x-show="!conversationsFailed && !loading && conversations.length === 0"
+				x-transition:enter="ui-collapse-enter"
+				x-transition:enter-start="ui-collapse-enter-start"
+				x-transition:enter-end="ui-collapse-enter-end"
+				x-transition:leave="ui-collapse-leave"
+				x-transition:leave-start="ui-collapse-leave-start"
+				x-transition:leave-end="ui-collapse-leave-end"
 			>
 				<p class="empty-sub">还没有会话，点击上方「新对话」开始。</p>
 			</div>
@@ -193,7 +214,14 @@
 			:aria-expanded="sidebarCollapsed ? 'false' : 'true'"
 		>
 			<svg
+				class="toggle-icon toggle-icon-left"
 				x-show="!sidebarCollapsed"
+				x-transition:enter="toggle-icon-enter"
+				x-transition:enter-start="toggle-icon-enter-start"
+				x-transition:enter-end="toggle-icon-enter-end"
+				x-transition:leave="toggle-icon-leave"
+				x-transition:leave-start="toggle-icon-leave-start"
+				x-transition:leave-end="toggle-icon-leave-end"
 				width="16"
 				height="16"
 				viewBox="0 0 24 24"
@@ -205,7 +233,14 @@
 				<polyline points="15 18 9 12 15 6" />
 			</svg>
 			<svg
+				class="toggle-icon toggle-icon-right"
 				x-show="sidebarCollapsed"
+				x-transition:enter="toggle-icon-enter"
+				x-transition:enter-start="toggle-icon-enter-start"
+				x-transition:enter-end="toggle-icon-enter-end"
+				x-transition:leave="toggle-icon-leave"
+				x-transition:leave-start="toggle-icon-leave-start"
+				x-transition:leave-end="toggle-icon-leave-end"
 				width="16"
 				height="16"
 				viewBox="0 0 24 24"
@@ -246,32 +281,16 @@
 					</svg>
 				</button>
 				<div class="model-select">
-					<select x-model="model" @change="saveSettings()" aria-label="对话模型">
-						<option value="" disabled x-text="modelList.length === 0 ? '暂无可用模型' : '选择模型'"></option>
+					<select x-model="model" @change="saveSettings()" aria-label="对话模型"
+						:disabled="streaming || pendingComposer || pendingAskPart">
+						<option value="" disabled
+							x-text="modelList.length === 0 ? '暂无可用模型' : '选择模型'"></option>
 						<template x-for="m in modelList" :key="m.id">
 							<option :value="m.id" x-text="m.name"></option>
 						</template>
 					</select>
 				</div>
 				<div class="top-actions">
-					<button
-						class="sys-toggle"
-						type="button"
-						@click="setMode(mode === 'text' ? 'image' : 'text')"
-						:class="{ active: mode === 'image' }"
-						:aria-pressed="mode === 'image' ? 'true' : 'false'"
-						:title="mode === 'image' ? '图片生成模式' : '文本对话模式'"
-						:aria-label="mode === 'image' ? '切换到文本对话' : '切换到图片生成'"
-					>
-						<svg x-show="mode === 'text'" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
-							<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
-						</svg>
-						<svg x-show="mode === 'image'" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
-							<rect x="3" y="3" width="18" height="18" rx="4" />
-							<circle cx="8.5" cy="8.5" r="1.5" />
-							<path d="m21 15-5-5L5 21" />
-						</svg>
-					</button>
 					<button
 						class="sys-toggle"
 						type="button"
@@ -303,6 +322,7 @@
 						title="保存设置 (Ctrl+S)"
 						aria-label="保存设置（Ctrl+S）"
 						aria-keyshortcuts="Control+S"
+						:disabled="streaming || pendingComposer || pendingAskPart"
 					>
 						<svg
 							width="14"
@@ -322,51 +342,44 @@
 			</div>
 
 			<!-- System prompt panel -->
-			<div class="sys-panel" id="sys-panel" x-show="showSys" x-transition>
+			<div class="sys-panel ui-collapse" id="sys-panel" x-show="showSys"
+				x-transition:enter="ui-collapse-enter"
+				x-transition:enter-start="ui-collapse-enter-start"
+				x-transition:enter-end="ui-collapse-enter-end"
+				x-transition:leave="ui-collapse-leave"
+				x-transition:leave-start="ui-collapse-leave-start"
+				x-transition:leave-end="ui-collapse-leave-end">
 				<textarea
 					x-model="systemPrompt"
 					@change="saveSettings()"
 					placeholder="You are a helpful assistant."
 					rows="3"
 					aria-label="系统提示词"
+					:disabled="streaming || pendingComposer || pendingAskPart"
 				></textarea>
-				<select
-					x-show="mode === 'image' || imageModelList.length > 0"
-					x-model="imageModel"
-					@change="saveSettings()"
-					class="image-model-input"
-					aria-label="图片生成模型"
-					:aria-describedby="imageModelList.length === 0 ? 'image-model-empty' : null"
-					:disabled="imageModelList.length === 0"
-				>
-					<option value="" x-text="imageModelPlaceholder()"></option>
-					<template x-for="m in imageModelList" :key="`image-${m.id}`">
-						<option :value="m.id" x-text="m.name"></option>
-					</template>
-				</select>
-				<p
-					class="image-model-empty"
-					id="image-model-empty"
-					x-show="mode === 'image' && imageModelList.length === 0"
-				>
-					暂无可用图片模型：请先到管理面板配置并启用支持图片生成的渠道，再回到这里生成图片
-				</p>
 			</div>
 
 			<!-- Messages -->
 			<div
 				class="messages"
+				:class="{ 'is-conversation-loading': conversationLoading }"
 				x-ref="msgContainer"
 				role="log"
 				aria-label="对话记录"
 				aria-live="polite"
 				aria-relevant="additions"
-				:aria-busy="streaming ? 'true' : 'false'"
+				:aria-busy="streaming || conversationLoading ? 'true' : 'false'"
 			>
 				<!-- Empty state -->
 				<div
 					class="empty-state"
 					x-show="currentMessages.length === 0 && !loading"
+					x-transition:enter="empty-state-enter"
+					x-transition:enter-start="empty-state-enter-start"
+					x-transition:enter-end="empty-state-enter-end"
+					x-transition:leave="empty-state-leave"
+					x-transition:leave-start="empty-state-leave-start"
+					x-transition:leave-end="empty-state-leave-end"
 				>
 					<div class="empty-logo" aria-hidden="true">
 						<svg
@@ -390,19 +403,35 @@
                         暂无可用模型：请先到管理面板配置并启用至少一个渠道，再回到这里对话
                     </p>
 					<div class="starter-prompts" role="group" aria-label="快速开始">
-						<button class="starter-prompt" type="button" @click="input = '帮我把这个想法整理成清晰的执行计划：'; saveDraft(); $nextTick(() => $refs.inputEl.focus())">
-							<span class="starter-icon idea"><i data-lucide="sparkles" aria-hidden="true"></i></span>
-							<span class="starter-copy"><strong>梳理想法</strong><small>形成清晰的执行计划</small></span>
+						<button class="starter-prompt" type="button"
+							@click="input = '帮我把这个想法整理成清晰的执行计划：'; saveDraft(); $nextTick(() => $refs.inputEl.focus())">
+							<span
+								class="starter-icon idea"><i data-lucide="sparkles" aria-hidden="true"></i></span>
+							<span
+								class="starter-copy"><strong>梳理想法</strong><small>形成清晰的执行计划</small></span>
 							<i data-lucide="arrow-up-right" class="starter-arrow" aria-hidden="true"></i>
 						</button>
-						<button class="starter-prompt" type="button" @click="input = '请帮我分析并改进下面这段代码：'; saveDraft(); $nextTick(() => $refs.inputEl.focus())">
+						<button class="starter-prompt" type="button"
+							@click="input = '请帮我分析并改进下面这段代码：'; saveDraft(); $nextTick(() => $refs.inputEl.focus())">
 							<span class="starter-icon code"><i data-lucide="code-2" aria-hidden="true"></i></span>
-							<span class="starter-copy"><strong>分析代码</strong><small>定位问题并给出改进</small></span>
+							<span
+								class="starter-copy"><strong>分析代码</strong><small>定位问题并给出改进</small></span>
 							<i data-lucide="arrow-up-right" class="starter-arrow" aria-hidden="true"></i>
 						</button>
-						<button class="starter-prompt" type="button" @click="setMode('image'); input = '生成一张'; saveDraft(); $nextTick(() => $refs.inputEl.focus())">
+						<button class="starter-prompt" type="button"
+							@click="input = '请理解我的需求并调用图片生成工具：'; saveDraft(); $nextTick(() => $refs.inputEl.focus())">
 							<span class="starter-icon image"><i data-lucide="image" aria-hidden="true"></i></span>
-							<span class="starter-copy"><strong>生成图片</strong><small>用文字描述视觉画面</small></span>
+							<span
+								class="starter-copy"><strong>生成图片</strong><small>用文字描述视觉画面</small></span>
+							<i data-lucide="arrow-up-right" class="starter-arrow" aria-hidden="true"></i>
+						</button>
+						<button class="starter-prompt" type="button" @click="$refs.fileInput.click()"
+							:disabled="uploadingAssets || streaming || pendingComposer || pendingAskPart"
+							:aria-disabled="uploadingAssets || streaming || pendingComposer || pendingAskPart ? 'true' : 'false'">
+							<span
+								class="starter-icon image"><i data-lucide="images" aria-hidden="true"></i></span>
+							<span
+								class="starter-copy"><strong>参考图修改</strong><small>上传图片并描述修改要求</small></span>
 							<i data-lucide="arrow-up-right" class="starter-arrow" aria-hidden="true"></i>
 						</button>
 					</div>
@@ -417,7 +446,8 @@
 				<template x-for="(msg, i) in currentMessages" :key="msg.id || i">
 					<div
 						class="msg-row"
-						:class="msg.role"
+						:class="[msg.role, { 'is-latest': i === currentMessages.length - 1 }]"
+						x-show="!isAskResponseMessage(msg)"
 						role="article"
 						:aria-label="(msg.role === 'user' ? '你的消息' : 'Heimdall 的回复') + '，' + formatTime(msg.createdAt || msg.timestamp)"
 						:aria-busy="msg.status === 'streaming' ? 'true' : 'false'"
@@ -478,14 +508,58 @@
 								:class="msg.role === 'assistant' ? 'md-content' : 'user-content'"
 								x-html="messageHtml(msg)"
 							></div>
-							<div class="msg-actions" x-show="msg.status !== 'streaming'" role="group" aria-label="消息操作">
+							<template
+								x-for="part in (msg.content || []).filter(item => item.type === 'ask_user' && item.status === 'answered')"
+								:key="part.requestId">
+								<div class="ask-user-answered" role="note" aria-label="问题已回答">
+									<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+										aria-hidden="true">
+										<path d="M20 6 9 17l-5-5" />
+									</svg>
+									<template x-for="question in part.questions" :key="question.id">
+										<span class="ask-user-answered-item">
+											<small x-text="question.header"></small>
+											<strong x-text="askStoredAnswer(part, question.id)"></strong>
+										</span>
+									</template>
+								</div>
+							</template>
+							<div class="msg-actions" x-show="msg.status !== 'streaming' && !hasPendingAsk(msg)"
+								x-transition:enter="ui-fade-enter"
+								x-transition:enter-start="ui-fade-enter-start"
+								x-transition:enter-end="ui-fade-enter-end"
+								x-transition:leave="ui-fade-leave"
+								x-transition:leave-start="ui-fade-leave-start"
+								x-transition:leave-end="ui-fade-leave-end"
+								role="group"
+								aria-label="消息操作">
+								<template x-for="(asset, assetIndex) in messageImageAssets(msg)"
+									:key="asset.assetId">
+									<button
+										type="button"
+										@click="addReferenceAsset(asset.assetId)"
+										:title="messageImageAssets(msg).length > 1 ? `将第 ${assetIndex + 1} 张图片作为参考图` : '作为参考图'"
+										:aria-label="messageImageAssets(msg).length > 1 ? `将第 ${assetIndex + 1} 张图片作为参考图` : '将图片作为参考图'"
+										:disabled="streaming || uploadingAssets || pendingComposer || pendingAskPart"
+										:aria-disabled="streaming || uploadingAssets || pendingComposer || pendingAskPart ? 'true' : 'false'"
+									>
+										<svg width="14" height="14" viewBox="0 0 24 24" fill="none"
+											stroke="currentColor" stroke-width="2" aria-hidden="true">
+											<rect x="3" y="4" width="18" height="16" rx="2" />
+											<circle cx="8.5" cy="9" r="1.5" />
+											<path d="m4 16 4-4 3 3 2-2 4 4" />
+											<path d="M18 2v6M15 5h6" />
+										</svg>
+									</button>
+								</template>
 								<button
 									type="button"
 									@click="retryLastMessage()"
+									:disabled="streaming || pendingComposer || pendingAskPart"
 									x-show="msg.role === 'assistant' && i === currentMessages.length - 1"
 									title="重试最后一条消息"
 									aria-label="重试最后一条消息"
-									:aria-disabled="streaming ? 'true' : 'false'"
+									:aria-disabled="streaming || pendingComposer || pendingAskPart ? 'true' : 'false'"
 								>
 									<svg
 										width="14"
@@ -505,9 +579,10 @@
 								<button
 									type="button"
 									@click="openMessageEditor(i)"
+									:disabled="streaming || pendingComposer || pendingAskPart"
 									title="编辑并分叉"
 									aria-label="编辑消息并分叉"
-									:aria-disabled="streaming ? 'true' : 'false'"
+									:aria-disabled="streaming || pendingComposer || pendingAskPart ? 'true' : 'false'"
 								>
 									<svg
 										width="14"
@@ -551,9 +626,10 @@
 								<button
 									type="button"
 									@click="forkMessage(i)"
+									:disabled="streaming || pendingComposer || pendingAskPart"
 									title="从此消息分叉"
 									aria-label="从此消息分叉"
-									:aria-disabled="streaming ? 'true' : 'false'"
+									:aria-disabled="streaming || pendingComposer || pendingAskPart ? 'true' : 'false'"
 								>
 									<svg
 										width="14"
@@ -573,9 +649,10 @@
 								<button
 									type="button"
 									@click="deleteMsg(i)"
+									:disabled="streaming || pendingComposer || pendingAskPart"
 									title="删除消息"
 									aria-label="删除消息"
-									:aria-disabled="streaming ? 'true' : 'false'"
+									:aria-disabled="streaming || pendingComposer || pendingAskPart ? 'true' : 'false'"
 								>
 									<svg
 										width="14"
@@ -592,7 +669,13 @@
 									</svg>
 								</button>
 							</div>
-							<span x-show="msg.status === 'streaming'" class="cursor" aria-hidden="true"></span>
+							<span x-show="msg.status === 'streaming'" class="cursor"
+								x-transition:enter="ui-fade-enter"
+								x-transition:enter-start="ui-fade-enter-start"
+								x-transition:enter-end="ui-fade-enter-end"
+								x-transition:leave="ui-fade-leave"
+								x-transition:leave-start="ui-fade-leave-start"
+								x-transition:leave-end="ui-fade-leave-end" aria-hidden="true"></span>
 						</div>
 					</div>
 				</template>
@@ -604,6 +687,12 @@
 				type="button"
 				x-init="jumpEl = $el"
 				x-show="pendingBelow"
+				x-transition:enter="toast-motion-enter"
+				x-transition:enter-start="toast-motion-enter-start"
+				x-transition:enter-end="toast-motion-enter-end"
+				x-transition:leave="toast-motion-leave"
+				x-transition:leave-start="toast-motion-leave-start"
+				x-transition:leave-end="toast-motion-leave-end"
 				@click="jumpToLatest()"
 				title="回到最新消息"
 				aria-label="回到最新消息"
@@ -613,10 +702,19 @@
             </button>
 
 			<!-- Error -->
-			<div class="error-banner" x-show="error" x-transition role="alert">
+			<div class="error-banner ui-collapse" x-show="error"
+				x-transition:enter="ui-collapse-enter"
+				x-transition:enter-start="ui-collapse-enter-start"
+				x-transition:enter-end="ui-collapse-enter-end"
+				x-transition:leave="ui-collapse-leave"
+				x-transition:leave-start="ui-collapse-leave-start"
+				x-transition:leave-end="ui-collapse-leave-end" role="alert">
 				<span x-text="error" style="flex: 1; min-width: 0"></span>
 				<button
 					x-show="connection === 'failed'"
+					x-transition:enter="ui-fade-enter" x-transition:enter-start="ui-fade-enter-start"
+					x-transition:enter-end="ui-fade-enter-end" x-transition:leave="ui-fade-leave"
+					x-transition:leave-start="ui-fade-leave-start" x-transition:leave-end="ui-fade-leave-end"
 					type="button"
 					@click="retryConnection()"
 					title="重新连接"
@@ -655,172 +753,359 @@
 
 			<!-- Input area -->
 			<div class="input-area">
-				<div
-					class="asset-strip"
-					x-show="uploadFailures.length > 0"
-					role="group"
-					aria-label="上传失败的附件"
-					aria-live="polite"
-				>
+				<div class="asset-strip ui-collapse" x-show="uploadFailures.length > 0"
+					x-transition:enter="ui-collapse-enter"
+					x-transition:enter-start="ui-collapse-enter-start"
+					x-transition:enter-end="ui-collapse-enter-end"
+					x-transition:leave="ui-collapse-leave"
+					x-transition:leave-start="ui-collapse-leave-start"
+					x-transition:leave-end="ui-collapse-leave-end" role="group"
+					aria-label="上传失败的附件" aria-live="polite">
 					<template x-for="failure in uploadFailures" :key="failure.id">
-						<div
-							class="asset-chip"
-							:title="failure.name + '：' + failure.message"
-						>
+						<div class="asset-chip" :title="failure.name + '：' + failure.message">
 							<span x-text="failure.name + ' 上传失败'"></span>
+							<button type="button" @click="retryUpload(failure.id)"
+								:disabled="uploadingAssets" title="重试上传"
+								:aria-label="'重试上传：' + failure.name">重试</button>
+							<button type="button" @click="dismissUploadFailure(failure.id)" title="移除"
+								:aria-label="'移除上传失败项：' + failure.name">×</button>
+						</div>
+					</template>
+					<button class="asset-chip" type="button" x-show="uploadFailures.length > 1"
+						x-transition:enter="ui-fade-enter" x-transition:enter-start="ui-fade-enter-start"
+						x-transition:enter-end="ui-fade-enter-end" x-transition:leave="ui-fade-leave"
+						x-transition:leave-start="ui-fade-leave-start" x-transition:leave-end="ui-fade-leave-end"
+						@click="retryFailedUploads()" :disabled="uploadingAssets"
+						aria-label="重试全部上传失败的附件" style="cursor: pointer">全部重试</button>
+				</div>
+				<div class="reference-strip" x-show="selectedAssets.length > 0"
+					x-transition:enter="reference-strip-enter"
+					x-transition:enter-start="reference-strip-enter-start"
+					x-transition:enter-end="reference-strip-enter-end"
+					x-transition:leave="reference-strip-leave"
+					x-transition:leave-start="reference-strip-leave-start"
+					x-transition:leave-end="reference-strip-leave-end">
+					<div class="reference-strip-label">
+						<strong>参考图片</strong>
+						<span x-text="selectedAssets.length + ' 张 · 用于看图或修改'"></span>
+					</div>
+					<div class="asset-strip reference-assets" role="list" aria-label="待发送的参考图片">
+						<template x-for="(asset, index) in selectedAssets" :key="asset.id">
+							<div class="asset-chip reference-asset-chip" role="listitem"
+								:title="referenceAssetHint(asset, index)">
+								<img x-show="asset.mime && asset.mime.startsWith('image/')" :src="asset.url"
+									:alt="'附件预览：' + (asset.name || '图片')">
+								<span class="reference-asset-name" x-text="asset.name || asset.mime"></span>
+								<small x-text="referenceAssetBadge(asset, index)"></small>
+								<button type="button" @click="removeSelectedAsset(asset.id)"
+									:disabled="streaming || uploadingAssets || pendingComposer || pendingAskPart"
+									title="移除" :aria-label="'移除附件：' + (asset.name || asset.mime)">×</button>
+							</div>
+						</template>
+					</div>
+				</div>
+				<div class="composer-island" :class="{ 'is-asking': pendingAskPart }">
+					<!-- Always present so the grid row can animate from 0fr to 1fr. A wrapper
+					     that is added and removed has no "from" height to transition out of,
+					     which is why answering a question used to snap instead of collapse. -->
+					<div class="ask-user-dock-slot">
+						<template x-if="pendingAskPart">
+							<div class="ask-user-dock" role="region" aria-label="等待回答的问题">
+								<section class="ask-user-card" aria-label="需要你的回答">
+									<header class="ask-user-heading">
+										<span class="ask-user-heading-mark" aria-hidden="true">?</span>
+										<h3>需要你的选择</h3>
+										<span class="ask-user-count"
+											x-text="askCompletedCount(pendingAskPart) + '/' + pendingAskPart.questions.length"></span>
+									</header>
+									<!-- Answered questions collapse to one recap line each, so the step
+									     that is actually being asked is the only thing occupying space. -->
+									<template x-for="question in pendingAskPart.questions" :key="question.id">
+										<div class="ask-user-step"
+											:class="'is-' + askQuestionState(pendingAskPart, question)">
+											<template x-if="askQuestionState(pendingAskPart, question) === 'done'">
+												<button type="button" class="ask-user-recap"
+													@click="reopenAskQuestion(pendingAskPart, question)" :disabled="streaming"
+													:aria-label="'修改回答：' + question.header">
+													<span class="ask-user-recap-mark" aria-hidden="true">
+														<svg viewBox="0 0 16 16" fill="none" stroke="currentColor"
+															stroke-width="2">
+															<path d="m3.5 8 3 3 6-6" />
+														</svg>
+													</span>
+													<small x-text="question.header"></small>
+													<strong x-text="askAnswer(pendingAskPart, question.id)"></strong>
+													<em>修改</em>
+												</button>
+											</template>
+											<template x-if="askQuestionState(pendingAskPart, question) === 'active'">
+												<fieldset class="ask-user-question">
+													<legend class="ask-user-question-meta">
+														<span class="ask-user-question-index"
+															x-text="pendingAskPart.questions.indexOf(question) + 1"></span>
+														<span x-text="question.header"></span>
+														<em x-show="question.multiSelect" class="ask-user-hint">可多选</em>
+													</legend>
+													<p class="ask-user-prompt" x-text="question.question"></p>
+													<template x-if="(question.options || []).length">
+														<div class="ask-user-options">
+															<template x-for="(option, optionIndex) in (question.options || [])"
+																:key="option.label">
+																<button type="button" class="ask-user-option"
+																	:style="{ '--option-index': optionIndex }"
+																	:class="{ selected: askIsChosen(pendingAskPart, question, option.label) }"
+																	:aria-pressed="askIsChosen(pendingAskPart, question, option.label) ? 'true' : 'false'"
+																	@click="toggleAskOption(pendingAskPart, question, option.label)"
+																	:disabled="streaming">
+																	<span class="ask-user-option-marker"
+																		:class="{ 'is-multi': question.multiSelect }"
+																		aria-hidden="true">
+																		<svg x-show="question.multiSelect" viewBox="0 0 16 16"
+																			fill="none">
+																			<path d="m3.5 8 3 3 6-6" />
+																		</svg>
+																	</span>
+																	<span class="ask-user-option-copy">
+																		<strong x-text="option.label"></strong>
+																		<template
+																			x-if="option.description"><small x-text="option.description"></small></template>
+																	</span>
+																</button>
+															</template>
+														</div>
+													</template>
+													<!-- No input of its own: the composer below is the only place text is
+													     typed, which is unambiguous because exactly one question is active. -->
+													<p class="ask-user-typehint">
+														<svg viewBox="0 0 16 16" fill="none" stroke="currentColor"
+															stroke-width="2"
+															aria-hidden="true">
+															<path d="M8 3v9" />
+															<path d="m4.5 8.5 3.5 3.5 3.5-3.5" />
+														</svg>
+														<span
+															x-text="(question.options || []).length ? (question.multiSelect ? '可多选，或在下方输入框写下答案' : '或在下方输入框写下答案') : '在下方输入框写下你的答案'"></span>
+													</p>
+												</fieldset>
+											</template>
+										</div>
+									</template>
+								</section>
+							</div>
+						</template>
+					</div>
+					<div class="input-box">
+						<input
+							x-ref="fileInput"
+							type="file"
+							multiple
+							accept="image/png,image/jpeg,image/webp,image/gif"
+							class="file-input"
+							tabindex="-1"
+							:disabled="uploadingAssets || streaming || pendingComposer || pendingAskPart"
+							@change="chooseFiles($event)"
+							aria-label="选择要上传的图片：支持 PNG、JPEG、WebP、GIF，单个文件不超过 25 MB"
+						>
+						<button
+							class="attach-btn"
+							type="button"
+							@click="$refs.fileInput.click()"
+							:disabled="uploadingAssets || streaming || pendingComposer || pendingAskPart"
+							:aria-disabled="uploadingAssets || streaming || pendingComposer || pendingAskPart ? 'true' : 'false'"
+							title="上传图片（PNG、JPEG、WebP、GIF，单个不超过 25 MB）"
+							aria-label="上传图片，支持 PNG、JPEG、WebP、GIF，单个文件不超过 25 MB"
+						>
+							<svg
+								width="16"
+								height="16"
+								viewBox="0 0 24 24"
+								fill="none"
+								stroke="currentColor"
+								stroke-width="2"
+								aria-hidden="true"
+							>
+								<path
+									d="M21.44 11.05 12 20.49a6 6 0 0 1-8.49-8.49l9.9-9.9a4 4 0 0 1 5.66 5.66l-9.9 9.9a2 2 0 1 1-2.83-2.83l9.19-9.19" />
+							</svg>
+						</button>
+						<div class="reasoning-control" @click.outside="showReasoningMenu = false"
+							@keydown.escape.stop="showReasoningMenu = false; $refs.reasoningButton?.focus()">
 							<button
+								x-ref="reasoningButton"
+								class="reasoning-btn"
 								type="button"
-								@click="retryUpload(failure.id)"
-								:aria-disabled="uploadingAssets ? 'true' : 'false'"
-								title="重试上传"
-								:aria-label="'重试上传：' + failure.name"
+								@click="showReasoningMenu = !showReasoningMenu"
+								:class="{ active: showReasoningMenu }"
+								:disabled="streaming || pendingComposer || pendingAskPart"
+								:title="'思考等级：' + reasoningEffortLabel()"
+								:aria-label="'思考等级：' + reasoningEffortLabel()"
+								aria-controls="reasoning-menu"
+								:aria-expanded="showReasoningMenu ? 'true' : 'false'"
+							>
+								<!-- 按钮只保留当前档位的图标，不挤占输入区域。 -->
+								<svg class="reasoning-level-icon" x-show="reasoningEffort === 'low'"
+									x-transition:enter="level-icon-enter"
+									x-transition:enter-start="level-icon-enter-start"
+									x-transition:enter-end="level-icon-enter-end"
+									x-transition:leave="level-icon-leave"
+									x-transition:leave-start="level-icon-leave-start"
+									x-transition:leave-end="level-icon-leave-end"
+									viewBox="0 0 24 24" fill="none"
+									stroke="currentColor" stroke-width="2" aria-hidden="true">
+									<path d="m13 2-9 12h7l-1 8 9-12h-7l1-8Z" />
+								</svg>
+								<svg class="reasoning-level-icon" x-show="reasoningEffort === 'medium'"
+									x-transition:enter="level-icon-enter"
+									x-transition:enter-start="level-icon-enter-start"
+									x-transition:enter-end="level-icon-enter-end"
+									x-transition:leave="level-icon-leave"
+									x-transition:leave-start="level-icon-leave-start"
+									x-transition:leave-end="level-icon-leave-end"
+									viewBox="0 0 24 24" fill="none"
+									stroke="currentColor" stroke-width="2" aria-hidden="true">
+									<path d="M4 14a8 8 0 1 1 16 0" />
+									<path d="m12 14 4-4" />
+									<path d="M5 18h14" />
+								</svg>
+								<svg class="reasoning-level-icon" x-show="reasoningEffort === 'high'"
+									x-transition:enter="level-icon-enter"
+									x-transition:enter-start="level-icon-enter-start"
+									x-transition:enter-end="level-icon-enter-end"
+									x-transition:leave="level-icon-leave"
+									x-transition:leave-start="level-icon-leave-start"
+									x-transition:leave-end="level-icon-leave-end"
+									viewBox="0 0 24 24" fill="none"
+									stroke="currentColor" stroke-width="2" aria-hidden="true">
+									<path
+										d="M9.5 4.5A3 3 0 0 0 5 7v1a3 3 0 0 0-1 5.8V15a3 3 0 0 0 4 2.83V18a3 3 0 0 0 4 0V6a3 3 0 0 0-2.5-1.5Z" />
+									<path
+										d="M14.5 4.5A3 3 0 0 1 19 7v1a3 3 0 0 1 1 5.8V15a3 3 0 0 1-4 2.83V18a3 3 0 0 1-4 0V6a3 3 0 0 1 2.5-1.5Z" />
+								</svg>
+							</button>
+							<div id="reasoning-menu" class="reasoning-menu" x-cloak x-show="showReasoningMenu"
+								x-transition.origin.bottom.left
+								role="group" aria-label="选择思考等级">
+								<button type="button" :aria-pressed="reasoningEffort === 'low'"
+									:class="{ selected: reasoningEffort === 'low' }"
+									@click="setReasoningEffort('low')">
+									<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+										aria-hidden="true">
+										<path d="m13 2-9 12h7l-1 8 9-12h-7l1-8Z" />
+									</svg>
+									<span><strong>快速</strong><small>低</small></span>
+								</button>
+								<button type="button" :aria-pressed="reasoningEffort === 'medium'"
+									:class="{ selected: reasoningEffort === 'medium' }"
+									@click="setReasoningEffort('medium')">
+									<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+										aria-hidden="true">
+										<path d="M4 14a8 8 0 1 1 16 0" />
+										<path d="m12 14 4-4" />
+										<path d="M5 18h14" />
+									</svg>
+									<span><strong>默认</strong><small>中</small></span>
+								</button>
+								<button type="button" :aria-pressed="reasoningEffort === 'high'"
+									:class="{ selected: reasoningEffort === 'high' }"
+									@click="setReasoningEffort('high')">
+									<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+										aria-hidden="true">
+										<path
+											d="M9.5 4.5A3 3 0 0 0 5 7v1a3 3 0 0 0-1 5.8V15a3 3 0 0 0 4 2.83V18a3 3 0 0 0 4 0V6a3 3 0 0 0-2.5-1.5Z" />
+										<path
+											d="M14.5 4.5A3 3 0 0 1 19 7v1a3 3 0 0 1 1 5.8V15a3 3 0 0 1-4 2.83V18a3 3 0 0 1-4 0V6a3 3 0 0 1 2.5-1.5Z" />
+									</svg>
+									<span><strong>思考</strong><small>高</small></span>
+								</button>
+							</div>
+						</div>
+						<textarea
+							x-ref="inputEl"
+							x-model="input"
+							@keydown="handleComposerKeydown($event)"
+							:placeholder="activeAskQuestion ? ((activeAskQuestion.options || []).length ? '选择上方选项，或输入其他答案…' : '输入你的回答…') : (pendingAskPart ? '回答已填好，按 Enter 继续…' : (selectedAssets.length > 0 ? '描述你想分析或修改的内容…' : '发消息给 Heimdall…'))"
+							rows="1"
+							@input="autoResize($el); saveDraft()"
+							aria-label="输入消息"
+							aria-describedby="composer-hint"
+							aria-keyshortcuts="Enter Shift+Enter Control+Enter Meta+Enter"
+						></textarea>
+						<div class="composer-action-slot">
+							<!-- Send and stop share one fixed slot, so their crossfade cannot
+							     change the composer's width or push the textarea sideways. -->
+							<button
+								x-show="!streaming"
+								class="send-btn send-action"
+								x-transition:enter="composer-action-enter"
+								x-transition:enter-start="composer-action-enter-start"
+								x-transition:enter-end="composer-action-enter-end"
+								x-transition:leave="composer-action-leave"
+								x-transition:leave-start="composer-action-leave-start"
+								x-transition:leave-end="composer-action-leave-end"
+								type="button"
+								:class="{ 'is-asking': Boolean(pendingAskPart) }"
+								@click="composerSubmit()"
+								:disabled="composerDisabled"
+								:aria-disabled="composerDisabled ? 'true' : 'false'"
+								:title="composerActionLabel()"
+								:aria-label="composerActionLabel()"
 							>
 								<svg
-									width="12"
-									height="12"
+									width="16"
+									height="16"
 									viewBox="0 0 24 24"
 									fill="none"
 									stroke="currentColor"
 									stroke-width="2"
 									aria-hidden="true"
 								>
-									<polyline points="23 4 23 10 17 10" />
-									<path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10" />
+									<path d="M12 18V6" />
+									<path d="m7 11 5-5 5 5" />
 								</svg>
 							</button>
 							<button
+								x-cloak
+								x-show="streaming"
+								class="send-btn stop-btn stop-action"
+								x-transition:enter="composer-action-enter"
+								x-transition:enter-start="composer-action-enter-start"
+								x-transition:enter-end="composer-action-enter-end"
+								x-transition:leave="composer-action-leave"
+								x-transition:leave-start="composer-action-leave-start"
+								x-transition:leave-end="composer-action-leave-end"
 								type="button"
-								@click="dismissUploadFailure(failure.id)"
-								title="移除"
-								:aria-label="'移除上传失败项：' + failure.name"
-							>×</button>
-						</div>
-					</template>
-					<button
-						class="asset-chip"
-						type="button"
-						x-show="uploadFailures.length > 1"
-						@click="retryFailedUploads()"
-						:aria-disabled="uploadingAssets ? 'true' : 'false'"
-						aria-label="重试全部上传失败的附件"
-						style="cursor: pointer"
-					>
-                        全部重试
-                    </button>
-				</div>
-				<div class="asset-strip" x-show="selectedAssets.length > 0" role="list" aria-label="待发送附件">
-					<template x-for="asset in selectedAssets" :key="asset.id">
-						<div class="asset-chip" role="listitem">
-							<img
-								x-show="asset.mime && asset.mime.startsWith('image/')"
-								:src="asset.url"
-								:alt="'附件预览：' + (asset.name || '图片')"
+								@click="stopStream()"
+								title="停止"
+								aria-label="停止生成"
 							>
-							<span x-text="asset.name || asset.mime"></span>
-							<button
-								type="button"
-								@click="removeSelectedAsset(asset.id)"
-								title="移除"
-								:aria-label="'移除附件：' + (asset.name || asset.mime)"
-							>×</button>
+								<svg
+									width="16"
+									height="16"
+									viewBox="0 0 24 24"
+									fill="currentColor"
+									aria-hidden="true"
+								>
+									<rect x="6" y="4" width="4" height="16" />
+									<rect x="14" y="4" width="4" height="16" />
+								</svg>
+							</button>
 						</div>
-					</template>
+					</div>
 				</div>
-				<div class="input-box">
-					<input
-						x-ref="fileInput"
-						type="file"
-						multiple
-						accept="image/png,image/jpeg,image/webp,image/gif"
-						class="file-input"
-						tabindex="-1"
-						@change="chooseFiles($event)"
-						aria-label="选择要上传的图片：支持 PNG、JPEG、WebP、GIF，单个文件不超过 25 MB"
-					>
-					<button
-						class="attach-btn"
-						type="button"
-						@click="$refs.fileInput.click()"
-						:disabled="uploadingAssets || streaming"
-						:aria-disabled="uploadingAssets || streaming ? 'true' : 'false'"
-						title="上传图片（PNG、JPEG、WebP、GIF，单个不超过 25 MB）"
-						aria-label="上传图片，支持 PNG、JPEG、WebP、GIF，单个文件不超过 25 MB"
-					>
-						<svg
-							width="16"
-							height="16"
-							viewBox="0 0 24 24"
-							fill="none"
-							stroke="currentColor"
-							stroke-width="2"
-							aria-hidden="true"
-						>
-							<path
-								d="M21.44 11.05 12 20.49a6 6 0 0 1-8.49-8.49l9.9-9.9a4 4 0 0 1 5.66 5.66l-9.9 9.9a2 2 0 1 1-2.83-2.83l9.19-9.19" />
-						</svg>
-					</button>
-					<textarea
-						x-ref="inputEl"
-						x-model="input"
-						@keydown="handleComposerKeydown($event)"
-						:placeholder="mode === 'image' ? '描述要生成的图片…' : '发消息给 Heimdall…'"
-						rows="1"
-						@input="autoResize($el); saveDraft()"
-						aria-label="输入消息"
-						aria-describedby="composer-hint"
-						aria-keyshortcuts="Enter Shift+Enter Control+Enter Meta+Enter"
-					></textarea>
-					<!-- Send button (hidden during streaming) -->
-					<button
-						x-show="!streaming"
-						class="send-btn"
-						type="button"
-						@click="send()"
-						:disabled="uploadingAssets || !model || (!input.trim() && selectedAssets.length === 0)"
-						:aria-disabled="uploadingAssets || !model || (!input.trim() && selectedAssets.length === 0) ? 'true' : 'false'"
-						title="发送"
-						aria-label="发送消息（Enter）"
-					>
-						<svg
-							width="16"
-							height="16"
-							viewBox="0 0 24 24"
-							fill="none"
-							stroke="currentColor"
-							stroke-width="2"
-							aria-hidden="true"
-						>
-							<line x1="22" y1="2" x2="11" y2="13" />
-							<polygon points="22 2 15 22 11 13 2 9 22 2" />
-						</svg>
-					</button>
-					<!-- Stop button (separate, always clickable during streaming) -->
-					<button
-						x-show="streaming"
-						class="send-btn stop-btn"
-						type="button"
-						@click="stopStream()"
-						title="停止"
-						aria-label="停止生成"
-					>
-						<svg
-							width="16"
-							height="16"
-							viewBox="0 0 24 24"
-							fill="currentColor"
-							aria-hidden="true"
-						>
-							<rect x="6" y="4" width="4" height="16" />
-							<rect x="14" y="4" width="4" height="16" />
-						</svg>
-					</button>
-				</div>
-				<p class="input-hint" id="composer-hint"><kbd>Enter</kbd> 发送 · <kbd>Shift</kbd>/<kbd>Ctrl</kbd>+<kbd>Enter</kbd> 换行 · 模型输出可能不准确，请核对重要信息。<span role="status" x-text="uploadingAssets ? ' 正在上传附件，请稍候…' : ''"></span><span role="status" x-text="connection === 'reconnecting' ? ' 连接已断开，正在重连…' : (connection === 'failed' ? ' 连接失败，请点击上方提示中的重连按钮。' : '')"></span></p>
+				<p class="input-hint composer-shortcuts"
+					id="composer-hint"><kbd>Enter</kbd> 发送 · <kbd>Shift</kbd>/<kbd>Ctrl</kbd>+<kbd>Enter</kbd> 换行<span role="status" x-text="uploadingAssets ? ' · 正在上传图片…' : ''"></span><span role="status" x-text="connection === 'reconnecting' ? ' · 正在重连…' : (connection === 'failed' ? ' · 连接失败' : '')"></span></p>
 			</div>
 		</main>
 
 		<!-- Toast -->
-		<div class="toast" x-show="toastMsg" x-text="toastMsg" x-transition role="status" aria-live="polite"></div>
+		<div class="toast" x-show="toastMsg" x-text="toastMsg"
+			x-transition:enter="toast-motion-enter"
+			x-transition:enter-start="toast-motion-enter-start"
+			x-transition:enter-end="toast-motion-enter-end"
+			x-transition:leave="toast-motion-leave"
+			x-transition:leave-start="toast-motion-leave-start"
+			x-transition:leave-end="toast-motion-leave-end" role="status"
+			aria-live="polite"></div>
 
 		<div
 			class="editor-modal-backdrop"
@@ -842,7 +1127,8 @@
 			>
 				<div class="editor-modal-head">
 					<div>
-						<h3 id="editor-modal-title" x-text="editor.role === 'user' ? '编辑用户消息' : '编辑助手消息'"></h3>
+						<h3 id="editor-modal-title"
+							x-text="editor.role === 'user' ? '编辑用户消息' : '编辑助手消息'"></h3>
 						<p
 							id="editor-modal-desc"
 							x-text="editor.role === 'user' ? '会从这条消息开始分叉，并重新请求后续回复。' : '会保留这条回复内容并分叉为新对话。'"></p>
@@ -891,14 +1177,22 @@
 						:aria-disabled="editor.saving || !editor.text.trim() ? 'true' : 'false'"
 						:aria-busy="editor.saving ? 'true' : 'false'"
 					>
-						<span x-show="!editor.saving">保存并分叉</span>
-						<span x-show="editor.saving">处理中…</span>
+						<span class="editor-primary-label" x-show="!editor.saving"
+							x-transition:enter="ui-fade-enter" x-transition:enter-start="ui-fade-enter-start"
+							x-transition:enter-end="ui-fade-enter-end" x-transition:leave="ui-fade-leave"
+							x-transition:leave-start="ui-fade-leave-start"
+							x-transition:leave-end="ui-fade-leave-end">保存并分叉</span>
+						<span class="editor-primary-label" x-show="editor.saving"
+							x-transition:enter="ui-fade-enter" x-transition:enter-start="ui-fade-enter-start"
+							x-transition:enter-end="ui-fade-enter-end" x-transition:leave="ui-fade-leave"
+							x-transition:leave-start="ui-fade-leave-start"
+							x-transition:leave-end="ui-fade-leave-end">处理中…</span>
 					</button>
 				</div>
 			</div>
 		</div>
 
-		<script src="/ui/utils.js"></script>
-		<script src="/ui/chat.js"></script>
+		<script src="/ui/utils.js?v=20260804-3"></script>
+		<script src="/ui/chat.js?v=20260805-13"></script>
 	</body>
 </html>

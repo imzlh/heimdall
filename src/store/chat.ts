@@ -1,12 +1,14 @@
 import { newId } from "../util/id.ts"
 import {
 	CHAT_UNLINKED_ASSET_TTL_MS,
+	MAX_ASK_USER_ANSWER_CHARS,
 	MAX_CHAT_ASSET_BYTES,
 	MAX_CHAT_STORED_ASSET_BYTES,
 } from "../config/constants.ts"
 import { log } from "../util/log.ts"
 import { Database } from "./sqlite.ts"
 import type {
+	ChatAskUserAnswer,
 	ChatAsset,
 	ChatAssetKind,
 	ChatContentPart,
@@ -43,6 +45,8 @@ interface ConversationRow {
 	title: string
 	model: string
 	system_prompt: string
+	reasoning_effort?: string | null
+	title_auto?: number | null
 	mode?: "text" | "image" | null
 	image_model?: string | null
 	created_at: number
@@ -112,6 +116,8 @@ export async function initChatStore(opts: InitChatStoreOptions): Promise<void> {
 			title text not null,
 			model text not null,
 			system_prompt text not null default '',
+			reasoning_effort text not null default 'medium',
+			title_auto integer not null default 0,
 			mode text not null default 'text',
 			image_model text not null default '',
 			created_at integer not null,
@@ -170,6 +176,11 @@ export async function initChatStore(opts: InitChatStoreOptions): Promise<void> {
 	`)
 	ensureColumn("conversations", "mode", "text not null default 'text'")
 	ensureColumn("conversations", "image_model", "text not null default ''")
+	ensureColumn("conversations", "reasoning_effort", "text not null default 'medium'")
+	// Defaults to 0 — "titled deliberately" — so conversations that predate
+	// generated titles keep the ones their readers already recognize. Treating
+	// them as replaceable would rewrite the whole sidebar on the next turn.
+	ensureColumn("conversations", "title_auto", "integer not null default 0")
 	// Nullable with no default: an asset stored before provenance was recorded has
 	// no prompt, and inventing one would misattribute an image to text nobody wrote.
 	ensureColumn("assets", "prompt", "text")
@@ -200,7 +211,7 @@ export async function initChatStore(opts: InitChatStoreOptions): Promise<void> {
  * statement, since neither can be bound as a parameter.
  */
 const ALLOWED_COLUMNS: Record<string, ReadonlySet<string>> = {
-	conversations: new Set(["mode", "image_model"]),
+	conversations: new Set(["mode", "image_model", "title_auto", "reasoning_effort"]),
 	assets: new Set(["prompt"]),
 }
 
@@ -374,17 +385,28 @@ function contentPreview(content: ChatContentPart[]): string {
 		if (part.type === "asset") {
 			return part.kind === "generated_image" ? "[生成图片]" : `[${part.mime}]`
 		}
+		if (part.type === "image_generation") {
+			return part.status === "generating" ? "[正在生成图片]" : "[图片生成失败]"
+		}
+		if (part.type === "ask_user") {
+			return part.status === "pending" ? "[等待你的回答]" : "[已回答]"
+		}
 		if (part.type === "error") return part.message.slice(0, 80)
 	}
 	return ""
 }
 
 function conversationFromRow(row: ConversationRow): ChatConversation {
+	const reasoningEffort = ["low", "medium", "high"].includes(row.reasoning_effort ?? "")
+		? row.reasoning_effort as "low" | "medium" | "high"
+		: "medium"
 	return {
 		id: row.id,
 		title: row.title,
 		model: row.model,
 		systemPrompt: row.system_prompt,
+		reasoningEffort,
+		titleAuto: (row.title_auto ?? 0) === 1,
 		mode: row.mode === "image" ? "image" : "text",
 		imageModel: row.image_model ?? "",
 		createdAt: row.created_at,
@@ -461,6 +483,14 @@ export function createChatConversation(input: {
 	title?: string
 	model?: string
 	systemPrompt?: string
+	reasoningEffort?: "low" | "medium" | "high"
+	/**
+	 * Marks `title` as a provisional guess. Defaults to false whenever a title is
+	 * supplied, so a caller that names a conversation — a fork, an API client —
+	 * keeps that name. The orchestrator opts in for the stand-in it derives
+	 * before the model has answered.
+	 */
+	titleAuto?: boolean
 	mode?: "text" | "image"
 	imageModel?: string
 } = {}): ChatConversation {
@@ -470,6 +500,8 @@ export function createChatConversation(input: {
 		title: input.title?.trim() || "新对话",
 		model: input.model?.trim() || "",
 		systemPrompt: input.systemPrompt?.trim() || "",
+		reasoningEffort: input.reasoningEffort ?? "medium",
+		titleAuto: input.titleAuto ?? !input.title?.trim(),
 		mode: input.mode === "image" ? "image" : "text",
 		imageModel: input.imageModel?.trim() || "",
 		createdAt: now,
@@ -477,13 +509,15 @@ export function createChatConversation(input: {
 	}
 	database().prepare(`
 		insert into conversations
-			(id, title, model, system_prompt, mode, image_model, created_at, updated_at)
-		values (?, ?, ?, ?, ?, ?, ?, ?)
+			(id, title, model, system_prompt, reasoning_effort, title_auto, mode, image_model, created_at, updated_at)
+		values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`).run(
 		conv.id,
 		conv.title,
 		conv.model,
 		conv.systemPrompt,
+		conv.reasoningEffort,
+		conv.titleAuto ? 1 : 0,
 		conv.mode,
 		conv.imageModel,
 		conv.createdAt,
@@ -495,29 +529,42 @@ export function createChatConversation(input: {
 export function updateChatConversation(
 	id: string,
 	patch: Partial<
-		Pick<ChatConversation, "title" | "model" | "systemPrompt" | "mode" | "imageModel">
+		Pick<
+			ChatConversation,
+			"title" | "model" | "systemPrompt" | "reasoningEffort" | "titleAuto" | "mode" | "imageModel"
+		>
 	>,
 ): ChatConversation | null {
 	const current = getChatConversation(id)
 	if (!current) return null
 	assertNoActiveChatRun(id)
+	const retitled = Boolean(patch.title?.trim())
 	const next: ChatConversation = {
 		...current,
 		title: patch.title?.trim() || current.title,
 		model: patch.model?.trim() || current.model,
 		systemPrompt: patch.systemPrompt !== undefined ? patch.systemPrompt : current.systemPrompt,
+		reasoningEffort: patch.reasoningEffort === undefined
+			? current.reasoningEffort
+			: patch.reasoningEffort,
+		// A new title is a deliberate choice unless its author says otherwise, so
+		// renaming through any route stops later turns from overwriting it.
+		titleAuto: patch.titleAuto ?? (retitled ? false : current.titleAuto),
 		mode: patch.mode === undefined ? current.mode : (patch.mode === "image" ? "image" : "text"),
 		imageModel: patch.imageModel === undefined ? current.imageModel : patch.imageModel.trim(),
 		updatedAt: Date.now(),
 	}
 	database().prepare(`
 		update conversations
-		set title = ?, model = ?, system_prompt = ?, mode = ?, image_model = ?, updated_at = ?
+		set title = ?, model = ?, system_prompt = ?, reasoning_effort = ?, title_auto = ?, mode = ?, image_model = ?,
+			updated_at = ?
 		where id = ?
 	`).run(
 		next.title,
 		next.model,
 		next.systemPrompt,
+		next.reasoningEffort,
+		next.titleAuto ? 1 : 0,
 		next.mode,
 		next.imageModel,
 		next.updatedAt,
@@ -563,7 +610,15 @@ function presentStaleStreamingMessages(
 	return messages.map((message) =>
 		// Strict `>` mirrors finalizeStaleStreamingMessages so both paths agree.
 		message.status === "streaming" && message.updatedAt <= cutoff
-			? { ...message, status: "complete" }
+			? {
+				...message,
+				status: "complete",
+				content: message.content.map((part) =>
+					part.type === "image_generation" && part.status === "generating"
+						? { ...part, status: "failed" as const, message: "生成已中断" }
+						: part
+				),
+			}
 			: message
 	)
 }
@@ -682,7 +737,12 @@ export function finalizeStaleStreamingMessages(
 		// Strict `>` so olderThanMs: 0 finalizes rows written in the same ms as now
 		// (Date.now() equality would otherwise leave them streaming forever under `>=`).
 		if (!force && row.updated_at > cutoff) continue
-		const next = updateChatMessage(row.id, { status: "complete" })
+		const content = parseJson<ChatContentPart[]>(row.content_json, []).map((part) =>
+			part.type === "image_generation" && part.status === "generating"
+				? { ...part, status: "failed" as const, message: "生成已中断" }
+				: part
+		)
+		const next = updateChatMessage(row.id, { status: "complete", content })
 		if (next) finalized.push(next)
 	}
 	return finalized
@@ -858,6 +918,11 @@ export function forkChatConversation(
 			title: options.title ?? `${source.title} · fork`,
 			model: source.model,
 			systemPrompt: source.systemPrompt,
+			// Carried like every other conversation-level setting. Omitting it reset
+			// the fork to the default, so retrying a message from a high-effort
+			// conversation silently answered it with less reasoning than the
+			// conversation it came from.
+			reasoningEffort: source.reasoningEffort,
 			mode: source.mode,
 			imageModel: source.imageModel,
 		})
@@ -1202,6 +1267,13 @@ async function deleteAssetFile(asset: ChatAsset): Promise<void> {
 	await Deno.remove(`${filesRoot}/${asset.path}`)
 }
 
+/**
+ * Encode one stored image for an OpenAI Chat Completions `image_url` part.
+ *
+ * The data URL is created only while assembling the upstream Chat request. It
+ * is never stored in conversation JSON; Responses routes upload the original
+ * bytes instead and therefore do not call this helper.
+ */
 export async function assetDataUrl(assetId: string): Promise<string> {
 	const data = await readChatAsset(assetId)
 	if (!data) throw new Error(`asset not found: ${assetId}`)
@@ -1242,6 +1314,18 @@ export function startChatTurn(input: {
 	assistantModel: string
 }): { runId: string; user: ChatMessage; assistant: ChatMessage } {
 	return withTransaction(() => {
+		const latest = database().prepare(`
+			select * from messages where conversation_id = ?
+			order by created_at desc, rowid desc limit 1
+		`).get<MessageRow>(input.conversationId)
+		if (
+			latest &&
+			messageFromRow(latest).content.some((part) =>
+				part.type === "ask_user" && part.status === "pending"
+			)
+		) {
+			throw new Error("answer the pending question before sending another message")
+		}
 		const runId = createChatRun(input.conversationId, input.runModel)
 		const user = addChatMessage({
 			conversationId: input.conversationId,
@@ -1257,6 +1341,81 @@ export function startChatTurn(input: {
 			model: input.assistantModel,
 		})
 		return { runId, user, assistant }
+	})
+}
+
+export function startChatAskResponseTurn(input: {
+	conversationId: string
+	runModel: string
+	requestId: string
+	answers: ChatAskUserAnswer[]
+	userModel: string
+	assistantModel: string
+}): { runId: string; prompt: ChatMessage; user: ChatMessage; assistant: ChatMessage } {
+	return withTransaction(() => {
+		if (hasActiveChatRun(input.conversationId)) {
+			throw new ChatRunConflictError(input.conversationId)
+		}
+		const rows = database().prepare(`
+			select * from messages where conversation_id = ?
+			order by created_at desc, rowid desc limit 2
+		`).all<MessageRow>(input.conversationId)
+		const pendingMessage = rows.map(messageFromRow).find((message) =>
+			message.role === "assistant" && message.status === "complete" &&
+			message.content.some((part) =>
+				part.type === "ask_user" && part.requestId === input.requestId &&
+				part.status === "pending"
+			)
+		)
+		if (!pendingMessage) throw new Error("ask-user request is missing, stale, or already answered")
+		const pendingPart = pendingMessage.content.find((part) =>
+			part.type === "ask_user" && part.requestId === input.requestId && part.status === "pending"
+		)
+		if (!pendingPart || pendingPart.type !== "ask_user") {
+			throw new Error("ask-user request is missing, stale, or already answered")
+		}
+		const expected = pendingPart.questions.map((question) => question.id)
+		const received = input.answers.map((answer) => answer.questionId)
+		if (
+			received.length !== expected.length || new Set(received).size !== received.length ||
+			expected.some((id) => !received.includes(id)) ||
+			input.answers.some((answer) =>
+				!answer.value.trim() || answer.value.length > MAX_ASK_USER_ANSWER_CHARS
+			)
+		) {
+			throw new Error("ask-user answers do not match the pending questions")
+		}
+		const orderedAnswers = expected.map((questionId) => ({
+			questionId,
+			value: input.answers.find((answer) => answer.questionId === questionId)!.value.trim(),
+		}))
+		const content = pendingMessage.content.map((part) =>
+			part.type === "ask_user" && part.requestId === input.requestId && part.status === "pending"
+				? { ...part, status: "answered" as const, answers: orderedAnswers }
+				: part
+		)
+		const prompt = updateChatMessage(pendingMessage.id, { content })
+		if (!prompt) throw new Error("ask-user prompt disappeared")
+		const runId = createChatRun(input.conversationId, input.runModel)
+		const answerText = pendingPart.questions.map((question) => {
+			const answer = orderedAnswers.find((item) => item.questionId === question.id)!.value
+			return `${question.header}：${answer}`
+		}).join("\n")
+		const user = addChatMessage({
+			conversationId: input.conversationId,
+			role: "user",
+			content: [{ type: "text", text: answerText }],
+			model: input.userModel,
+			metadata: { askUserResponse: { requestId: input.requestId } },
+		})
+		const assistant = addChatMessage({
+			conversationId: input.conversationId,
+			role: "assistant",
+			content: [],
+			status: "streaming",
+			model: input.assistantModel,
+		})
+		return { runId, prompt, user, assistant }
 	})
 }
 

@@ -2,7 +2,7 @@ import { assert, assertEquals, assertLess, assertMatch } from "@std/assert"
 import type { Channel } from "../../types/channel.ts"
 import { effectiveModels, validateChannel } from "../compat.ts"
 import { buildModelCatalog } from "../models/discovery.ts"
-import { probeChannel } from "./capability.ts"
+import { MAX_CONCURRENT_DEPLOYMENT_PROBES, probeChannel } from "./capability.ts"
 
 function testChannel(partial: Partial<Channel> = {}): Channel {
 	return {
@@ -17,6 +17,36 @@ function testChannel(partial: Partial<Channel> = {}): Channel {
 		...partial,
 	}
 }
+
+Deno.test({
+	name: "an edit-only OpenAI source is reachable without generation support",
+	permissions: { env: true, read: true },
+	fn: async () => {
+		const originalFetch = globalThis.fetch
+		globalThis.fetch = ((input: RequestInfo | URL) => {
+			const url = String(input instanceof Request ? input.url : input)
+			if (url.endsWith("/v1/models")) {
+				return Promise.resolve(Response.json({ data: [{ id: "image-editor" }] }))
+			}
+			if (url.endsWith("/v1/images/edits")) {
+				return Promise.resolve(new Response("missing prompt", { status: 400 }))
+			}
+			return Promise.resolve(new Response("not found", { status: 404 }))
+		}) as typeof fetch
+
+		const channel = testChannel()
+		try {
+			const caps = await probeChannel(channel)
+			assertEquals(caps.openai?.reachable, true)
+			assertEquals(caps.openai?.endpoints.images, false)
+			assertEquals(caps.openai?.endpoints.imageEdits, true)
+			assertEquals(caps.openai?.error, undefined)
+			assertEquals(validateChannel(channel, caps).ok, true)
+		} finally {
+			globalThis.fetch = originalFetch
+		}
+	},
+})
 
 Deno.test({
 	name: "capability probe rejects an unauthorized key even with manual models",
@@ -209,7 +239,19 @@ Deno.test({
 			assertEquals(caps.openai?.endpoints.models, false)
 			assertEquals(caps.openai?.models, ["prod-gpt"])
 			assertEquals(validateChannel(channel, caps).ok, true)
-			assertEquals(seen.size, 5)
+			// Every inference endpoint the gateway can route to is probed, each under
+			// the deployment URL. `images/edits` is probed separately from
+			// `images/generations` because a relay commonly serves one and 404s the
+			// other, and inheriting the generation bit made the gateway offer image
+			// editing it could not perform.
+			assertEquals(
+				[...seen].filter((path) => path.includes("/images/")).sort(),
+				[
+					"/openai/deployments/prod-gpt/images/edits",
+					"/openai/deployments/prod-gpt/images/generations",
+				],
+			)
+			assertEquals(seen.size, 6)
 		} finally {
 			globalThis.fetch = originalFetch
 		}
@@ -410,7 +452,17 @@ Deno.test({
 		})
 		try {
 			await probeChannel(channel)
-			assertEquals(peak <= 20, true)
+			// 16 deployments must not all be in flight at once. The ceiling is the
+			// deployment bound times the endpoints probed per deployment, stated as a
+			// product so adding an endpoint does not read as a concurrency regression.
+			const endpointsPerDeployment = 6
+			assertEquals(
+				peak <= MAX_CONCURRENT_DEPLOYMENT_PROBES * endpointsPerDeployment,
+				true,
+				`peak concurrency ${peak} exceeded the deployment bound`,
+			)
+			// Still meaningfully bounded: far below the 16 deployments requested.
+			assertEquals(peak < 16 * endpointsPerDeployment, true)
 		} finally {
 			globalThis.fetch = originalFetch
 		}
@@ -452,7 +504,10 @@ Deno.test({
 			const startedAt = performance.now()
 			const caps = await probeChannel(channel, { timeoutMs: 20 })
 			assertLess(performance.now() - startedAt, 500)
-			assertEquals(startedRequests, 20)
+			// Only the first wave of deployments ever starts: the deadline fires and
+			// the remaining 12 are never dispatched. Stated as a product so probing
+			// one more endpoint does not read as a bound regression.
+			assertEquals(startedRequests, MAX_CONCURRENT_DEPLOYMENT_PROBES * 6)
 			assertEquals(signals.every((signal) => signal.aborted), true)
 			assertEquals(caps.openai?.reachable, false)
 			assertEquals(caps.error, "channel capability probe timed out after 20ms")
@@ -490,7 +545,9 @@ Deno.test({
 				timeoutMs: 1_000,
 			})
 			assertLess(performance.now() - startedAt, 500)
-			assertEquals(upstreamSignals.length, 6)
+			// One implicit deployment: the model listing plus every inference endpoint,
+			// which now includes `images/edits` alongside `images/generations`.
+			assertEquals(upstreamSignals.length, 7)
 			assertEquals(upstreamSignals.every((signal) => signal.aborted), true)
 			assertEquals(caps.openai?.reachable, false)
 			assertEquals(caps.error, "channel capability probe aborted")
@@ -634,6 +691,338 @@ Deno.test({
 		try {
 			const caps = await probeChannel(testChannel())
 			assertEquals(caps.openai?.endpoints.chat, true)
+		} finally {
+			globalThis.fetch = originalFetch
+		}
+	},
+})
+
+Deno.test({
+	name: "a parameter rejection proves an endpoint exists whatever status carries it",
+	permissions: { env: true, read: true },
+	fn: async () => {
+		const originalFetch = globalThis.fetch
+		// A relay that serves image generation answered the probe's model-less body
+		// with 500 rather than 400. Judging existence by status alone recorded the
+		// endpoint missing, and because routing consults that bit the channel's
+		// image models were never offered — the source was enrolled and then never
+		// used for the one thing it was added for.
+		globalThis.fetch = ((input: string | URL | Request) => {
+			const url = String(input instanceof Request ? input.url : input)
+			if (url.includes("/models")) {
+				return Promise.resolve(Response.json({ object: "list", data: [{ id: "gpt-image-2" }] }))
+			}
+			if (url.includes("/images/generations")) {
+				return Promise.resolve(
+					Response.json({
+						error: {
+							message: "you must provide a model parameter",
+							type: "invalid_request_error",
+							param: "model",
+						},
+					}, { status: 500 }),
+				)
+			}
+			return Promise.resolve(new Response("not found", { status: 404 }))
+		}) as typeof fetch
+		try {
+			const caps = await probeChannel(testChannel())
+			assertEquals(caps.openai?.endpoints.images, true)
+			// The route that really is absent stays absent.
+			assertEquals(caps.openai?.endpoints.imageEdits, false)
+		} finally {
+			globalThis.fetch = originalFetch
+		}
+	},
+})
+
+Deno.test({
+	name: "an image-model retry confirms the endpoint without sending billable inputs",
+	permissions: { env: true, read: true },
+	fn: async () => {
+		const originalFetch = globalThis.fetch
+		const imageBodies: string[] = []
+		globalThis.fetch = ((input: string | URL | Request, init?: RequestInit) => {
+			const url = String(input instanceof Request ? input.url : input)
+			if (url.includes("/models")) {
+				return Promise.resolve(
+					Response.json({ object: "list", data: [{ id: "gpt-image-2" }] }),
+				)
+			}
+			if (url.includes("/images/")) {
+				const body = String(init?.body ?? "")
+				imageBodies.push(body)
+				if (url.includes("/images/generations") && body.includes("gpt-image-2")) {
+					return Promise.resolve(
+						Response.json({
+							error: {
+								message: "prompt is required",
+								type: "invalid_request_error",
+								param: "prompt",
+							},
+						}, { status: 500 }),
+					)
+				}
+				return Promise.resolve(
+					body.includes("gpt-image-2")
+						? new Response("not found", { status: 404 })
+						: Response.json({ error: { message: "no default image model" } }, { status: 500 }),
+				)
+			}
+			return Promise.resolve(new Response("not found", { status: 404 }))
+		}) as typeof fetch
+
+		try {
+			const caps = await probeChannel(testChannel())
+			assertEquals(caps.openai?.endpoints.images, true)
+			assertEquals(caps.openai?.endpoints.imageEdits, false)
+			assertEquals(imageBodies, [
+				"{}",
+				"{}",
+				'{"model":"gpt-image-2"}',
+				'{"model":"gpt-image-2"}',
+			])
+			for (const body of imageBodies) {
+				// Neither a prompt nor image bytes: naming a model must not turn a
+				// capability probe into a billable request. Checked as JSON keys, since
+				// the model id itself legitimately contains "image".
+				const sent = JSON.parse(body) as Record<string, unknown>
+				assertEquals(Object.keys(sent).filter((key) => key !== "model"), [])
+			}
+		} finally {
+			globalThis.fetch = originalFetch
+		}
+	},
+})
+
+Deno.test({
+	name: "a non-ok error envelope without a faulted parameter is not proof of existence",
+	permissions: { env: true, read: true },
+	fn: async () => {
+		const originalFetch = globalThis.fetch
+		// The counterpart to the test above, and the reason the parameter check is
+		// narrow. A retired route still returns an error object, so accepting any
+		// envelope on a non-ok status would enroll endpoints that answer nothing —
+		// the same false positive the empty-body probe exists to catch.
+		globalThis.fetch = ((input: string | URL | Request) => {
+			const url = String(input instanceof Request ? input.url : input)
+			if (url.includes("/models")) {
+				return Promise.resolve(Response.json({ object: "list", data: [{ id: "m1" }] }))
+			}
+			if (url.includes("/chat/completions")) {
+				return Promise.resolve(
+					Response.json({ error: { message: "internal error", type: "server_error" } }, {
+						status: 500,
+					}),
+				)
+			}
+			return Promise.resolve(new Response("not found", { status: 404 }))
+		}) as typeof fetch
+		try {
+			const caps = await probeChannel(testChannel())
+			assertEquals(caps.openai?.endpoints.chat, false)
+			assertEquals(caps.openai?.reachable, false)
+			// The upstream's own words survive, which is what makes this diagnosable.
+			assertMatch(String(caps.openai?.error), /internal error/)
+		} finally {
+			globalThis.fetch = originalFetch
+		}
+	},
+})
+
+Deno.test({
+	name: "an unconfirmed endpoint keeps the upstream explanation for the operator",
+	permissions: { env: true, read: true },
+	fn: async () => {
+		const originalFetch = globalThis.fetch
+		// A reachable channel discards the aggregate `error`, so a single endpoint
+		// failing on its own used to leave a bare `false` with no explanation
+		// anywhere. The body is read on every status so the reason exists at all.
+		globalThis.fetch = ((input: string | URL | Request) => {
+			const url = String(input instanceof Request ? input.url : input)
+			if (url.includes("/models")) {
+				return Promise.resolve(Response.json({ object: "list", data: [{ id: "m1" }] }))
+			}
+			if (url.includes("/chat/completions")) {
+				return Promise.resolve(
+					Response.json({ error: { message: "messages is required", param: "messages" } }, {
+						status: 400,
+					}),
+				)
+			}
+			return Promise.resolve(
+				Response.json({ error: { message: "image generation is disabled for this tier" } }, {
+					status: 402,
+				}),
+			)
+		}) as typeof fetch
+		try {
+			const caps = await probeChannel(testChannel())
+			assertEquals(caps.openai?.reachable, true)
+			assertEquals(caps.openai?.endpoints.images, false)
+		} finally {
+			globalThis.fetch = originalFetch
+		}
+	},
+})
+
+Deno.test({
+	name: "an image endpoint is confirmed by naming a model the listing advertises",
+	permissions: { env: true, read: true },
+	fn: async () => {
+		const originalFetch = globalThis.fetch
+		// A relay that substitutes its own default model answers a model-less probe
+		// with a complaint about that substituted default — "no available channel
+		// for model dall-e" — which says nothing about the endpoint. Read as a
+		// verdict it recorded generation missing, so the channel was enrolled with an
+		// image model that could never be routed to. Naming a model the listing does
+		// advertise makes the upstream complain about the absent prompt instead.
+		const bodies: string[] = []
+		globalThis.fetch = ((input: string | URL | Request, init?: RequestInit) => {
+			const url = String(input instanceof Request ? input.url : input)
+			if (url.includes("/models")) {
+				return Promise.resolve(Response.json({ object: "list", data: [{ id: "gpt-image-2" }] }))
+			}
+			if (url.includes("/images/generations")) {
+				const body = String(init?.body ?? "")
+				bodies.push(body)
+				if (!body.includes("gpt-image-2")) {
+					return Promise.resolve(
+						Response.json({
+							error: { message: "No available channel for model dall-e (distributor)" },
+						}, { status: 503 }),
+					)
+				}
+				return Promise.resolve(
+					Response.json({
+						error: { message: "prompt is required", param: "prompt" },
+					}, { status: 400 }),
+				)
+			}
+			return Promise.resolve(new Response("not found", { status: 404 }))
+		}) as typeof fetch
+		try {
+			const caps = await probeChannel(testChannel())
+			assertEquals(caps.openai?.endpoints.images, true)
+			// The cheap model-less probe runs first; the named one is the fallback.
+			assertEquals(bodies.length, 2)
+			assertEquals(bodies[0], "{}")
+			assert(bodies[1].includes("gpt-image-2"))
+			// Naming a model must not smuggle in a prompt: that would be billable.
+			assert(!bodies[1].includes("prompt"))
+		} finally {
+			globalThis.fetch = originalFetch
+		}
+	},
+})
+
+Deno.test({
+	name: "a model-named image probe is not attempted when the listing has no image model",
+	permissions: { env: true, read: true },
+	fn: async () => {
+		const originalFetch = globalThis.fetch
+		// The retry costs an extra upstream request per probe, so it is spent only
+		// where it can settle the question. A chat-only listing cannot.
+		let imageProbes = 0
+		globalThis.fetch = ((input: string | URL | Request) => {
+			const url = String(input instanceof Request ? input.url : input)
+			if (url.includes("/models")) {
+				return Promise.resolve(Response.json({ object: "list", data: [{ id: "talker" }] }))
+			}
+			if (url.includes("/images/")) {
+				imageProbes++
+				return Promise.resolve(new Response("nope", { status: 503 }))
+			}
+			if (url.includes("/chat/completions")) {
+				return Promise.resolve(
+					Response.json({ error: { message: "messages required", param: "messages" } }, {
+						status: 400,
+					}),
+				)
+			}
+			return Promise.resolve(new Response("not found", { status: 404 }))
+		}) as typeof fetch
+		try {
+			const caps = await probeChannel(testChannel())
+			assertEquals(caps.openai?.endpoints.images, false)
+			// One generations probe and one edits probe, with no retry for either.
+			assertEquals(imageProbes, 2)
+		} finally {
+			globalThis.fetch = originalFetch
+		}
+	},
+})
+
+Deno.test({
+	name: "an unreadable error body does not discard the status that came with it",
+	permissions: { env: true, read: true },
+	fn: async () => {
+		const originalFetch = globalThis.fetch
+		// Reading the body is for diagnosis, not for the verdict. An oversized error
+		// page would otherwise throw past the whole classification and report the
+		// endpoint unreachable, so a 400 that proves the endpoint exists became
+		// "error" on the strength of the page's size — and a channel whose endpoints
+		// all answer that way is refused at save.
+		globalThis.fetch = ((input: string | URL | Request) => {
+			const url = String(input instanceof Request ? input.url : input)
+			if (url.includes("/models")) {
+				return Promise.resolve(Response.json({ object: "list", data: [{ id: "m1" }] }))
+			}
+			if (url.includes("/chat/completions")) {
+				// A declared length far past the probe's ceiling: refused before a byte
+				// is read.
+				return new Response("x", {
+					status: 400,
+					headers: { "content-length": String(1024 * 1024) },
+				}) as unknown as Promise<Response>
+			}
+			return Promise.resolve(new Response("not found", { status: 404 }))
+		}) as typeof fetch
+		try {
+			const caps = await probeChannel(testChannel())
+			// The status still decides: 400 is a validating endpoint.
+			assertEquals(caps.openai?.endpoints.chat, true)
+			assertEquals(caps.openai?.reachable, true)
+		} finally {
+			globalThis.fetch = originalFetch
+		}
+	},
+})
+
+Deno.test({
+	name: "a generic invalid_request type is not accepted as proof an endpoint exists",
+	permissions: { env: true, read: true },
+	fn: async () => {
+		const originalFetch = globalThis.fetch
+		// `invalid_request_error` is the catch-all an OpenAI-shaped relay returns for
+		// unknown routes and wrong methods as readily as for a faulted field, so
+		// accepting it would enroll endpoints that answer nothing — the false
+		// positive the empty-body probe exists to catch.
+		globalThis.fetch = ((input: string | URL | Request) => {
+			const url = String(input instanceof Request ? input.url : input)
+			if (url.includes("/models")) {
+				return Promise.resolve(Response.json({ object: "list", data: [{ id: "m1" }] }))
+			}
+			if (url.includes("/chat/completions")) {
+				return Promise.resolve(
+					Response.json({ error: { message: "messages required", param: "messages" } }, {
+						status: 400,
+					}),
+				)
+			}
+			// A retired route that still answers in OpenAI's shape, on a status that
+			// is not 404.
+			return Promise.resolve(
+				Response.json({
+					error: { message: "no handler for this path", type: "invalid_request_error" },
+				}, { status: 405 }),
+			)
+		}) as typeof fetch
+		try {
+			const caps = await probeChannel(testChannel())
+			assertEquals(caps.openai?.endpoints.chat, true)
+			assertEquals(caps.openai?.endpoints.embeddings, false)
+			assertEquals(caps.openai?.endpoints.images, false)
 		} finally {
 			globalThis.fetch = originalFetch
 		}
@@ -911,10 +1300,12 @@ Deno.test({
 			const caps = await probeChannel(channel)
 			assertEquals(caps.openai?.endpoints.images, true)
 			const catalog = buildModelCatalog([channel], new Map([[channel.id, caps]]))
-			// The probe-to-picker path end to end: the text-only model is excluded
-			// despite the channel advertising images, and the model the upstream
-			// never described falls back to that channel-level capability.
-			assertEquals(catalog.images, ["u1-fast", "undescribed"])
+			// The automatic picker is conservative: a channel-wide image endpoint
+			// confirms routing, not that every undescribed model can draw. The wider
+			// candidate list still lets an administrator explicitly pin a custom
+			// generator whose upstream omitted modality metadata.
+			assertEquals(catalog.images, ["u1-fast"])
+			assertEquals(catalog.imageCandidates, ["u1-fast", "undescribed"])
 			// The chat list is untouched by any of it.
 			assertEquals(catalog.public, ["u1-fast", "undescribed", "v4-flash"])
 		} finally {

@@ -9,6 +9,29 @@ export interface Settings {
 	proxyApiKey?: string
 	/** Default cooldown applied when a channel has no override. */
 	defaultCooldownMs?: number
+	/**
+	 * Pins the model that executes `generate_image`. Absent or empty means the
+	 * gateway picks the best reachable image model itself, preferring one served
+	 * by the channel already answering the conversation.
+	 *
+	 * A pin is a preference, not a precondition: if the named model stops being
+	 * reachable the gateway falls back to automatic selection rather than
+	 * dropping the tool, because a gateway whose whole purpose is failover must
+	 * not lose a capability just because one operator-named origin went away.
+	 * Chat requests never select this model directly.
+	 */
+	imageGenerationModel?: string
+	/**
+	 * Whether a conversational model may generate images at all. Defaults to
+	 * true, so image generation works as soon as any image endpoint is reachable.
+	 *
+	 * This is the deliberate off switch. It exists separately from
+	 * `imageGenerationModel` because clearing a pin means "choose for me", which
+	 * left no way to say "do not generate images even though you could" — and an
+	 * operator who does not want chat spending image quota needs to be able to
+	 * say exactly that.
+	 */
+	imageGenerationEnabled?: boolean
 	/** SMTP/email notification config. */
 	email?: {
 		enabled: boolean
@@ -41,6 +64,7 @@ const DEFAULTS: Settings = {
 	checkinHour: 8,
 	rateLimitPerMin: 120,
 	logMaxMb: 10,
+	imageGenerationEnabled: true,
 	email: { enabled: false },
 }
 

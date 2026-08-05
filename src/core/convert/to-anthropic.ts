@@ -13,6 +13,7 @@ import type {
 } from "./types.ts"
 import {
 	anthropicUsageFromOpenAI,
+	convertReasoningRequest,
 	copyPassthroughFields,
 	DEFAULT_MAX_TOKENS,
 	genId,
@@ -143,9 +144,12 @@ export function openAIRequestToAnthropic(
 		const tc = oaiToolChoiceToAnthropic(req.tool_choice)
 		if (tc) out.tool_choice = tc
 	}
-	// Forward generic sampling/control fields (response_format, seed, …) that the
-	// field-by-field mapping above would otherwise silently discard.
-	copyPassthroughFields(req, out)
+	// Forward the fields Anthropic also accepts, then translate the reasoning
+	// request into the shape it actually understands. Fields that exist only in
+	// the OpenAI dialect are deliberately not copied: Anthropic rejects unknown
+	// top-level fields, so forwarding them 400s an otherwise valid request.
+	copyPassthroughFields(req, out, "anthropic")
+	convertReasoningRequest(req as Record<string, unknown>, out, "anthropic")
 	return out
 }
 

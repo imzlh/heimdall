@@ -5,6 +5,8 @@ import type { InboundRequest } from "./request.ts"
 import type { StreamFraming } from "../streaming/sse.ts"
 import { ENDPOINT_PROTOCOL } from "../types/protocol.ts"
 import { getConverter } from "../core/convert/index.ts"
+import { chatRequestToResponses } from "../core/convert/responses.ts"
+import type { OAIChatRequest } from "../core/convert/types.ts"
 import { drain, FetchTimeoutError, fetchWithTimeout, readResponseBody } from "../util/http.ts"
 import { NONSTREAM_RESPONSE_TIMEOUT_MS, SAME_CHANNEL_5XX_RETRIES } from "../config/constants.ts"
 import type { RateLimitSnapshot } from "../types/stats.ts"
@@ -30,6 +32,8 @@ export type AttemptOutcome =
 		stream: boolean
 		framing: StreamFraming
 		rateLimit?: RateLimitSnapshot
+		/** Remove temporary files uploaded for a Responses request. */
+		cleanup?: () => Promise<void>
 	}
 	/**
 	 * Penalize the channel (per `failure`) and try another.
@@ -74,10 +78,11 @@ function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
 /** Which upstream endpoint we actually call for this route. */
 export function upstreamEndpoint(inbound: EndpointKind, route: ResolvedRoute): EndpointKind {
 	if (!route.requiresConversion) return inbound
+	if (route.target) return route.target
 	return route.upstreamProtocol === "openai" ? "openai.chat" : "anthropic.messages"
 }
 
-function endpointPath(target: EndpointKind): string {
+function endpointPath(target: EndpointKind, inbound?: InboundRequest): string {
 	switch (target) {
 		case "openai.chat":
 			return "chat/completions"
@@ -88,6 +93,10 @@ function endpointPath(target: EndpointKind): string {
 		case "openai.embeddings":
 			return "embeddings"
 		case "openai.images":
+			// The caller's own path wins. An attachment still implies an edit,
+			// because the chat orchestrator builds its request synthetically against
+			// `images/generations` and attaches the source separately.
+			if (inbound?.imageOperation === "edits" || inbound?.attachment) return "images/edits"
 			return "images/generations"
 		case "openai.models":
 		case "anthropic.models":
@@ -102,7 +111,7 @@ function buildHeaders(
 	target: EndpointKind,
 ): Headers {
 	const h = new Headers()
-	h.set("content-type", "application/json")
+	if (!inbound.attachment && !inbound.multipart) h.set("content-type", "application/json")
 	const accept = inbound.headers.get("accept")
 	if (accept) h.set("accept", accept)
 	else if (inbound.stream) h.set("accept", "text/event-stream")
@@ -150,21 +159,156 @@ export function responseStreamFraming(
 }
 
 /** Build the upstream body: convert protocol if needed, map model, force usage. */
-function prepareBody(
+interface PreparedBody {
+	body: Uint8Array | FormData | null
+	cleanup?: () => Promise<void>
+}
+
+const MAX_FILE_API_RESPONSE_BYTES = 64 * 1024
+const SAFE_UPSTREAM_FILE_ID = /^[A-Za-z0-9._-]{1,256}$/
+
+class UpstreamFileUploadError extends Error {
+	constructor(message: string, readonly status?: number) {
+		super(message)
+		this.name = "UpstreamFileUploadError"
+	}
+}
+
+async function deleteUpstreamFile(
+	route: ResolvedRoute,
+	inbound: InboundRequest,
+	fileId: string,
+): Promise<void> {
+	if (!SAFE_UPSTREAM_FILE_ID.test(fileId)) return
+	try {
+		const target = buildUpstreamTarget(route.channel, "openai", {
+			baseUrl: route.baseUrl,
+			endpointPath: `files/${fileId}`,
+			requestedModel: inbound.model,
+		})
+		const response = await fetchWithTimeout(
+			target.url,
+			{ method: "DELETE", headers: target.headers },
+			NONSTREAM_RESPONSE_TIMEOUT_MS,
+		)
+		await drain(response)
+	} catch {
+		// Cleanup is best-effort. The upstream owns its retention policy, while a
+		// deletion outage must not rewrite an otherwise successful completion.
+	}
+}
+
+async function uploadResponseImage(
+	route: ResolvedRoute,
+	inbound: InboundRequest,
+	part: { mime: string; bytes: Uint8Array; name: string },
+	signal?: AbortSignal,
+): Promise<string> {
+	const target = buildUpstreamTarget(route.channel, "openai", {
+		baseUrl: route.baseUrl,
+		endpointPath: "files",
+		requestedModel: inbound.model,
+	})
+	const form = new FormData()
+	form.set("purpose", "vision")
+	form.set("file", new File([toArrayBuffer(part.bytes)], part.name, { type: part.mime }), part.name)
+	let response: Response
+	try {
+		response = await fetchWithTimeout(
+			target.url,
+			{ method: "POST", headers: target.headers, body: form, signal },
+			NONSTREAM_RESPONSE_TIMEOUT_MS,
+		)
+	} catch (err) {
+		if (signal?.aborted) throw err
+		throw new UpstreamFileUploadError(`upstream file upload failed: ${String(err)}`)
+	}
+	const bytes = await readResponseBody(
+		response,
+		MAX_FILE_API_RESPONSE_BYTES,
+		NONSTREAM_RESPONSE_TIMEOUT_MS,
+		signal,
+	)
+	let payload: Record<string, unknown> | undefined
+	try {
+		payload = JSON.parse(new TextDecoder().decode(bytes)) as Record<string, unknown>
+	} catch {
+		// handled by the stable error below
+	}
+	if (!response.ok) {
+		const detail = payload?.error && typeof payload.error === "object"
+			? (payload.error as Record<string, unknown>).message
+			: undefined
+		throw new UpstreamFileUploadError(
+			typeof detail === "string" && detail.trim()
+				? `upstream file upload failed: ${detail}`
+				: `upstream file upload failed with HTTP ${response.status}`,
+			response.status,
+		)
+	}
+	const id = payload?.id
+	if (typeof id !== "string" || !SAFE_UPSTREAM_FILE_ID.test(id)) {
+		throw new UpstreamFileUploadError("upstream file upload returned no valid file id")
+	}
+	return id
+}
+
+async function prepareBody(
 	inbound: InboundRequest,
 	route: ResolvedRoute,
 	target: EndpointKind,
-): Uint8Array | null {
-	if (!inbound.bodyBytes || inbound.bodyBytes.byteLength === 0) return inbound.bodyBytes
+	signal?: AbortSignal,
+): Promise<PreparedBody> {
+	if (inbound.multipart) {
+		if (route.requiresConversion || target !== "openai.images") {
+			throw new Error("multipart image edits require a native OpenAI-compatible image endpoint")
+		}
+		const form = new FormData()
+		for (const part of inbound.multipart.fields) {
+			if (part.name === "model") continue
+			form.append(part.name, part.value)
+		}
+		const requestedModel = inbound.model
+		if (requestedModel) form.set("model", mapModel(route.channel, requestedModel))
+		for (const part of inbound.multipart.files) {
+			form.append(
+				part.field,
+				new File([toArrayBuffer(part.bytes)], part.name, { type: part.mime }),
+				part.name,
+			)
+		}
+		return { body: form }
+	}
+	if (!inbound.bodyBytes || inbound.bodyBytes.byteLength === 0) {
+		return { body: inbound.bodyBytes }
+	}
 	let obj: Record<string, unknown>
 	try {
 		obj = JSON.parse(new TextDecoder().decode(inbound.bodyBytes)) as Record<string, unknown>
 	} catch {
-		return inbound.bodyBytes // non-JSON: forward unchanged
+		return { body: inbound.bodyBytes } // non-JSON: forward unchanged
 	}
 
-	const converter = route.requiresConversion ? getConverter(inbound.endpoint, target) : null
-	let body = (converter ? converter.convertRequest(obj) : obj) as Record<string, unknown>
+	const uploaded: string[] = []
+	const cleanup = async () => {
+		await Promise.all(uploaded.map((id) => deleteUpstreamFile(route, inbound, id)))
+	}
+	let body: Record<string, unknown>
+	try {
+		if (inbound.endpoint === "openai.chat" && target === "openai.responses") {
+			body = await chatRequestToResponses(obj as unknown as OAIChatRequest, async (part) => {
+				const id = await uploadResponseImage(route, inbound, part, signal)
+				uploaded.push(id)
+				return id
+			})
+		} else {
+			const converter = route.requiresConversion ? getConverter(inbound.endpoint, target) : null
+			body = (converter ? converter.convertRequest(obj) : obj) as Record<string, unknown>
+		}
+	} catch (err) {
+		await cleanup()
+		throw err
+	}
 
 	if (typeof body.model === "string") {
 		const mapped = mapModel(route.channel, body.model)
@@ -181,7 +325,30 @@ function prepareBody(
 		}
 	}
 
-	return new TextEncoder().encode(JSON.stringify(body))
+	if (inbound.attachment) {
+		if (route.requiresConversion || target !== "openai.images") {
+			throw new Error("binary image edits require a native OpenAI-compatible image endpoint")
+		}
+		const form = new FormData()
+		for (const [key, value] of Object.entries(body)) {
+			if (value === undefined || value === null) continue
+			if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") {
+				form.set(key, String(value))
+			}
+		}
+		const part = inbound.attachment
+		form.set(
+			part.field,
+			new File([toArrayBuffer(part.bytes)], part.name, { type: part.mime }),
+			part.name,
+		)
+		return { body: form }
+	}
+
+	return {
+		body: new TextEncoder().encode(JSON.stringify(body)),
+		...(uploaded.length > 0 ? { cleanup } : {}),
+	}
 }
 
 /**
@@ -238,7 +405,7 @@ export async function runAttempt(
 	try {
 		const built = buildUpstreamTarget(route.channel, ENDPOINT_PROTOCOL[target], {
 			baseUrl: route.baseUrl,
-			endpointPath: endpointPath(target),
+			endpointPath: endpointPath(target, inbound),
 			search: inbound.search,
 			requestedModel: inbound.model,
 			headers: buildHeaders(inbound, target),
@@ -248,17 +415,28 @@ export async function runAttempt(
 	} catch (err) {
 		return { kind: "switch", failure: { error: `invalid upstream transport: ${String(err)}` } }
 	}
-	let body: Uint8Array | null
+	let prepared: PreparedBody
 	try {
-		body = prepareBody(inbound, route, target)
+		prepared = await prepareBody(inbound, route, target, options.signal)
 	} catch (err) {
+		if (options.signal?.aborted) throw err
+		if (err instanceof UpstreamFileUploadError) {
+			return {
+				kind: "switch",
+				failure: { status: err.status, error: err.message },
+			}
+		}
 		return {
 			kind: "request_error",
 			message: `request body is incompatible with the selected protocol: ${String(err)}`,
 		}
 	}
-	const bodyInit = body ? toArrayBuffer(body) : body
-	const retries = isReplaySafe(inbound) ? SAME_CHANNEL_5XX_RETRIES : 0
+	const { body, cleanup } = prepared
+	const bodyInit = body instanceof Uint8Array ? toArrayBuffer(body) : body
+	const billableImageRequest = inbound.endpoint === "openai.images"
+	// OpenAI-compatible image relays do not uniformly implement idempotency keys.
+	// Never replay a paid image operation even on the same channel.
+	const retries = !billableImageRequest && isReplaySafe(inbound) ? SAME_CHANNEL_5XX_RETRIES : 0
 
 	for (let i = 0; i <= retries; i++) {
 		let res: Response
@@ -269,6 +447,7 @@ export async function runAttempt(
 				NONSTREAM_RESPONSE_TIMEOUT_MS,
 			)
 		} catch (err) {
+			if (cleanup) await cleanup()
 			if (options.signal?.aborted) throw err
 			// A timeout is the one network failure where the upstream is probably
 			// still working: it accepted the request and simply has not answered
@@ -278,7 +457,11 @@ export async function runAttempt(
 			return {
 				kind: "switch",
 				failure: { error: String(err) },
-				mayHaveGenerated: err instanceof FetchTimeoutError,
+				// A generic socket/TLS failure can happen after the request body reached
+				// the image worker. Treat every image transport failure as ambiguous; a
+				// second paid source must not be charged merely because the response was
+				// lost. Other inference keeps the narrower timeout-only behavior.
+				mayHaveGenerated: billableImageRequest || err instanceof FetchTimeoutError,
 			}
 		}
 
@@ -298,10 +481,14 @@ export async function runAttempt(
 			// 408 means the provider received the request and gave up waiting on
 			// itself, so a generation may already be underway and billable. 429 and
 			// 5xx are rejections issued before any work started.
+			if (cleanup) await cleanup()
 			return {
 				kind: "switch",
 				failure: { status: res.status, retryAfterMs, rateLimit },
-				mayHaveGenerated: res.status === 408,
+				// 429 is an explicit admission rejection. A 408/499/5xx from an image
+				// provider is not proof that its worker did no billable work.
+				mayHaveGenerated: res.status === 408 ||
+					(billableImageRequest && res.status !== 429),
 			}
 		}
 		if (res.status === 401 || res.status === 403) {
@@ -322,6 +509,7 @@ export async function runAttempt(
 				NONSTREAM_RESPONSE_TIMEOUT_MS,
 				options.signal,
 			).catch(() => undefined)
+			if (cleanup) await cleanup()
 			return {
 				kind: "switch",
 				failure: {
@@ -336,9 +524,11 @@ export async function runAttempt(
 		// statuses such as 300/305/306. None is a completed inference response.
 		if (res.status < 200 || (res.status >= 300 && res.status < 400)) {
 			await drain(res)
+			if (cleanup) await cleanup()
 			return {
 				kind: "switch",
 				failure: { status: res.status, error: "upstream returned a non-success response" },
+				mayHaveGenerated: billableImageRequest,
 			}
 		}
 		// Inference endpoints must return a body. Treat bodyless success statuses
@@ -346,12 +536,15 @@ export async function runAttempt(
 		// an invalid Response (204/205 cannot carry a body).
 		if (res.status === 204 || res.status === 205) {
 			await drain(res)
+			if (cleanup) await cleanup()
 			return {
 				kind: "switch",
 				failure: { status: res.status, error: "upstream returned an empty success response" },
+				mayHaveGenerated: billableImageRequest,
 			}
 		}
 		if (res.status >= 400) {
+			if (cleanup) await cleanup()
 			return {
 				kind: "client_error",
 				response: res,
@@ -373,6 +566,7 @@ export async function runAttempt(
 			stream: framing !== undefined,
 			framing: framing ?? "sse",
 			rateLimit,
+			cleanup,
 		}
 	}
 	// Unreachable (loop always returns), but satisfies the type checker.

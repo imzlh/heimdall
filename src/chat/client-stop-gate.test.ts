@@ -8,15 +8,94 @@
 import { assert, assertStringIncludes } from "@std/assert"
 
 Deno.test({
-	name: "ui/chat.js: send is gated while streaming or uploading assets",
+	name: "ui/chat.js keeps fenced and inline code across marked renderer signatures",
+	fn: async () => {
+		const source = await Deno.readTextFile(new URL("../../ui/chat.js", import.meta.url))
+		assertStringIncludes(source, "renderer.code = (codeOrToken, legacyLang)")
+		assertStringIncludes(source, "{ text: codeOrToken, lang: legacyLang }")
+		assertStringIncludes(source, "renderer.codespan = (codeOrToken)")
+		// The copy payload is held in a page-side map keyed by a token this
+		// renderer mints, never in a DOM attribute a model could author.
+		assertStringIncludes(source, "copyPayloads.set(copyKey, text)")
+		assertStringIncludes(source, "${highlighted}</code></pre>")
+	},
+})
+
+Deno.test({
+	name: "ui/chat.js: a model cannot forge a copy button that hijacks the clipboard",
+	fn: async () => {
+		const source = await Deno.readTextFile(new URL("../../ui/chat.js", import.meta.url))
+		// Markdown rendering passes a model's raw HTML through and the sanitizer
+		// admits `button`/`class`/`data-*`, so a model can put a `.code-copy`
+		// element labelled 复制代码 on the page. What it must not be able to do is
+		// supply the bytes: `data-code` carried them, so clicking a forged button
+		// copied a shell command the reader never saw.
+		assert(
+			!source.includes('"data-code"'),
+			"data-code must not be sanitizer-allowlisted: it let model markup carry a copy payload",
+		)
+		assert(
+			!source.includes("decodeURIComponent(btn.dataset.code"),
+			"the click handler must not read a payload out of the DOM",
+		)
+		// The handler resolves a key instead, and ignores anything it did not mint.
+		assertStringIncludes(source, "copyPayloads.get(btn.dataset.copyKey")
+		assertStringIncludes(source, "if (payload === undefined) return")
+		// Still allowlisted, or the gateway's own button loses its key to the
+		// sanitizer and copying silently stops working.
+		assertStringIncludes(source, '"data-copy-key"')
+		// Bounded: a long conversation re-renders continuously.
+		assertStringIncludes(source, "MAX_COPY_PAYLOADS")
+	},
+})
+
+Deno.test({
+	name: "chat UI exposes reasoning effort and renders provider reasoning separately",
+	fn: async () => {
+		const [source, html, css] = await Promise.all([
+			Deno.readTextFile(new URL("../../ui/chat.js", import.meta.url)),
+			Deno.readTextFile(new URL("../../ui/chat.html", import.meta.url)),
+			Deno.readTextFile(new URL("../../ui/chat.css", import.meta.url)),
+		])
+		assertStringIncludes(html, 'class="reasoning-control"')
+		assertStringIncludes(html, `@click="setReasoningEffort('low')"`)
+		assertStringIncludes(html, `@click="setReasoningEffort('medium')"`)
+		assertStringIncludes(html, `@click="setReasoningEffort('high')"`)
+		assertStringIncludes(html, "<strong>快速</strong><small>低</small>")
+		assertStringIncludes(html, "<strong>默认</strong><small>中</small>")
+		assertStringIncludes(html, "<strong>思考</strong><small>高</small>")
+		assertStringIncludes(css, ".reasoning-menu")
+		assertStringIncludes(source, "reasoningEffort: this.reasoningEffort")
+		assertStringIncludes(source, 'event.type === "reasoning_delta"')
+		assertStringIncludes(source, 'this.queueDelta(event.messageId, event.text, "reasoning")')
+		assertStringIncludes(source, 'part.type === "reasoning"')
+		assertStringIncludes(source, "const LONG_REASONING_CHARS = 160")
+		assertStringIncludes(source, "reasoningLiveSummary(reasoning)")
+		assertStringIncludes(source, "const reasoningLive = msg.streaming")
+		assertStringIncludes(source, "content.slice(partIndex + 1).some")
+		assertStringIncludes(source, "const openReasoningIds = new Set()")
+		assertStringIncludes(source, 'document.addEventListener("toggle"')
+		assertStringIncludes(source, 'data-reasoning-id="${')
+		assertStringIncludes(source, 'openReasoningIds.has(reasoningId) ? " open"')
+		assertStringIncludes(source, 'longReasoning ? "正在思考"')
+		assertStringIncludes(source, ': "思考完成"')
+		assertStringIncludes(css, ".reasoning-disclosure")
+		assertStringIncludes(css, ".reasoning-placeholder")
+		assertStringIncludes(css, "@keyframes reasoning-flow")
+	},
+})
+
+Deno.test({
+	name: "ui/chat.js: send is gated while streaming, awaiting an answer, or uploading",
 	fn: async () => {
 		const source = await Deno.readTextFile(new URL("../../ui/chat.js", import.meta.url))
 		assertStringIncludes(source, "if (this.streaming ||")
 		// The primary send path must bail out when a stream is in flight or an
 		// upload is still pending, so a user cannot start a second run.
 		assert(
-			/if\s*\(this\.streaming\s*\|\|\s*this\.uploadingAssets/.test(source),
-			"send must be blocked while streaming or while assets are uploading",
+			/if\s*\(\s*this\.streaming\s*\|\|\s*this\.pendingComposer\s*\|\|\s*this\.pendingAskPart\s*\|\|\s*this\.uploadingAssets/
+				.test(source),
+			"send must be blocked while streaming, awaiting an answer, or uploading",
 		)
 	},
 })
@@ -27,7 +106,9 @@ Deno.test({
 		const source = await Deno.readTextFile(new URL("../../ui/chat.js", import.meta.url))
 		const doneIdx = source.indexOf('event.type === "done"')
 		assert(doneIdx >= 0, "expected done handler in ui/chat.js")
-		const body = source.slice(doneIdx, doneIdx + 500)
+		const stoppedIdx = source.indexOf('event.type === "stopped"', doneIdx)
+		assert(stoppedIdx > doneIdx, "expected stopped handler after done handler")
+		const body = source.slice(doneIdx, stoppedIdx)
 		const failedIdx = body.indexOf('event.message.status === "error"')
 		const toastIdx = body.indexOf('this.toast("完成")')
 		assert(failedIdx >= 0, `done handler must branch on a failed message; body:\n${body}`)
@@ -65,5 +146,111 @@ Deno.test({
 		}
 		assert(uploaded.length === 2, "successful uploads must be retained")
 		assert(failures.length === 1 && failures[0].file === "boom", "the failing file is recorded")
+	},
+})
+
+Deno.test({
+	name: "chat UI can reuse any transcript image as the next turn's reference image",
+	fn: async () => {
+		const [source, html, css] = await Promise.all([
+			Deno.readTextFile(new URL("../../ui/chat.js", import.meta.url)),
+			Deno.readTextFile(new URL("../../ui/chat.html", import.meta.url)),
+			Deno.readTextFile(new URL("../../ui/chat.css", import.meta.url)),
+		])
+
+		assertStringIncludes(source, "messageImageAssets(msg)")
+		assert(
+			!source.includes("function imageCaption(part)"),
+			"image prompts must not render as transcript captions",
+		)
+		assert(
+			!source.includes('class="asset-figure"><img') || !source.includes("<figcaption title="),
+			"completed transcript images must not render their generation prompt below the image",
+		)
+		assert(
+			!source.includes('class="use-as-reference"'),
+			"reference action must not sit in image prose",
+		)
+		assert(
+			!css.includes(".use-as-reference"),
+			"obsolete inline reference pill CSS must stay removed",
+		)
+		assertStringIncludes(css, ".asset-figure figcaption button")
+		assertStringIncludes(css, ".asset-figure figcaption")
+		assertStringIncludes(css, "display: none !important")
+		assertStringIncludes(source, "addReferenceAsset(detail)")
+		assertStringIncludes(source, "this.selectedAssets.some((asset) => asset.id === assetId)")
+		assertStringIncludes(source, "this.selectedAssets.length >= MAX_ASSETS_PER_MESSAGE")
+		assertStringIncludes(source, "this.selectedAssets.push(selected)")
+		assertStringIncludes(source, "const selectedAssets = this.selectedAssets.slice()")
+		assertStringIncludes(source, "const assetIds = selectedAssets.map((a) => a.id)")
+
+		assertStringIncludes(html, '@click="addReferenceAsset(asset.assetId)"')
+		assertStringIncludes(html, "将图片作为参考图")
+		assertStringIncludes(html, "用于看图或修改")
+		assertStringIncludes(html, "参考图修改")
+		assertStringIncludes(html, "描述你想分析或修改的内容…")
+	},
+})
+
+Deno.test({
+	name: "chat UI keeps prompts compact and image generation placeholders quiet",
+	fn: async () => {
+		const [source, html, chatCss, refreshCss] = await Promise.all([
+			Deno.readTextFile(new URL("../../ui/chat.js", import.meta.url)),
+			Deno.readTextFile(new URL("../../ui/chat.html", import.meta.url)),
+			Deno.readTextFile(new URL("../../ui/chat.css", import.meta.url)),
+			Deno.readTextFile(new URL("../../ui/refresh.css", import.meta.url)),
+		])
+
+		assertStringIncludes(refreshCss, "grid-template-columns: repeat(2, minmax(0, 1fr))")
+		assertStringIncludes(refreshCss, "width: min(560px, calc(100% - 32px))")
+		assertStringIncludes(chatCss, ".image-generation-spinner")
+		assertStringIncludes(chatCss, "@keyframes image-generation-shimmer")
+		assertStringIncludes(chatCss, ".image-generation-failure")
+		assertStringIncludes(source, 'class="image-generation-card is-generating"')
+		assertStringIncludes(source, 'class="image-generation-failure"')
+		assert(
+			!source.includes("image-generation-glyph"),
+			"the old abstract plus glyph must not return",
+		)
+		assert(
+			!source.includes('`<small>${escHtml(part.prompt || "")}</small>'),
+			"the loading placeholder must not repeat a potentially long prompt",
+		)
+		assertStringIncludes(html, "<strong>参考图片</strong>")
+		assert(
+			!html.includes("图生图仅候选最近 4 张"),
+			"technical limits do not belong in the primary composer surface",
+		)
+	},
+})
+
+Deno.test({
+	name: "chat UI restores text and reference images when no websocket send occurred",
+	fn: async () => {
+		const source = await Deno.readTextFile(new URL("../../ui/chat.js", import.meta.url))
+		assertStringIncludes(source, "const sent = await this.sendToCurrent(text, assetIds)")
+		assertStringIncludes(source, "if (!sent) this.restorePendingComposer()")
+		assertStringIncludes(source, "restoreUnsentComposer(conversationId, text, assets)")
+		assertStringIncludes(source, "return true")
+		assertStringIncludes(source, "return false")
+		assertStringIncludes(source, "normalizeComposerAssets(draft.selectedAssets)")
+		assertStringIncludes(source, "url: `/api/chat/assets/${encodeURIComponent(id)}`")
+		assertStringIncludes(source, "pendingComposerMatches(message)")
+		assertStringIncludes(source, "pending.knownUserMessageIds.includes(message.id)")
+		assertStringIncludes(source, "this.acknowledgePendingComposer(event.message)")
+		assertStringIncludes(source, "this.restorePendingComposer()")
+		assertStringIncludes(
+			source,
+			"this.streaming || this.pendingComposer || this.pendingAskPart || this.uploadingAssets",
+		)
+		assertStringIncludes(source, "void this.resyncCurrentConversation()")
+		assertStringIncludes(source, "pendingDraftKey(id)")
+		assertStringIncludes(source, "this.persistPendingComposer({")
+		assertStringIncludes(source, "writePref(this.pendingDraftKey(pending.conversationId)")
+		assertStringIncludes(source, "removePref(this.pendingDraftKey(conversationId))")
+		assertStringIncludes(source, "this.acknowledgePendingComposer(this.currentMessages)")
+		assertStringIncludes(source, "stored.text.slice(0, MAX_PENDING_TEXT_CHARS)")
 	},
 })

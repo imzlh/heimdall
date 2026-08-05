@@ -278,3 +278,131 @@ Deno.test({
 		}
 	},
 })
+
+Deno.test({
+	name: "settings API saves only a reachable image-generation model and can disable it",
+	permissions: { env: true, read: true, write: true },
+	fn: async () => {
+		const kv = await Deno.openKv(":memory:")
+		setKvForTesting(kv)
+		const { upsertChannel } = await import("../../store/channels.ts")
+		const { setCapabilities } = await import("../../store/capabilities.ts")
+		const { invalidateModelCatalog } = await import("../../core/models/discovery.ts")
+		try {
+			await upsertChannel({
+				id: "models",
+				name: "models",
+				enabled: true,
+				priority: 1,
+				apiKey: "sk-test",
+				compat: { openai: { baseUrl: "https://models.example" } },
+				createdAt: "",
+				updatedAt: "",
+			})
+			await setCapabilities("models", {
+				probedAt: 0,
+				openai: {
+					reachable: true,
+					endpoints: { models: true, chat: true, images: true },
+					models: ["chat-only", "image-generator", "custom-painter"],
+					modelModalities: {
+						"chat-only": { output: ["text"] },
+						"image-generator": { output: ["image"] },
+					},
+				},
+			})
+			invalidateModelCatalog()
+			const app = createSettingsApp()
+
+			const valid = await app.request("/", {
+				method: "PUT",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ imageGenerationModel: " image-generator " }),
+			})
+			assertEquals(valid.status, 200)
+			assertEquals((await getSettings()).imageGenerationModel, "image-generator")
+
+			// A vendor-specific id with no modality metadata is not selected
+			// automatically, but an explicit operator pin may use the channel's
+			// confirmed image endpoint.
+			const custom = await app.request("/", {
+				method: "PUT",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ imageGenerationModel: "custom-painter" }),
+			})
+			assertEquals(custom.status, 200)
+			assertEquals((await getSettings()).imageGenerationModel, "custom-painter")
+
+			for (const model of ["chat-only", "missing"]) {
+				const rejected = await app.request("/", {
+					method: "PUT",
+					headers: { "content-type": "application/json" },
+					body: JSON.stringify({ imageGenerationModel: model }),
+				})
+				assertEquals(rejected.status, 400, model)
+			}
+			assertEquals((await getSettings()).imageGenerationModel, "custom-painter")
+
+			const disabled = await app.request("/", {
+				method: "PUT",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ imageGenerationModel: "" }),
+			})
+			assertEquals(disabled.status, 200)
+			assertEquals((await getSettings()).imageGenerationModel, "")
+		} finally {
+			invalidateModelCatalog()
+			closeKv()
+		}
+	},
+})
+
+Deno.test({
+	name: "an unreachable image pin does not lock the operator out of every other setting",
+	permissions: { env: true, read: true, write: true },
+	fn: async () => {
+		const kv = await Deno.openKv(":memory:")
+		setKvForTesting(kv)
+		try {
+			// A pin written while its channel was reachable. No channels exist now, so
+			// nothing can generate images.
+			await updateSettings({ imageGenerationModel: "legacy-painter", logMaxMb: 20 })
+			const app = createSettingsApp()
+
+			// The console resends every field on every save. Rejecting an unchanged
+			// pin made an unrelated edit fail with an error about image generation.
+			const unrelated = await app.request("/", {
+				method: "PUT",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ logMaxMb: 30, imageGenerationModel: "legacy-painter" }),
+			})
+			assertEquals(unrelated.status, 200)
+			assertEquals((await getSettings()).logMaxMb, 30)
+
+			// And the documented remedy carries the pin too, so switching generation
+			// off has to work while the pinned model is gone.
+			const disable = await app.request("/", {
+				method: "PUT",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({
+					imageGenerationEnabled: false,
+					imageGenerationModel: "legacy-painter",
+				}),
+			})
+			assertEquals(disable.status, 200)
+			assertEquals((await getSettings()).imageGenerationEnabled, false)
+
+			// Naming a *different* unreachable model is still refused, so an operator
+			// who mistypes one learns immediately.
+			const changed = await app.request("/", {
+				method: "PUT",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ imageGenerationModel: "typo-painter" }),
+			})
+			assertEquals(changed.status, 400)
+			assertEquals((await getSettings()).imageGenerationModel, "legacy-painter")
+		} finally {
+			closeKv()
+		}
+	},
+})

@@ -625,6 +625,7 @@ async function buildSuccess(
 
 	if (outcome.stream) {
 		if (!outcome.response.body) {
+			await outcome.cleanup?.()
 			await bestEffortHealthUpdate(
 				() =>
 					recordFailure(
@@ -643,37 +644,41 @@ async function buildSuccess(
 		}
 		const callbacks = {
 			onComplete: async (usage: Usage | undefined, reason: RelayEndReason) => {
-				if (reason === "complete") {
-					// Nothing after this depends on the write; do not delay the stream tail.
-					fireAndForgetHealthUpdate(
-						() =>
-							recordSuccess(route.channel, {
-								protocol: route.upstreamProtocol,
-								rateLimit: outcome.rateLimit,
-							}),
-						{ channel: route.channel.id, transition: "success", reason: "stream_complete" },
-					)
-				} else if (reason === "error") {
-					await bestEffortHealthUpdate(
-						() =>
-							recordFailure(
-								route.channel,
-								{ error: "upstream stream failed", rateLimit: outcome.rateLimit },
-								{ protocol: route.upstreamProtocol },
-							),
-						{ channel: route.channel.id, transition: "failure", reason: "stream_error" },
-					)
+				try {
+					if (reason === "complete") {
+						// Nothing after this depends on the write; do not delay the stream tail.
+						fireAndForgetHealthUpdate(
+							() =>
+								recordSuccess(route.channel, {
+									protocol: route.upstreamProtocol,
+									rateLimit: outcome.rateLimit,
+								}),
+							{ channel: route.channel.id, transition: "success", reason: "stream_complete" },
+						)
+					} else if (reason === "error") {
+						await bestEffortHealthUpdate(
+							() =>
+								recordFailure(
+									route.channel,
+									{ error: "upstream stream failed", rateLimit: outcome.rateLimit },
+									{ protocol: route.upstreamProtocol },
+								),
+							{ channel: route.channel.id, transition: "failure", reason: "stream_error" },
+						)
+					}
+					await notifyResult(hooks, {
+						...base,
+						usage,
+						status: reason === "complete" ? 200 : reason === "cancel" ? 499 : 502,
+						terminal: reason === "complete"
+							? "success"
+							: reason === "cancel"
+							? "client_cancel"
+							: "upstream_error",
+					})
+				} finally {
+					await outcome.cleanup?.()
 				}
-				await notifyResult(hooks, {
-					...base,
-					usage,
-					status: reason === "complete" ? 200 : reason === "cancel" ? 499 : 502,
-					terminal: reason === "complete"
-						? "success"
-						: reason === "cancel"
-						? "client_cancel"
-						: "upstream_error",
-				})
 			},
 			onError: (err: unknown) =>
 				log.warn("stream relay error", { channel: route.channel.id, error: String(err) }),
@@ -712,6 +717,7 @@ async function buildSuccess(
 			options.signal,
 		)
 	} catch (err) {
+		await outcome.cleanup?.()
 		if (options.signal?.aborted) {
 			await notifyResult(hooks, {
 				...base,
@@ -740,6 +746,10 @@ async function buildSuccess(
 		}
 		return gatewayErrorResponse(inbound, 502, "failed to read upstream response")
 	}
+	// The complete response proves the provider has consumed every referenced
+	// file. Delete temporary uploads before parsing the result; all return paths
+	// below are then leak-free without duplicating cleanup logic.
+	await outcome.cleanup?.()
 	if (bytes.byteLength === 0) {
 		await bestEffortHealthUpdate(
 			() =>
@@ -787,6 +797,28 @@ async function buildSuccess(
 		return providerEnvelopeResponse(inbound, 502, message)
 	}
 	if (!isJsonObject(data)) {
+		// Say what actually arrived. A body that will not parse as a JSON object is
+		// the one failure the operator cannot diagnose from the message alone: an
+		// HTML error page, a top-level array, and raw binary all read identically as
+		// "invalid JSON". On a paid endpoint the request has already been charged by
+		// the time this runs, so the body is the only evidence of what was bought.
+		// Bounded and redacted, because this is an untrusted body.
+		log.warn("upstream response did not parse as a JSON object", {
+			channel: route.channel.id,
+			endpoint: outcome.target,
+			contentType: outcome.response.headers.get("content-type") ?? "(none)",
+			bytes: bytes.byteLength,
+			// `null` and `[…]` are valid JSON but not objects; naming the parsed shape
+			// separates those from a body that is not JSON at all.
+			parsed: data === undefined ? "unparseable" : Array.isArray(data) ? "array" : typeof data,
+			// A binary body decodes to replacement characters, which say nothing. The
+			// leading bytes identify it: an image relay that answers an image request
+			// with the picture itself rather than a JSON envelope is indistinguishable
+			// from a broken one without them.
+			leadingBytes: [...bytes.subarray(0, 12)].map((byte) => byte.toString(16).padStart(2, "0"))
+				.join(" "),
+			preview: boundText(redactText(text), MAX_LOGGED_UPSTREAM_CHARS),
+		})
 		await bestEffortHealthUpdate(
 			() =>
 				recordFailure(
@@ -938,7 +970,11 @@ export async function forwardInference(
 		// failed candidate multiplies the deadline and leaves additional uncancellable
 		// reads behind during a store outage.
 		candidates = await withRouteSelectionDeadline(
-			() => selectCandidates(inbound.endpoint, inbound.model!),
+			() =>
+				selectCandidates(inbound.endpoint, inbound.model!, {
+					imageOperation: inbound.imageOperation ??
+						(inbound.attachment ? "edits" : undefined),
+				}),
 			ROUTE_SELECTION_TIMEOUT_MS,
 			options.signal,
 		)
@@ -1044,18 +1080,18 @@ export async function forwardInference(
 			if (outcome.failure.retryAfterMs !== undefined) {
 				retryAfterValues.push(outcome.failure.retryAfterMs)
 			}
-			// Stop when the upstream may already be generating and the request cannot
-			// be safely replayed. A timeout or a 408 means it accepted the work; a
-			// second channel would bill a second generation for one client request,
-			// and on a timeout would also make the client wait the full budget twice.
-			// An idempotency key makes replay the provider's problem to deduplicate,
-			// so a keyed request still fails over.
-			if (outcome.mayHaveGenerated && !isReplaySafe(inbound)) {
+			// Stop when an image source may already have done billable work. A client
+			// idempotency key cannot make cross-provider failover safe: independent
+			// providers do not share their deduplication stores. Non-image requests
+			// only set this flag for the existing ambiguous timeout/408 cases.
+			if (
+				outcome.mayHaveGenerated &&
+				(inbound.endpoint === "openai.images" || !isReplaySafe(inbound))
+			) {
 				log.warn("stopping failover: upstream may have started a billable generation", {
 					channel: next.route.channel.id,
 					status: outcome.failure.status,
 					model: inbound.model,
-					hint: "send an Idempotency-Key to allow failover on this class of failure",
 				})
 				break
 			}
@@ -1129,6 +1165,12 @@ export async function forwardInference(
 		}
 		const served = await buildSuccess(inbound, next.route, outcome, hooks, options)
 		if (served instanceof Response) return served
+		// A 2xx image response with no image may still be charged. Do not try a
+		// second source and turn one user action into two paid generations.
+		if (inbound.endpoint === "openai.images") {
+			await notifyResult(hooks, served.base)
+			return served.response
+		}
 		// The upstream answered but produced nothing usable. Keep its envelope and
 		// try the next candidate; a healthy sibling ranked behind a retired relay
 		// should still serve the request.

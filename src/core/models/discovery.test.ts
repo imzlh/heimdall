@@ -4,6 +4,7 @@ import type { ChannelCapabilities, ProbedProtocol } from "../../types/capability
 import {
 	buildModelCatalog,
 	channelModels,
+	orderImageEditModelsForChat,
 	orderImageModelsForChat,
 	toAnthropicModelList,
 	toOpenAIModelList,
@@ -289,6 +290,82 @@ function sensenovaChannel(): { channel: Channel; caps: ChannelCapabilities } {
 Deno.test("declared image output puts a model in the image list", () => {
 	const catalog = catalogOf([sensenovaChannel()])
 	assertEquals(catalog.images, ["sensenova-u1-fast"])
+	// SenseNova exposes generation but not `images/edits`; image input on another
+	// chat model is not evidence that the generator can edit.
+	assertEquals(catalog.imageEdits, [])
+})
+
+Deno.test("edit models have their own same-origin ordering", () => {
+	const catalog = catalogOf([
+		openaiChannel("alpha", ["aaa-editor"], {
+			endpoints: { models: true, images: true, imageEdits: true },
+			modelModalities: { "aaa-editor": { output: ["image"] } },
+		}),
+		openaiChannel("beta", ["chatty", "zzz-editor"], {
+			endpoints: { models: true, chat: true, images: true, imageEdits: true },
+			modelModalities: {
+				chatty: { output: ["text"] },
+				"zzz-editor": { output: ["image"] },
+			},
+		}),
+	])
+	assertEquals(catalog.imageEdits, ["aaa-editor", "zzz-editor"])
+	assertEquals(orderImageEditModelsForChat(catalog, "chatty"), ["zzz-editor", "aaa-editor"])
+})
+
+Deno.test("a text model on an edit-capable channel is not offered as the editor", () => {
+	// The endpoint bit belongs to the channel, not the model. On a relay that
+	// publishes no modality data every listed model would otherwise qualify, and
+	// the editor is chosen as the first entry — so an alphabetically earlier chat
+	// model would spend the run's single paid edit on something that cannot edit.
+	const editor = channel({
+		id: "mixed-editor",
+		compat: {
+			openai: {
+				baseUrl: "https://edit.example",
+				models: ["aaa-chat-model", "gpt-image-2", "zzz-text"],
+			},
+		},
+	})
+	const catalog = buildModelCatalog(
+		[editor],
+		new Map([[
+			editor.id,
+			caps({
+				openai: probed({
+					endpoints: { models: true, images: false, imageEdits: true },
+					models: ["aaa-chat-model", "gpt-image-2", "zzz-text"],
+				}),
+			}),
+		]]),
+	)
+
+	assertEquals(catalog.imageEdits, ["gpt-image-2"])
+	assertEquals(catalog.imageEditsByChannel.get(editor.id), ["gpt-image-2"])
+})
+
+Deno.test("an edit-only channel contributes editors without becoming a generator", () => {
+	const editor = channel({
+		id: "edit-only",
+		compat: { openai: { baseUrl: "https://edit.example", models: ["image-editor"] } },
+	})
+	const catalog = buildModelCatalog(
+		[editor],
+		new Map([[
+			editor.id,
+			caps({
+				openai: probed({
+					endpoints: { models: true, images: false, imageEdits: true },
+					models: ["image-editor"],
+				}),
+			}),
+		]]),
+	)
+
+	assertEquals(catalog.images, [])
+	assertEquals(catalog.imageCandidates, [])
+	assertEquals(catalog.imageEdits, ["image-editor"])
+	assertEquals(catalog.imageEditsByChannel.get(editor.id), ["image-editor"])
 })
 
 Deno.test("declared text-only output excludes a model the channel advertises images for", () => {
@@ -302,14 +379,31 @@ Deno.test("declared text-only output excludes a model the channel advertises ima
 	assertEquals(catalog.images.includes("sensenova-6.7-flash-lite"), false)
 })
 
-Deno.test("absent modality data falls back to channel-level image capability", () => {
-	// The shape of every upstream that follows the OpenAI listing spec, which
-	// defines no modality fields at all. Absence must not read as a denial, or
-	// these channels would present an empty picker despite working.
-	const catalog = catalogOf([openaiChannel("plain", ["dall-e-3", "gpt-image-1"], {
+Deno.test("absent modality data admits known generator ids but not chat models", () => {
+	// OpenAI-compatible listings commonly omit modalities entirely. In that
+	// shape a confirmed images endpoint is not evidence that every listed model
+	// can draw: the mixed channel must retain the familiar generators without
+	// turning its chat model into one.
+	const catalog = catalogOf([openaiChannel("plain", [
+		"dall-e-3",
+		"gpt-image-1",
+		"gpt-5.6-sol",
+	], {
 		endpoints: { models: true, chat: true, images: true },
 	})])
 	assertEquals(catalog.images, ["dall-e-3", "gpt-image-1"])
+	assertEquals(catalog.imageCandidates, ["dall-e-3", "gpt-5.6-sol", "gpt-image-1"])
+	assertEquals(catalog.chat, ["gpt-5.6-sol"])
+})
+
+Deno.test("an explicit text modality outranks a generator-looking model id for chat", () => {
+	const catalog = catalogOf([openaiChannel("named-oddly", ["flux-chat"], {
+		endpoints: { models: true, chat: true, images: true },
+		modelModalities: { "flux-chat": { output: ["text"] } },
+	})])
+	assertEquals(catalog.chat, ["flux-chat"])
+	assertEquals(catalog.images, [])
+	assertEquals(catalog.imageCandidates, [])
 })
 
 Deno.test("modality data narrows the image list without overriding a missing endpoint", () => {
@@ -323,14 +417,16 @@ Deno.test("modality data narrows the image list without overriding a missing end
 	assertEquals(catalog.images, [])
 })
 
-Deno.test("partial modality data denies only the models it describes", () => {
+Deno.test("partial modality data keeps unknown custom ids explicit-pin only", () => {
 	// A listing that describes some entries and not others is the realistic
-	// middle case: the described text-only model goes, the silent one stays.
+	// middle case: the described text-only model is rejected outright, while the
+	// silent custom id remains routable only when an operator pins it.
 	const catalog = catalogOf([openaiChannel("mixed", ["described-text", "silent"], {
 		endpoints: { models: true, chat: true, images: true },
 		modelModalities: { "described-text": { output: ["text"] } },
 	})])
-	assertEquals(catalog.images, ["silent"])
+	assertEquals(catalog.images, [])
+	assertEquals(catalog.imageCandidates, ["silent"])
 })
 
 Deno.test("the chat catalog is unchanged by the presence of modality data", () => {
@@ -362,9 +458,9 @@ Deno.test("case and junk in modality values cannot throw or drop a capable model
 		},
 	})])
 	// Casing is presentation, so the capable model is kept. Junk and empty
-	// declarations said nothing usable, which is unknown, not denied — so they
-	// fall back to the channel's confirmed images endpoint.
-	assertEquals(catalog.images, ["empty", "junk", "shouty"])
+	// declarations said nothing usable and are not safe automatic choices.
+	assertEquals(catalog.images, ["shouty"])
+	assertEquals(catalog.imageCandidates, ["empty", "junk", "shouty"])
 })
 
 Deno.test("modality data on an unreachable channel still yields no image models", () => {

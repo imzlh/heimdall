@@ -3,6 +3,11 @@ import { createProxyApp, DEFAULT_RATE_LIMIT_PER_MIN } from "./proxy-routes.ts"
 import { setKvForTesting } from "../store/kv.ts"
 import { updateSettings } from "../store/settings.ts"
 import { resetRateLimits } from "../util/ratelimit.ts"
+import { upsertChannel } from "../store/channels.ts"
+import { setCapabilities } from "../store/capabilities.ts"
+import { drainHealthSinkForTesting } from "../proxy/forward.ts"
+import { drainStatsSinkForTesting } from "../proxy/stats-hooks.ts"
+import { getDailyStats } from "../store/stats.ts"
 
 async function freshProxyApp(
 	proxyApiKey = "sk-test",
@@ -17,6 +22,196 @@ async function freshProxyApp(
 		kv,
 	}
 }
+
+Deno.test({
+	name: "POST /v1/images/edits accepts OpenAI multipart without losing the image",
+	permissions: { env: true, read: true, write: true },
+	fn: async () => {
+		const { app, kv } = await freshProxyApp()
+		const originalFetch = globalThis.fetch
+		const seen: string[] = []
+		try {
+			await upsertChannel({
+				id: "multipart-editor",
+				name: "paid editor",
+				enabled: true,
+				priority: 1,
+				apiKey: "sk-upstream",
+				compat: {
+					openai: { baseUrl: "https://paid-editor.example/v1", models: ["provider-image"] },
+				},
+				modelMap: { "public-image": "provider-image" },
+				createdAt: "",
+				updatedAt: "",
+			})
+			await setCapabilities("multipart-editor", {
+				probedAt: Date.now(),
+				openai: {
+					reachable: true,
+					endpoints: { images: true, imageEdits: true },
+					models: ["provider-image"],
+				},
+			})
+			globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+				seen.push(String(input instanceof Request ? input.url : input))
+				const headers = new Headers(init?.headers)
+				assertEquals(headers.has("content-type"), false)
+				const form = init?.body as FormData
+				assertEquals(form.get("model"), "provider-image")
+				assertEquals(form.get("prompt"), "make it blue")
+				const image = form.get("image") as File
+				assertEquals(image.name, "source.png")
+				assertEquals(image.type, "image/png")
+				assertEquals([...new Uint8Array(await image.arrayBuffer())], [137, 80, 78, 71])
+				return Response.json({ data: [{ b64_json: "AA==" }] })
+			}) as typeof fetch
+
+			const form = new FormData()
+			form.set("model", "public-image")
+			form.set("prompt", "make it blue")
+			form.set(
+				"image",
+				new File([new Uint8Array([137, 80, 78, 71])], "source.png", {
+					type: "image/png",
+				}),
+			)
+			const before = (await getDailyStats()).counters
+			const response = await app.request("/v1/images/edits", {
+				method: "POST",
+				headers: { "x-api-key": "sk-test" },
+				body: form,
+			})
+
+			assertEquals(response.status, 200)
+			assertEquals(await response.json(), { data: [{ b64_json: "AA==" }] })
+			assertEquals(seen, ["https://paid-editor.example/v1/images/edits"])
+			// The data plane intentionally records stats off the response path. Wait
+			// until this request's two producers have both reached the test sink before
+			// closing its in-memory KV.
+			let counters = (await getDailyStats()).counters
+			for (
+				let i = 0;
+				i < 100 &&
+				(counters.requests - before.requests !== 1 || counters.successes - before.successes !== 1);
+				i++
+			) {
+				await new Promise((resolve) => setTimeout(resolve, 5))
+				await drainStatsSinkForTesting()
+				counters = (await getDailyStats()).counters
+			}
+			assertEquals(counters.requests - before.requests, 1)
+			assertEquals(counters.successes - before.successes, 1)
+		} finally {
+			globalThis.fetch = originalFetch
+			await drainHealthSinkForTesting()
+			await drainStatsSinkForTesting()
+			kv.close()
+		}
+	},
+})
+
+Deno.test({
+	name: "malformed image-edit multipart is rejected before any paid upstream",
+	permissions: { env: true, read: true, write: true },
+	fn: async () => {
+		const { app, kv } = await freshProxyApp()
+		const originalFetch = globalThis.fetch
+		let fetched = false
+		globalThis.fetch = (() => {
+			fetched = true
+			return Promise.resolve(Response.json({ data: [] }))
+		}) as typeof fetch
+		try {
+			const response = await app.request("/v1/images/edits", {
+				method: "POST",
+				headers: {
+					"content-type": "multipart/form-data; boundary=broken",
+					"x-api-key": "sk-test",
+				},
+				body: "not a multipart body",
+			})
+			assertEquals(response.status, 400)
+			assertEquals(fetched, false)
+		} finally {
+			globalThis.fetch = originalFetch
+			kv.close()
+		}
+	},
+})
+
+Deno.test({
+	name: "non-multipart image edits are rejected before any paid upstream",
+	permissions: { env: true, read: true, write: true },
+	fn: async () => {
+		const { app, kv } = await freshProxyApp()
+		const originalFetch = globalThis.fetch
+		let fetched = false
+		globalThis.fetch = (() => {
+			fetched = true
+			return Promise.resolve(Response.json({ data: [] }))
+		}) as typeof fetch
+		try {
+			const response = await app.request("/v1/images/edits", {
+				method: "POST",
+				headers: {
+					"content-type": "application/json",
+					"x-api-key": "sk-test",
+				},
+				body: JSON.stringify({
+					model: "public-image",
+					prompt: "make it blue",
+					image: "data:image/png;base64,iVBORw0KGgo=",
+				}),
+			})
+			assertEquals(response.status, 400)
+			assertEquals(await response.json(), {
+				error: {
+					message: "image edits require multipart/form-data",
+					type: "invalid_request_error",
+				},
+			})
+			assertEquals(fetched, false)
+		} finally {
+			globalThis.fetch = originalFetch
+			kv.close()
+		}
+	},
+})
+
+Deno.test({
+	name: "incomplete image-edit multipart is rejected before any paid upstream",
+	permissions: { env: true, read: true, write: true },
+	fn: async () => {
+		const { app, kv } = await freshProxyApp()
+		const originalFetch = globalThis.fetch
+		let fetched = false
+		globalThis.fetch = (() => {
+			fetched = true
+			return Promise.resolve(Response.json({ data: [] }))
+		}) as typeof fetch
+		try {
+			const noImage = new FormData()
+			noImage.set("model", "public-image")
+			noImage.set("prompt", "make it blue")
+			const noPrompt = new FormData()
+			noPrompt.set("model", "public-image")
+			noPrompt.set("image", new File([new Uint8Array([137, 80, 78, 71])], "source.png"))
+
+			for (const form of [noImage, noPrompt]) {
+				const response = await app.request("/v1/images/edits", {
+					method: "POST",
+					headers: { "x-api-key": "sk-test" },
+					body: form,
+				})
+				assertEquals(response.status, 400)
+			}
+			assertEquals(fetched, false)
+		} finally {
+			globalThis.fetch = originalFetch
+			kv.close()
+		}
+	},
+})
 
 Deno.test({
 	name: "/v1/chat/message: rejects missing proxy key",

@@ -184,6 +184,94 @@ Deno.test({
 })
 
 Deno.test({
+	name:
+		"Responses-only routing uploads images on the selected channel and fails over before inference",
+	permissions: { env: true, read: true, write: true },
+	fn: async () => {
+		const kv = await Deno.openKv(":memory:")
+		setKvForTesting(kv)
+		const model = "responses-vision-model"
+		const unavailable = makeChannel("responses-upload-down", model, "openai", 100)
+		const working = makeChannel("responses-upload-ok", model, "openai", 10)
+		await seedEndpoint(kv, unavailable, "openai.responses")
+		await seedEndpoint(kv, working, "openai.responses")
+
+		const image = btoa(String.fromCharCode(137, 80, 78, 71))
+		const request = parseInbound({
+			method: "POST",
+			path: "/v1/chat/completions",
+			headers: new Headers({ "content-type": "application/json" }),
+			bodyBytes: encoder.encode(JSON.stringify({
+				model,
+				messages: [{
+					role: "user",
+					content: [
+						{ type: "text", text: "inspect it" },
+						{ type: "image_url", image_url: { url: `data:image/png;base64,${image}` } },
+					],
+				}],
+			})),
+		})
+		assertExists(request)
+
+		const calls: string[] = []
+		const originalFetch = globalThis.fetch
+		globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+			const url = new URL(String(input))
+			const method = init?.method ?? "GET"
+			calls.push(`${method} ${url.host}${url.pathname}`)
+			if (url.host === "responses-upload-down.invalid") {
+				assertEquals(url.pathname, "/v1/files")
+				return Response.json({ error: { message: "file service unavailable" } }, { status: 503 })
+			}
+			if (method === "POST" && url.pathname === "/v1/files") {
+				const form = init?.body as FormData
+				assertEquals(form.get("purpose"), "vision")
+				const file = form.get("file") as File
+				assertEquals([...new Uint8Array(await file.arrayBuffer())], [137, 80, 78, 71])
+				return Response.json({ id: "file_route_test" })
+			}
+			if (method === "POST" && url.pathname === "/v1/responses") {
+				const body = JSON.parse(new TextDecoder().decode(init?.body as ArrayBuffer))
+				const serialized = JSON.stringify(body)
+				assertEquals(serialized.includes("data:image"), false)
+				assertEquals(body.input[0].content[1], {
+					type: "input_image",
+					file_id: "file_route_test",
+				})
+				return Response.json({
+					id: "resp_route_test",
+					model,
+					output: [{
+						type: "message",
+						content: [{ type: "output_text", text: "I can see it" }],
+					}],
+				})
+			}
+			if (method === "DELETE" && url.pathname === "/v1/files/file_route_test") {
+				return Response.json({ id: "file_route_test", deleted: true })
+			}
+			throw new Error(`unexpected request: ${method} ${url.href}`)
+		}) as typeof fetch
+		try {
+			const response = await forwardInference(request)
+			assertEquals(response.status, 200)
+			const body = await response.json()
+			assertEquals(body.choices[0].message.content, "I can see it")
+			assertEquals(calls, [
+				"POST responses-upload-down.invalid/v1/files",
+				"POST responses-upload-ok.invalid/v1/files",
+				"POST responses-upload-ok.invalid/v1/responses",
+				"DELETE responses-upload-ok.invalid/v1/files/file_route_test",
+			])
+		} finally {
+			globalThis.fetch = originalFetch
+			kv.close()
+		}
+	},
+})
+
+Deno.test({
 	name: "a 200 carrying no completion is still a 502 when it is the only channel",
 	permissions: { env: true, read: true, write: true },
 	fn: async () => {

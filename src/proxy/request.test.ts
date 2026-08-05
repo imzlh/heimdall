@@ -1,5 +1,5 @@
 import { assertEquals } from "@std/assert"
-import { parseEndpoint, parseInbound } from "./request.ts"
+import { decodeMultipartBody, parseEndpoint, parseInbound } from "./request.ts"
 
 const ANTHROPIC = new Headers({ "anthropic-version": "2023-06-01" })
 const OPENAI = new Headers({ authorization: "Bearer sk-test" })
@@ -38,6 +38,7 @@ Deno.test("parseEndpoint leaves non-catalog endpoints unaffected by protocol hea
 		assertEquals(parseEndpoint("/v1/responses", headers), "openai.responses")
 		assertEquals(parseEndpoint("/v1/embeddings", headers), "openai.embeddings")
 		assertEquals(parseEndpoint("/v1/images/generations", headers), "openai.images")
+		assertEquals(parseEndpoint("/v1/images/edits", headers), "openai.images")
 		assertEquals(parseEndpoint("/v1/messages", headers), "anthropic.messages")
 		assertEquals(parseEndpoint("/v1/nonsense", headers), null)
 	}
@@ -59,4 +60,86 @@ Deno.test("parseInbound carries the client protocol into the endpoint", () => {
 		bodyBytes: null,
 	})
 	assertEquals(openai?.endpoint, "openai.models")
+})
+
+Deno.test("parseInbound records which image operation the caller asked for", () => {
+	const json = new Headers({ "content-type": "application/json" })
+	const edit = parseInbound({
+		method: "POST",
+		path: "/v1/images/edits",
+		search: "",
+		headers: json,
+		bodyBytes: new TextEncoder().encode(
+			JSON.stringify({
+				model: "gpt-image-1",
+				prompt: "make it blue",
+				image: "data:image/png;base64,AA==",
+			}),
+		),
+	})
+	const generate = parseInbound({
+		method: "POST",
+		path: "/v1/images/generations",
+		search: "",
+		headers: json,
+		bodyBytes: new TextEncoder().encode(JSON.stringify({ model: "gpt-image-1", prompt: "a cat" })),
+	})
+
+	// Both share one EndpointKind, because they share capability, routing and
+	// stats. The operation is recorded separately so rebuilding the upstream path
+	// does not have to guess: inferring it from the server-set attachment turned
+	// an external client's edit into a generation, which answers "edit this" with
+	// an unrelated new picture and no error.
+	assertEquals(edit?.endpoint, "openai.images")
+	assertEquals(generate?.endpoint, "openai.images")
+	assertEquals(edit?.imageOperation, "edits")
+	assertEquals(generate?.imageOperation, "generations")
+
+	// Not set for anything that is not an image request.
+	const chat = parseInbound({
+		method: "POST",
+		path: "/v1/chat/completions",
+		search: "",
+		headers: json,
+		bodyBytes: new TextEncoder().encode(JSON.stringify({ model: "m", messages: [] })),
+	})
+	assertEquals(chat?.imageOperation, undefined)
+})
+
+Deno.test("multipart image edits retain scalar and binary parts", async () => {
+	const form = new FormData()
+	form.set("model", "gpt-image-1")
+	form.set("prompt", "make it blue")
+	form.append(
+		"image[]",
+		new File([new Uint8Array([137, 80, 78, 71])], "source.png", {
+			type: "image/png",
+		}),
+	)
+	const encoded = new Request("https://gateway.test/v1/images/edits", {
+		method: "POST",
+		body: form,
+	})
+	const bodyBytes = new Uint8Array(await encoded.arrayBuffer())
+	const multipart = await decodeMultipartBody(bodyBytes, encoded.headers.get("content-type")!)
+	const inbound = parseInbound({
+		method: "POST",
+		path: "/v1/images/edits",
+		headers: encoded.headers,
+		bodyBytes,
+		multipart,
+	})
+
+	assertEquals(inbound?.model, "gpt-image-1")
+	assertEquals(inbound?.imageOperation, "edits")
+	assertEquals(inbound?.multipart?.fields, [
+		{ name: "model", value: "gpt-image-1" },
+		{ name: "prompt", value: "make it blue" },
+	])
+	assertEquals(inbound?.multipart?.files[0], {
+		field: "image[]",
+		name: "source.png",
+		mime: "image/png",
+		bytes: new Uint8Array([137, 80, 78, 71]),
+	})
 })

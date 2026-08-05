@@ -118,6 +118,23 @@ Deno.test("ACCEPT: openai with /v1/models", () => {
 	assertEquals(validateChannel(ch, c).ok, true)
 })
 
+Deno.test("ACCEPT: edit-only openai source is a routable inference source", () => {
+	const ch = channel({
+		compat: { openai: { baseUrl: "https://x", models: ["image-editor"] } },
+	})
+	const c = caps({
+		openai: probed({
+			endpoints: { models: true, images: false, imageEdits: true },
+			models: ["image-editor"],
+		}),
+	})
+
+	assertEquals(validateChannel(ch, c).ok, true)
+	assertEquals(protocolSupportsEndpoint(ch, "openai", "images", c), false)
+	assertEquals(protocolSupportsEndpoint(ch, "openai", "imageEdits", c), true)
+	assertEquals(resolveRoute(ch, "openai.images", "image-editor", c)?.channel.id, ch.id)
+})
+
 Deno.test("REJECT: healthy control-plane URL cannot invent a missing inference endpoint", () => {
 	const ch = channel({
 		compat: { openai: { baseUrl: "https://x", models: ["m1"] } },

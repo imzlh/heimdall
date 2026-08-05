@@ -43,7 +43,6 @@ async function withChatStore(fn: (app: ReturnType<typeof createChatApi>) => Prom
 async function modelsRouteBody(): Promise<{
 	object: string
 	data: Array<{ id: string; object: string; created: number; owned_by: string }>
-	imageModels: string[]
 }> {
 	const { closeKv, setKvForTesting } = await import("../store/kv.ts")
 	const { upsertChannel } = await import("../store/channels.ts")
@@ -69,6 +68,7 @@ async function modelsRouteBody(): Promise<{
 				reachable: true,
 				endpoints: { models: true, chat: true, images: true },
 				models: ["dall-e-3"],
+				modelModalities: { "dall-e-3": { output: ["image"] } },
 			},
 		})
 		await upsertChannel(channel("text", "https://text.example"))
@@ -133,20 +133,15 @@ Deno.test({
 			invalidateModelCatalog()
 			const res = await createChatApi().request("/models")
 			assertEquals(res.status, 200)
-			const body = await res.json() as {
-				data: Array<{ id: string }>
-				imageModels: string[]
-			}
+			const body = await res.json() as { data: Array<{ id: string }> }
 			// A dedicated generator answers "model is not found" for a completion, so
 			// offering it as a chat model is an offer that cannot be taken. The model
 			// the upstream said nothing about stays available: absence of modality
 			// data is not a denial.
 			assertEquals(body.data.map((entry) => entry.id), ["chatty", "undeclared"])
-			// `painter` is selectable for what it can actually do. `undeclared`
-			// appears in both lists, which is the honest answer when the upstream
-			// described neither capability: the channel exposes image generation, so
-			// the model defers to that rather than being ruled out by silence.
-			assertEquals(body.imageModels, ["painter", "undeclared"])
+			// Image execution is configured in the admin settings, never offered as a
+			// second model picker on the chat page.
+			assertEquals(Object.hasOwn(body, "imageModels"), false)
 		} finally {
 			invalidateModelCatalog()
 			closeKv()
@@ -210,28 +205,25 @@ Deno.test({
 		// consumer that has not been updated in step.
 		assertEquals(body.object, "list")
 		assertEquals(body.data, [
-			{ id: "dall-e-3", object: "model", created: 0, owned_by: "heimdall" },
 			{ id: "gpt-4o", object: "model", created: 0, owned_by: "heimdall" },
 		])
 	},
 })
 
 Deno.test({
-	name: "chat models route excludes unreachable channels and marks image capability",
+	name: "chat models route excludes unreachable and image-only models",
 	permissions: { env: true, read: true, write: true },
 	fn: async () => {
 		const body = await modelsRouteBody()
 		// The unreachable channel's model is absent: routing refuses it, so
 		// advertising it would promise an entry that answers 503.
-		assertEquals(body.data.map((entry) => entry.id), ["dall-e-3", "gpt-4o"])
-		// Only the channel advertising an images endpoint contributes here, so a
-		// text-only model cannot be selected as the image model.
-		assertEquals(body.imageModels, ["dall-e-3"])
+		assertEquals(body.data.map((entry) => entry.id), ["gpt-4o"])
+		assertEquals(Object.hasOwn(body, "imageModels"), false)
 	},
 })
 
 Deno.test({
-	name: "chat models route reports an empty image list rather than chat models",
+	name: "chat models route never exposes an image-model side channel",
 	permissions: { env: true, read: true, write: true },
 	fn: async () => {
 		const { closeKv, setKvForTesting } = await import("../store/kv.ts")
@@ -258,9 +250,7 @@ Deno.test({
 			invalidateModelCatalog()
 			const body = await (await createChatApi().request("/models")).json()
 			assertEquals(body.data.map((entry: { id: string }) => entry.id), ["gpt-4o"])
-			// Empty and still present: the picker must say so plainly instead of
-			// silently offering a chat model that cannot generate an image.
-			assertEquals(body.imageModels, [])
+			assertEquals(Object.hasOwn(body, "imageModels"), false)
 		} finally {
 			invalidateModelCatalog()
 			closeKv()
@@ -274,6 +264,14 @@ Deno.test({
 	fn: () =>
 		withChatStore(async (app) => {
 			assertEquals((await app.request("/conversations", { method: "POST", body: "{" })).status, 400)
+			assertEquals(
+				(await app.request("/conversations", {
+					method: "POST",
+					headers: { "content-type": "application/json" },
+					body: JSON.stringify({ reasoningEffort: "extreme" }),
+				})).status,
+				400,
+			)
 			assertEquals(
 				(await app.request("/conversations", { method: "POST", body: "null" })).status,
 				400,
@@ -299,6 +297,37 @@ Deno.test({
 				})).status,
 				400,
 			)
+		}),
+})
+
+Deno.test({
+	name: "chat API ignores legacy direct-image fields on create and update",
+	permissions: { env: true, ffi: true, read: true, write: true },
+	fn: () =>
+		withChatStore(async (app) => {
+			const createdResponse = await app.request("/conversations", {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({
+					model: "chat-model",
+					mode: "image",
+					imageModel: "client-selected-image-model",
+				}),
+			})
+			assertEquals(createdResponse.status, 201)
+			const created = (await createdResponse.json()).conversation
+			assertEquals(created.mode, "text")
+			assertEquals(created.imageModel, "")
+
+			const updatedResponse = await app.request(`/conversations/${created.id}`, {
+				method: "PUT",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ mode: "image", imageModel: "another-image-model" }),
+			})
+			assertEquals(updatedResponse.status, 200)
+			const updated = (await updatedResponse.json()).conversation
+			assertEquals(updated.mode, "text")
+			assertEquals(updated.imageModel, "")
 		}),
 })
 

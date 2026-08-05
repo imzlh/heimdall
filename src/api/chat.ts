@@ -47,9 +47,8 @@ const INLINE_IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/webp", "im
  * downstream when it is believed:
  *
  *  - the orchestrator admits an attachment on the strength of its `image/` mime
- *    prefix alone and base64-inlines it into the provider request, so a file
- *    that is not an image is paid for in tokens and can make the provider
- *    reject the entire turn;
+ *    prefix alone and offers it to the provider as an image URL, so a file that
+ *    is not an image can make the provider reject the entire turn;
  *  - anything at all, under any extension, accumulates in the asset directory,
  *    which the product then has no way to serve or send.
  *
@@ -221,20 +220,20 @@ function conversationBody(value: unknown): {
 	title?: string
 	model?: string
 	systemPrompt?: string
-	mode?: "text" | "image"
-	imageModel?: string
+	reasoningEffort?: "low" | "medium" | "high"
 } {
 	const body = objectBody(value)
-	const mode = body.mode
-	if (mode !== undefined && mode !== "text" && mode !== "image") {
-		throw new ChatRequestError("mode must be 'text' or 'image'")
+	const reasoningEffort = optionalString(body, "reasoningEffort", 16)
+	if (reasoningEffort !== undefined && !["low", "medium", "high"].includes(reasoningEffort)) {
+		throw new ChatRequestError("reasoningEffort must be low, medium, or high")
 	}
 	return {
 		title: optionalString(body, "title", 200),
 		model: optionalString(body, "model", 512),
 		systemPrompt: optionalString(body, "systemPrompt", 64 * 1024),
-		mode,
-		imageModel: optionalString(body, "imageModel", 512),
+		reasoningEffort: reasoningEffort as "low" | "medium" | "high" | undefined,
+		// Legacy mode/imageModel fields are intentionally ignored. Conversation
+		// turns are always text-model turns; image generation is a server tool.
 	}
 }
 
@@ -346,13 +345,13 @@ export function createChatApi(): Hono {
 	})
 
 	app.get("/models", async (c) => {
-		const { chat, images } = await getModelCatalog()
+		const { chat } = await getModelCatalog()
 		// `data` carries the models this page can hold a conversation with, which is
 		// a narrower question than `/v1/models` answers: a dedicated image generator
 		// is addressable by an API client but cannot be chatted with, and offering
-		// it here is an offer that cannot be taken. `imageModels` is additive so the
-		// listing shape every reader already parses is unchanged.
-		return c.json({ ...toOpenAIModelList(chat), imageModels: images })
+		// it here is an offer that cannot be taken. Image execution is configured
+		// globally in the admin settings and is never exposed as a chat selection.
+		return c.json(toOpenAIModelList(chat))
 	})
 
 	app.get("/conversations", (c) =>
@@ -365,7 +364,7 @@ export function createChatApi(): Hono {
 
 	app.post("/conversations", async (c) => {
 		const body = conversationBody(await readJson(c.req.raw))
-		const conversation = createChatConversation(body)
+		const conversation = createChatConversation({ ...body, mode: "text", imageModel: "" })
 		return c.json({ conversation: getChatConversationDetail(conversation.id) }, 201)
 	})
 
@@ -382,7 +381,11 @@ export function createChatApi(): Hono {
 
 	app.put("/conversations/:id", async (c) => {
 		const body = conversationBody(await readJson(c.req.raw))
-		const conversation = updateChatConversation(c.req.param("id"), body)
+		const conversation = updateChatConversation(c.req.param("id"), {
+			...body,
+			mode: "text",
+			imageModel: "",
+		})
 		if (!conversation) {
 			return c.json({ error: { message: "conversation not found", type: "not_found" } }, 404)
 		}

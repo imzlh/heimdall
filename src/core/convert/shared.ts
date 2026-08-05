@@ -13,20 +13,33 @@ export const DEFAULT_MAX_TOKENS = 4096
 
 /**
  * Generic sampling / control request fields that carry the same meaning in
- * both wire protocols (or are harmlessly ignored by upstreams that don't
- * recognize them). The non-streaming converters rebuild the request object
+ * both wire protocols. The non-streaming converters rebuild the request object
  * field-by-field, so anything not explicitly transformed (system, messages,
  * tools, max_tokens, temperature, top_p, stop/stop_sequences, …) would be
- * silently dropped. Copying this allowlist verbatim keeps cross-protocol
- * routing from discarding structured-output and reproducibility controls such
- * as `response_format` and `seed`.
+ * silently dropped. Copying this allowlist keeps cross-protocol routing from
+ * discarding structured-output and reproducibility controls.
  *
  * Fields with protocol-specific transforms (max_tokens/max_completion_tokens,
  * stop/stop_sequences, temperature, top_p, top_k, tools, tool_choice, stream,
  * model, messages, system) are intentionally NOT listed — they are handled by
  * the converters and must not be blindly forwarded.
  */
-export const PASSTHROUGH_REQUEST_FIELDS = [
+const SHARED_REQUEST_FIELDS = [
+	"metadata",
+	"service_tier",
+] as const
+
+/**
+ * Fields an OpenAI-shaped upstream accepts but an Anthropic one rejects.
+ *
+ * Anthropic's Messages API refuses unknown top-level fields outright, so these
+ * may only be forwarded when the target speaks OpenAI. Copying them onto an
+ * Anthropic body turned a valid OpenAI request into a hard 400 that depended on
+ * which upstream happened to win selection — the same request succeeded or
+ * failed according to routing, which is the least debuggable shape a failure
+ * can take.
+ */
+const OPENAI_ONLY_REQUEST_FIELDS = [
 	"seed",
 	"presence_penalty",
 	"frequency_penalty",
@@ -35,10 +48,15 @@ export const PASSTHROUGH_REQUEST_FIELDS = [
 	"top_logprobs",
 	"logit_bias",
 	"user",
-	"metadata",
 	"reasoning_effort",
-	"service_tier",
 	"parallel_tool_calls",
+	"response_format",
+] as const
+
+/** Every field either direction may forward. Exported for tests. */
+export const PASSTHROUGH_REQUEST_FIELDS = [
+	...SHARED_REQUEST_FIELDS,
+	...OPENAI_ONLY_REQUEST_FIELDS,
 ] as const
 
 /**
@@ -48,10 +66,75 @@ export const PASSTHROUGH_REQUEST_FIELDS = [
 export function copyPassthroughFields(
 	src: Record<string, unknown>,
 	dst: Record<string, unknown>,
+	target: "openai" | "anthropic" = "openai",
 ): void {
-	for (const key of PASSTHROUGH_REQUEST_FIELDS) {
+	const fields = target === "openai" ? PASSTHROUGH_REQUEST_FIELDS : SHARED_REQUEST_FIELDS
+	for (const key of fields) {
 		if (src[key] !== undefined && dst[key] === undefined) dst[key] = src[key]
 	}
+}
+
+/**
+ * Token budgets for `reasoning_effort` when converting to Anthropic.
+ *
+ * Anthropic asks for an explicit thinking budget where OpenAI takes a coarse
+ * label, so the label has to be given a number. These are proportions of a
+ * typical extended-thinking budget rather than provider-published equivalents;
+ * the point is that a client asking for more thinking gets more, and that the
+ * request survives conversion at all instead of being dropped or rejected.
+ */
+const THINKING_BUDGET_TOKENS: Record<string, number> = {
+	low: 1024,
+	medium: 4096,
+	high: 16384,
+}
+
+/**
+ * Translate a reasoning request between protocols.
+ *
+ * Each protocol expresses the same intent in a shape the other rejects:
+ * OpenAI's `reasoning_effort` label is an unknown top-level field to Anthropic,
+ * and Anthropic's `thinking` object is meaningless to OpenAI. Forwarding either
+ * verbatim was the bug — one produced a 400, the other was dropped so silently
+ * that a client could not tell "the model chose not to think" from "the gateway
+ * discarded my request".
+ */
+export function convertReasoningRequest(
+	src: Record<string, unknown>,
+	dst: Record<string, unknown>,
+	target: "openai" | "anthropic",
+): void {
+	if (target === "anthropic") {
+		if (dst.thinking !== undefined) return
+		const effort = src.reasoning_effort
+		if (typeof effort !== "string") return
+		const budget = THINKING_BUDGET_TOKENS[effort]
+		// "none"/"minimal" and anything unrecognized mean "do not think", which is
+		// Anthropic's default — so send nothing rather than an invented budget.
+		if (budget === undefined) return
+		// Anthropic requires max_tokens to exceed the thinking budget, so a small
+		// declared ceiling has to cap the budget rather than overrun it.
+		const ceiling = typeof dst.max_tokens === "number" ? dst.max_tokens : undefined
+		const bounded = ceiling !== undefined ? Math.min(budget, Math.max(1, ceiling - 1)) : budget
+		dst.thinking = { type: "enabled", budget_tokens: bounded }
+		return
+	}
+	if (dst.reasoning_effort !== undefined) return
+	const thinking = src.thinking
+	if (!thinking || typeof thinking !== "object") return
+	const record = thinking as { type?: unknown; budget_tokens?: unknown }
+	if (record.type !== "enabled") return
+	const budget = typeof record.budget_tokens === "number" ? record.budget_tokens : undefined
+	if (budget === undefined) {
+		dst.reasoning_effort = "medium"
+		return
+	}
+	// Mapped back through the same thresholds so a round trip is stable.
+	dst.reasoning_effort = budget >= THINKING_BUDGET_TOKENS.high
+		? "high"
+		: budget >= THINKING_BUDGET_TOKENS.medium
+		? "medium"
+		: "low"
 }
 
 export function genId(prefix: string): string {

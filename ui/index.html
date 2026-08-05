@@ -1,1153 +1,1203 @@
 <!DOCTYPE html>
 <html lang="zh-CN">
+	<head>
+		<meta charset="UTF-8">
+		<meta name="viewport" content="width=device-width, initial-scale=1.0">
+		<title>Heimdall</title>
+		<link rel="stylesheet" href="/ui/style.css?v=20260804-8">
+		<link rel="stylesheet" href="/ui/refresh.css?v=20260804-8">
+		<script src="/ui/theme.js"></script>
 
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Heimdall</title>
-    <link rel="stylesheet" href="/ui/style.css">
-    <link rel="stylesheet" href="/ui/refresh.css">
-    <script src="/ui/theme.js"></script>
+		<script defer src="https://cdn.jsdelivr.net/npm/lucide@0.468.0/dist/umd/lucide.min.js"></script>
+		<script defer src="https://cdn.jsdelivr.net/npm/alpinejs@3/dist/cdn.min.js"></script>
+		<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.min.js"></script>
+		<script src="/ui/utils.js?v=20260804-8"></script>
+		<script src="/ui/app.js?v=20260804-8"></script>
+	</head>
 
-    <script defer src="https://cdn.jsdelivr.net/npm/lucide@0.468.0/dist/umd/lucide.min.js"></script>
-    <script defer src="https://cdn.jsdelivr.net/npm/alpinejs@3/dist/cdn.min.js"></script>
-    <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.min.js"></script>
-    <script src="/ui/utils.js"></script>
-    <script src="/ui/app.js"></script>
-</head>
+	<body x-data="app()" x-init="init()">
+		<nav class="nav" aria-label="主导航">
+			<span class="nav-brand">Heimdall</span>
+			<div class="nav-links">
+				<template x-for="p in pages" :key="p.id">
+					<button type="button" class="nav-btn" :class="{ active: page === p.id }"
+						@click="setPage(p.id)"
+						:title="p.label" :aria-current="page === p.id ? 'page' : 'false'">
+						<i :data-lucide="p.icon" aria-hidden="true"></i>
+						<span x-text="p.label"></span>
+					</button>
+				</template>
+				<a href="/ui/chat.html" class="nav-btn chat-link" title="对话">
+					<i data-lucide="message-square" aria-hidden="true"></i>
+					<span>对话</span>
+				</a>
+			</div>
+			<div class="theme-switch" role="group" aria-label="外观主题">
+				<button type="button" class="theme-option" :class="{ active: theme === 'light' }"
+					:aria-pressed="theme === 'light'" @click="setTheme('light')" title="亮色主题">
+					<i data-lucide="sun" aria-hidden="true"></i>
+					<span>亮色</span>
+				</button>
+				<button type="button" class="theme-option" :class="{ active: theme === 'dark' }"
+					:aria-pressed="theme === 'dark'" @click="setTheme('dark')" title="暗色主题">
+					<i data-lucide="moon" aria-hidden="true"></i>
+					<span>暗色</span>
+				</button>
+			</div>
+		</nav>
 
-<body x-data="app()" x-init="init()">
-    <nav class="nav" aria-label="主导航">
-        <span class="nav-brand">Heimdall</span>
-        <div class="nav-links">
-            <template x-for="p in pages" :key="p.id">
-                <button type="button" class="nav-btn" :class="{ active: page === p.id }" @click="setPage(p.id)"
-					:title="p.label" :aria-current="page === p.id ? 'page' : 'false'">
-                    <i :data-lucide="p.icon" aria-hidden="true"></i>
-                    <span x-text="p.label"></span>
-                </button>
-            </template>
-            <a href="/ui/chat.html" class="nav-btn chat-link" title="对话">
-                <i data-lucide="message-square" aria-hidden="true"></i>
-                <span>对话</span>
-            </a>
-        </div>
-        <div class="theme-switch" role="group" aria-label="外观主题">
-            <button type="button" class="theme-option" :class="{ active: theme === 'light' }"
-                :aria-pressed="theme === 'light'" @click="setTheme('light')" title="亮色主题">
-                <i data-lucide="sun" aria-hidden="true"></i>
-                <span>亮色</span>
-            </button>
-            <button type="button" class="theme-option" :class="{ active: theme === 'dark' }"
-                :aria-pressed="theme === 'dark'" @click="setTheme('dark')" title="暗色主题">
-                <i data-lucide="moon" aria-hidden="true"></i>
-                <span>暗色</span>
-            </button>
-        </div>
-    </nav>
-
-    <main class="main">
-        <!--
-            Failed reads. Whatever those sections still render is the previous
-            successful response, so this is the difference between a stale
-            dashboard and a stale dashboard the operator can tell is stale.
-        -->
-        <div class="load-errors" x-show="loadErrorList.length > 0" role="alert" aria-live="polite">
-            <template x-for="failure in loadErrorList" :key="`load-error-${failure.key}`">
-                <div class="load-error">
-                    <i data-lucide="alert-triangle" aria-hidden="true"></i>
-                    <div class="load-error-body">
-                        <strong x-text="failure.message"></strong>
-                        <span class="load-error-note">当前页面显示的是上次成功获取的数据，可能已不是最新状态。</span>
-                    </div>
-                    <button type="button" class="btn outline" x-show="failure.retryable"
-                        @click="retry(failure.key)" :aria-label="`重试${failure.action ?? ''}`">
+		<main class="main">
+			<!--
+			    Failed reads. Whatever those sections still render is the previous
+			    successful response, so this is the difference between a stale
+			    dashboard and a stale dashboard the operator can tell is stale.
+			-->
+			<div class="load-errors" x-show="loadErrorList.length > 0" role="alert" aria-live="polite">
+				<template x-for="failure in loadErrorList" :key="`load-error-${failure.key}`">
+					<div class="load-error">
+						<i data-lucide="alert-triangle" aria-hidden="true"></i>
+						<div class="load-error-body">
+							<strong x-text="failure.message"></strong>
+							<span
+								class="load-error-note">当前页面显示的是上次成功获取的数据，可能已不是最新状态。</span>
+						</div>
+						<button type="button" class="btn outline" x-show="failure.retryable"
+							@click="retry(failure.key)" :aria-label="`重试${failure.action ?? ''}`">
                         <i data-lucide="rotate-cw" aria-hidden="true"></i>
                         重试
                     </button>
-                </div>
-            </template>
-        </div>
+					</div>
+				</template>
+			</div>
 
-        <!-- ── Dashboard ── -->
-        <div x-show="page === 'dashboard'" role="region" aria-labelledby="dashboard-title">
-            <h2 id="dashboard-title">渠道总览</h2>
-            <div class="overview-meta" x-show="stats">
-                <span class="overview-chip warn" x-show="hasLoadError('stats')">
-                    <i data-lucide="alert-triangle" aria-hidden="true"></i>
-                    <span>数据可能已过期</span>
-                </span>
-                <span class="overview-chip">
-                    <strong x-text="stats?.channels?.enabled ?? 0"></strong>
-                    <span x-text="`启用渠道 / ${stats?.channels?.total ?? 0}`"></span>
-                </span>
-                <span class="overview-chip warn" x-show="(stats?.channels?.cooldown ?? 0) > 0">
-                    <strong x-text="stats?.channels?.cooldown ?? 0"></strong>
-                    <span>冷却中</span>
-                </span>
-                <span class="overview-chip" x-show="(channels?.length ?? 0) > 0">
-                    <strong x-text="stats?.models?.length ?? 0"></strong>
-                    <span>活跃模型</span>
-                </span>
-            </div>
+			<!-- ── Dashboard ── -->
+			<div x-show="page === 'dashboard'" role="region" aria-labelledby="dashboard-title">
+				<h2 id="dashboard-title">渠道总览</h2>
+				<div class="overview-meta" x-show="stats">
+					<span class="overview-chip warn" x-show="hasLoadError('stats')">
+						<i data-lucide="alert-triangle" aria-hidden="true"></i>
+						<span>数据可能已过期</span>
+					</span>
+					<span class="overview-chip">
+						<strong x-text="stats?.channels?.enabled ?? 0"></strong>
+						<span x-text="`启用渠道 / ${stats?.channels?.total ?? 0}`"></span>
+					</span>
+					<span class="overview-chip warn" x-show="(stats?.channels?.cooldown ?? 0) > 0">
+						<strong x-text="stats?.channels?.cooldown ?? 0"></strong>
+						<span>冷却中</span>
+					</span>
+					<span class="overview-chip" x-show="(channels?.length ?? 0) > 0">
+						<strong x-text="stats?.models?.length ?? 0"></strong>
+						<span>活跃模型</span>
+					</span>
+				</div>
 
-            <!-- Stats summary -->
-            <div class="stats-row" x-show="stats">
-                <div class="stat-card">
-                    <div class="stat-value" x-text="fmtTokens(stats?.summary?.today?.inputTokens ?? 0)">
-                    </div>
-                    <div class="stat-label">今日输入</div>
-                </div>
-                <div class="stat-card">
-                    <div class="stat-value" x-text="fmtTokens(stats?.summary?.today?.outputTokens ?? 0)">
-                    </div>
-                    <div class="stat-label">今日输出</div>
-                </div>
-                <div class="stat-card">
-                    <div class="stat-value" x-text="fmtTokens(stats?.summary?.today?.totalTokens ?? 0)">
-                    </div>
-                    <div class="stat-label">今日总 Token</div>
-                </div>
-                <div class="stat-card" :class="stats?.channels?.cooldown > 0 ? 'stat-warn' : ''">
-                    <div class="stat-value" x-text="fmtTokens(stats?.summary?.week?.totalTokens ?? 0)">
-                    </div>
-                    <div class="stat-label">近 7 天总 Token</div>
-                </div>
-            </div>
+				<!-- Stats summary -->
+				<div class="stats-row" x-show="stats">
+					<div class="stat-card">
+						<div class="stat-value"
+							x-text="fmtTokens(stats?.summary?.today?.inputTokens ?? 0)"></div>
+						<div class="stat-label">今日输入</div>
+					</div>
+					<div class="stat-card">
+						<div class="stat-value"
+							x-text="fmtTokens(stats?.summary?.today?.outputTokens ?? 0)"></div>
+						<div class="stat-label">今日输出</div>
+					</div>
+					<div class="stat-card">
+						<div class="stat-value"
+							x-text="fmtTokens(stats?.summary?.today?.totalTokens ?? 0)"></div>
+						<div class="stat-label">今日总 Token</div>
+					</div>
+					<div class="stat-card" :class="stats?.channels?.cooldown > 0 ? 'stat-warn' : ''">
+						<div class="stat-value"
+							x-text="fmtTokens(stats?.summary?.week?.totalTokens ?? 0)"></div>
+						<div class="stat-label">近 7 天总 Token</div>
+					</div>
+				</div>
 
-            <div class="token-overview" x-show="stats">
-                <div class="token-panel token-panel-hero">
-                    <div class="token-panel-head">
-                        <div>
-                            <div class="eyebrow">Usage Trend</div>
-                            <h3>用量趋势（按自然日）</h3>
-                        </div>
-                        <div class="token-total" x-text="fmtTokens(stats?.summary?.today?.totalTokens ?? 0)">
-                        </div>
-                    </div>
-                    <div class="trend-chart-wrap" x-show="stats?.history?.length">
-                        <canvas x-ref="trendCanvas" class="trend-canvas" role="img"
-                            :aria-label="`用量趋势折线图，按自然日统计。今日输入 ${fmtTokens(stats?.summary?.today?.inputTokens ?? 0)}，今日输出 ${fmtTokens(stats?.summary?.today?.outputTokens ?? 0)}。下方文字已给出同样的汇总数据。`"></canvas>
-                    </div>
-                    <p class="empty" x-show="!stats?.history?.length">
+				<div class="token-overview" x-show="stats">
+					<div class="token-panel token-panel-hero">
+						<div class="token-panel-head">
+							<div>
+								<div class="eyebrow">Usage Trend</div>
+								<h3>用量趋势（按自然日）</h3>
+							</div>
+							<div class="token-total"
+								x-text="fmtTokens(stats?.summary?.today?.totalTokens ?? 0)"></div>
+						</div>
+						<div class="trend-chart-wrap" x-show="stats?.history?.length">
+							<canvas x-ref="trendCanvas" class="trend-canvas" role="img"
+								:aria-label="`用量趋势折线图，按自然日统计。今日输入 ${fmtTokens(stats?.summary?.today?.inputTokens ?? 0)}，今日输出 ${fmtTokens(stats?.summary?.today?.outputTokens ?? 0)}。下方文字已给出同样的汇总数据。`"></canvas>
+						</div>
+						<p class="empty" x-show="!stats?.history?.length">
                         暂无有效用量数据。发起一次 <code>/v1/*</code> 代理请求后，这里会按自然日显示输入与输出 Token 趋势。
                     </p>
-                    <div class="token-meter-meta">
-                        <span x-text="`今日输入 ${fmtTokens(stats?.summary?.today?.inputTokens ?? 0)}`"></span>
-                        <span x-text="`今日输出 ${fmtTokens(stats?.summary?.today?.outputTokens ?? 0)}`"></span>
-                        <span x-text="`今日请求 ${formatCount(stats?.summary?.today?.requests ?? 0)}`"></span>
-                    </div>
-                </div>
+						<div class="token-meter-meta">
+							<span
+								x-text="`今日输入 ${fmtTokens(stats?.summary?.today?.inputTokens ?? 0)}`"></span>
+							<span
+								x-text="`今日输出 ${fmtTokens(stats?.summary?.today?.outputTokens ?? 0)}`"></span>
+							<span x-text="`今日请求 ${formatCount(stats?.summary?.today?.requests ?? 0)}`"></span>
+						</div>
+					</div>
 
-                <div class="token-panel">
-                    <div class="token-panel-head compact">
-                        <div>
-                            <div class="eyebrow">Models</div>
-                            <h3>模型调用排行</h3>
-                        </div>
-                    </div>
-                    <div class="channel-ranking" x-show="rankedModels().length > 0">
-                        <template x-for="(item, idx) in rankedModels()" :key="item.model">
-                            <div class="rank-row">
-                                <div class="rank-head">
-                                    <span class="rank-index" x-text="String(idx + 1).padStart(2, '0')"></span>
-                                    <span class="rank-name" x-text="item.model"></span>
-                                    <span class="rank-value" x-text="`${formatCount(item.requestCount)} calls`"></span>
-                                </div>
-                                <div class="rank-bar">
-                                    <div class="rank-bar-fill"
-                                        :style="`width:${usageBarPct(modelTotalTokens(item), modelTotalTokens(rankedModels()[0]))}%`">
-                                    </div>
-                                </div>
-                                <div class="rank-meta">
-                                    <span x-text="`In ${fmtTokens(item.inputTokens)}`"></span>
-                                    <span x-text="`Out ${fmtTokens(item.outputTokens)}`"></span>
-                                    <span x-text="`Total ${fmtTokens(modelTotalTokens(item))}`"></span>
-                                </div>
-                            </div>
-                        </template>
-                    </div>
-                    <p class="empty" x-show="!rankedModels().length">
+					<div class="token-panel">
+						<div class="token-panel-head compact">
+							<div>
+								<div class="eyebrow">Models</div>
+								<h3>模型调用排行</h3>
+							</div>
+						</div>
+						<div class="channel-ranking" x-show="rankedModels().length > 0">
+							<template x-for="(item, idx) in rankedModels()" :key="item.model">
+								<div class="rank-row">
+									<div class="rank-head">
+										<span class="rank-index" x-text="String(idx + 1).padStart(2, '0')"></span>
+										<span class="rank-name" x-text="item.model"></span>
+										<span class="rank-value"
+											x-text="`${formatCount(item.requestCount)} calls`"></span>
+									</div>
+									<div class="rank-bar">
+										<div class="rank-bar-fill"
+											:style="`width:${usageBarPct(modelTotalTokens(item), modelTotalTokens(rankedModels()[0]))}%`"></div>
+									</div>
+									<div class="rank-meta">
+										<span x-text="`In ${fmtTokens(item.inputTokens)}`"></span>
+										<span x-text="`Out ${fmtTokens(item.outputTokens)}`"></span>
+										<span x-text="`Total ${fmtTokens(modelTotalTokens(item))}`"></span>
+									</div>
+								</div>
+							</template>
+						</div>
+						<p class="empty" x-show="!rankedModels().length">
                         暂无模型统计。通过代理调用任意模型后，这里会按 Token 用量排行。
                     </p>
-                </div>
-            </div>
+					</div>
+				</div>
 
-            <section class="request-panel">
-                <div class="request-panel-head">
-                    <div>
-                        <div class="eyebrow">Runtime</div>
-                        <h3>最近请求</h3>
-                    </div>
-					<button type="button" class="btn outline" @click="loadRecentRequests()"
-						:disabled="recentRequestsLoading" :aria-disabled="recentRequestsLoading">
-						<i data-lucide="rotate-cw" aria-hidden="true"></i>
-						<span x-text="recentRequestsLoading ? '刷新中…' : '刷新'"></span>
-                    </button>
-                </div>
-                <div class="table-wrap desktop-only request-table-wrap table-scroll" x-show="recentRequests.length > 0"
-                    :aria-busy="recentRequestsLoading">
-                    <table class="table request-table" aria-label="最近代理请求">
-                        <colgroup>
-                            <col class="request-col-time">
-                            <col class="request-col-hit">
-                            <col class="request-col-status">
-                            <col class="request-col-token">
-                            <col class="request-col-duration">
-                            <col class="request-col-path">
-                        </colgroup>
-                        <thead>
-                            <tr>
-                                <th scope="col">时间</th>
-                                <th scope="col">命中</th>
-                                <th scope="col">状态</th>
-                                <th scope="col">Token</th>
-                                <th scope="col">耗时</th>
-                                <th scope="col">请求</th>
-                            </tr>
-                        </thead>
-                        <tbody>
-                            <template x-for="(entry, i) in recentRequests" :key="`dashboard-req-${i}`">
-                                <tr>
-                                    <td class="request-time-cell" x-text="recentRequestTime(entry)">
-                                    </td>
-                                    <td class="request-hit-cell">
-                                        <div class="request-hit-stack">
-                                            <span class="request-source" :title="recentRequestChannel(entry)"
-                                                x-text="recentRequestChannel(entry)"></span>
-                                            <span class="request-model" :title="recentRequestModel(entry)"
-                                                x-text="recentRequestModel(entry)"></span>
-                                        </div>
-                                    </td>
-                                    <td>
-                                        <span class="request-status" :class="recentRequestStatusClass(entry)"
-                                            x-text="entry.status"></span>
-                                    </td>
-                                    <td>
-                                        <div class="request-token-stack">
-                                            <span x-text="`In ${fmtTokens(entry.inputTokens ?? 0)}`"></span>
-                                            <span x-text="`Out ${fmtTokens(entry.outputTokens ?? 0)}`"></span>
-                                            <span x-text="`Hit ${fmtTokens(entry.cachedInputTokens ?? 0)}`"></span>
-                                        </div>
-                                    </td>
-                                    <td x-text="recentRequestDuration(entry)">
-                                    </td>
-                                    <td class="request-path-cell" :title="`${entry.method} ${entry.path}`">
-                                        <span class="request-method" x-text="entry.method"></span>
-                                        <span class="request-path" x-text="entry.path"></span>
-                                    </td>
-                                </tr>
-                            </template>
-                        </tbody>
-                    </table>
-                </div>
-                <div class="request-mobile-list mobile-only" x-show="recentRequests.length > 0"
-                    :aria-busy="recentRequestsLoading">
-                    <template x-for="(entry, i) in recentRequests" :key="`dashboard-mobile-req-${i}`">
-                        <article class="request-mobile-card">
-                            <div class="request-mobile-top">
-                                <span class="request-status" :class="recentRequestStatusClass(entry)"
-                                    x-text="entry.status"></span>
-                                <span class="mobile-log-time" x-text="fmtTime(entry.ts)"></span>
-                            </div>
-                            <div class="request-mobile-main">
-                                <strong class="request-mobile-source" x-text="recentRequestChannel(entry)"></strong>
-                                <span class="request-mobile-model" x-text="recentRequestModel(entry)"></span>
-                            </div>
-                            <div class="request-mobile-route">
-                                <span class="request-method" x-text="entry.method"></span>
-                                <span x-text="entry.path"></span>
-                            </div>
-                            <div class="request-mobile-meta">
-                                <span x-text="`In ${fmtTokens(entry.inputTokens ?? 0)}`"></span>
-                                <span x-text="`Out ${fmtTokens(entry.outputTokens ?? 0)}`"></span>
-                                <span x-text="`Hit ${fmtTokens(entry.cachedInputTokens ?? 0)}`"></span>
-                                <span x-text="recentRequestDuration(entry)"></span>
-                            </div>
-                        </article>
-                    </template>
-                </div>
-                <p class="empty" x-show="recentRequests.length === 0">
+				<section class="request-panel">
+					<div class="request-panel-head">
+						<div>
+							<div class="eyebrow">Runtime</div>
+							<h3>最近请求</h3>
+						</div>
+						<button type="button" class="btn outline" @click="loadRecentRequests()"
+							:disabled="recentRequestsLoading" :aria-disabled="recentRequestsLoading">
+							<i data-lucide="rotate-cw" aria-hidden="true"></i>
+							<span x-text="recentRequestsLoading ? '刷新中…' : '刷新'"></span>
+						</button>
+					</div>
+					<div class="table-wrap desktop-only request-table-wrap table-scroll"
+						x-show="recentRequests.length > 0"
+						:aria-busy="recentRequestsLoading">
+						<table class="table request-table" aria-label="最近代理请求">
+							<colgroup>
+								<col class="request-col-time">
+								<col class="request-col-hit">
+								<col class="request-col-status">
+								<col class="request-col-token">
+								<col class="request-col-duration">
+								<col class="request-col-path">
+							</colgroup>
+							<thead>
+								<tr>
+									<th scope="col">时间</th>
+									<th scope="col">命中</th>
+									<th scope="col">状态</th>
+									<th scope="col">Token</th>
+									<th scope="col">耗时</th>
+									<th scope="col">请求</th>
+								</tr>
+							</thead>
+							<tbody>
+								<template x-for="(entry, i) in recentRequests" :key="`dashboard-req-${i}`">
+									<tr>
+										<td class="request-time-cell" x-text="recentRequestTime(entry)"></td>
+										<td class="request-hit-cell">
+											<div class="request-hit-stack">
+												<span class="request-source" :title="recentRequestChannel(entry)"
+													x-text="recentRequestChannel(entry)"></span>
+												<span class="request-model" :title="recentRequestModel(entry)"
+													x-text="recentRequestModel(entry)"></span>
+											</div>
+										</td>
+										<td>
+											<span class="request-status" :class="recentRequestStatusClass(entry)"
+												x-text="entry.status"></span>
+										</td>
+										<td>
+											<div class="request-token-stack">
+												<span x-text="`In ${fmtTokens(entry.inputTokens ?? 0)}`"></span>
+												<span x-text="`Out ${fmtTokens(entry.outputTokens ?? 0)}`"></span>
+												<span x-text="`Hit ${fmtTokens(entry.cachedInputTokens ?? 0)}`"></span>
+											</div>
+										</td>
+										<td x-text="recentRequestDuration(entry)"></td>
+										<td class="request-path-cell" :title="`${entry.method} ${entry.path}`">
+											<span class="request-method" x-text="entry.method"></span>
+											<span class="request-path" x-text="entry.path"></span>
+										</td>
+									</tr>
+								</template>
+							</tbody>
+						</table>
+					</div>
+					<div class="request-mobile-list mobile-only" x-show="recentRequests.length > 0"
+						:aria-busy="recentRequestsLoading">
+						<template x-for="(entry, i) in recentRequests" :key="`dashboard-mobile-req-${i}`">
+							<article class="request-mobile-card">
+								<div class="request-mobile-top">
+									<span class="request-status" :class="recentRequestStatusClass(entry)"
+										x-text="entry.status"></span>
+									<span class="mobile-log-time" x-text="fmtTime(entry.ts)"></span>
+								</div>
+								<div class="request-mobile-main">
+									<strong class="request-mobile-source"
+										x-text="recentRequestChannel(entry)"></strong>
+									<span class="request-mobile-model" x-text="recentRequestModel(entry)"></span>
+								</div>
+								<div class="request-mobile-route">
+									<span class="request-method" x-text="entry.method"></span>
+									<span x-text="entry.path"></span>
+								</div>
+								<div class="request-mobile-meta">
+									<span x-text="`In ${fmtTokens(entry.inputTokens ?? 0)}`"></span>
+									<span x-text="`Out ${fmtTokens(entry.outputTokens ?? 0)}`"></span>
+									<span x-text="`Hit ${fmtTokens(entry.cachedInputTokens ?? 0)}`"></span>
+									<span x-text="recentRequestDuration(entry)"></span>
+								</div>
+							</article>
+						</template>
+					</div>
+					<p class="empty" x-show="recentRequests.length === 0">
                     最近还没有代理请求。按下方“客户端配置帮助”配好客户端，再发起一次
                     <code>/v1/*</code> 请求即可在此看到记录。
                 </p>
-            </section>
+				</section>
 
-            <section class="help-section">
-                <div class="help-section-head">
-                    <div>
-                        <div class="eyebrow">Quick Start</div>
-                        <h3>客户端配置帮助</h3>
-                    </div>
-                    <span class="help-hint">先在“设置”页复制代理 API Key</span>
-                </div>
-                <div class="help-grid">
-                    <article class="help-card">
-                        <div class="help-card-head">
-                            <strong>Codex / OpenAI 兼容客户端</strong>
-                            <span class="badge openai">OpenAI</span>
-                        </div>
-                        <p class="help-copy">
+				<section class="help-section">
+					<div class="help-section-head">
+						<div>
+							<div class="eyebrow">Quick Start</div>
+							<h3>客户端配置帮助</h3>
+						</div>
+						<span class="help-hint">先在“设置”页复制代理 API Key</span>
+					</div>
+					<div class="help-grid">
+						<article class="help-card">
+							<div class="help-card-head">
+								<strong>Codex / OpenAI 兼容客户端</strong>
+								<span class="badge openai">OpenAI</span>
+							</div>
+							<p class="help-copy">
                             适用于 Codex 一类走 OpenAI
                             兼容接口的客户端，直接抄下面配置。
                         </p>
-                        <pre class="help-config"><code x-text="openaiClientConfig()"></code></pre>
-                    </article>
+							<pre class="help-config"><code x-text="openaiClientConfig()"></code></pre>
+						</article>
 
-                    <article class="help-card">
-                        <div class="help-card-head">
-                            <strong>Claude Code</strong>
-                            <span class="badge claude">Claude</span>
-                        </div>
-                        <p class="help-copy">
+						<article class="help-card">
+							<div class="help-card-head">
+								<strong>Claude Code</strong>
+								<span class="badge claude">Claude</span>
+							</div>
+							<p class="help-copy">
                             Claude Code 推荐通过环境变量配置。这里给出 <code>~/.claude/settings.json</code>
                             和临时命令行两种写法，且 <code>ANTHROPIC_BASE_URL</code> 不要手动带 <code>/v1</code>。
                         </p>
-                        <pre class="help-config"><code x-text="claudeCodeSettingsConfig()"></code></pre>
-                        <pre class="help-config"><code x-text="claudeCodeEnvConfig()"></code></pre>
-                    </article>
-                </div>
-            </section>
+							<pre class="help-config"><code x-text="claudeCodeSettingsConfig()"></code></pre>
+							<pre class="help-config"><code x-text="claudeCodeEnvConfig()"></code></pre>
+						</article>
+					</div>
+				</section>
 
-            <div class="cards">
-                <template x-for="ch in channels" :key="ch.id">
-                    <div class="card" :class="statusClass(ch)" @click="jumpToChannel(ch.id)" style="cursor: pointer;"
-                        role="group" :aria-label="`渠道 ${ch.name}`"
-                        title="点击跳转到该渠道并高亮显示">
-                        <div class="card-header">
-                            <strong x-text="ch.name"></strong>
-                            <span class="badge" :class="ch.type" x-text="ch.type"></span>
-                            <span x-show="ch.checkinEnabled" class="badge checkin" title="需要签到">签</span>
-                        </div>
-                        <div class="card-meta" x-text="ch.notes" x-show="ch.notes">
-                        </div>
-						<div class="card-meta" x-show="ch.balance" :title="balanceTitle(ch)"
-							x-text="`余额 ${balanceLabel(ch)}`"></div>
-						<div class="card-meta" x-show="rateLimitLabel(ch.id)" x-text="rateLimitLabel(ch.id)"></div>
-                        <div class="card-stats">
-                            <span class="channel-status-text"
-                                x-text="ch.enabled ? (channelStates[ch.id]?.statusLabel ?? '可用') : '已停用'"></span>
-                            <span class="priority" :class="cooldownLabel(ch.id) ? 'cooling' : ''"
-                                x-text="cooldownLabel(ch.id) || 'P' + ch.priority"></span>
-                        </div>
-                        <div class="card-actions channel-actions-icons">
-							<button type="button" @click.stop="editChannel(ch)" class="icon-btn" title="编辑渠道"
-								aria-label="编辑渠道">
-                                <i data-lucide="pencil" aria-hidden="true"></i>
-                            </button>
-							<button type="button" @click.stop="triggerCheckin(ch.id)" x-show="ch.checkinEnabled"
-								class="icon-btn" :disabled="checkinLoading[ch.id]"
-								:aria-disabled="Boolean(checkinLoading[ch.id])"
-                                title="立即签到" aria-label="立即签到">
-                                <i data-lucide="calendar-check" aria-hidden="true"></i>
-                            </button>
-							<button type="button" @click.stop="refreshBalance(ch.id)" x-show="ch.pluginId"
-								class="icon-btn" :disabled="channelActionLoading[ch.id]"
-								:aria-disabled="Boolean(channelActionLoading[ch.id])"
-                                title="刷新余额" aria-label="刷新余额">
-                                <i data-lucide="wallet" aria-hidden="true"></i>
-                            </button>
-							<button type="button" @click.stop="resetCooldown(ch.id)"
-								x-show="channelStates[ch.id]?.cooldownUntil > Date.now()" class="icon-btn warn"
-								:disabled="channelActionLoading[ch.id]"
-								:aria-disabled="Boolean(channelActionLoading[ch.id])"
-                                title="解除冷却" aria-label="解除冷却">
-                                <i data-lucide="snowflake" aria-hidden="true"></i>
-                            </button>
-							<button type="button" @click.stop="redeemChannel(ch.id)"
-								x-show="channelStates[ch.id]?.status !== 'available'"
-								:disabled="channelActionLoading[ch.id]"
-								:aria-disabled="Boolean(channelActionLoading[ch.id])"
-                                class="icon-btn" title="重新探测渠道" aria-label="重新探测渠道">
-                                <i data-lucide="refresh-cw" aria-hidden="true"></i>
-                            </button>
-							<button type="button" @click.stop="resetUsage(ch.id)" class="icon-btn" title="重置用量计数"
-                                aria-label="重置用量计数">
-                                <i data-lucide="rotate-ccw" aria-hidden="true"></i>
-                            </button>
-                        </div>
-                    </div>
-                </template>
-            </div>
-        </div>
+				<div class="cards">
+					<template x-for="ch in channels" :key="ch.id">
+						<div class="card" :class="statusClass(ch)" @click="jumpToChannel(ch.id)"
+							style="cursor: pointer;"
+							role="group" :aria-label="`渠道 ${ch.name}`"
+							title="点击跳转到该渠道并高亮显示">
+							<div class="card-header">
+								<strong x-text="ch.name"></strong>
+								<span class="badge" :class="ch.type" x-text="ch.type"></span>
+								<span x-show="ch.checkinEnabled" class="badge checkin" title="需要签到">签</span>
+							</div>
+							<div class="card-meta" x-text="ch.notes" x-show="ch.notes"></div>
+							<div class="card-meta" x-show="ch.balance" :title="balanceTitle(ch)"
+								x-text="`余额 ${balanceLabel(ch)}`"></div>
+							<div class="card-meta" x-show="rateLimitLabel(ch.id)"
+								x-text="rateLimitLabel(ch.id)"></div>
+							<div class="card-stats">
+								<span class="channel-status-text"
+									x-text="ch.enabled ? (channelStates[ch.id]?.statusLabel ?? '可用') : '已停用'"></span>
+								<span class="priority" :class="cooldownLabel(ch.id) ? 'cooling' : ''"
+									x-text="cooldownLabel(ch.id) || 'P' + ch.priority"></span>
+							</div>
+							<div class="card-actions channel-actions-icons">
+								<button type="button" @click.stop="editChannel(ch)" class="icon-btn"
+									title="编辑渠道"
+									aria-label="编辑渠道">
+									<i data-lucide="pencil" aria-hidden="true"></i>
+								</button>
+								<button type="button" @click.stop="triggerCheckin(ch.id)" x-show="ch.checkinEnabled"
+									class="icon-btn" :disabled="checkinLoading[ch.id]"
+									:aria-disabled="Boolean(checkinLoading[ch.id])"
+									title="立即签到" aria-label="立即签到">
+									<i data-lucide="calendar-check" aria-hidden="true"></i>
+								</button>
+								<button type="button" @click.stop="refreshBalance(ch.id)" x-show="ch.pluginId"
+									class="icon-btn" :disabled="channelActionLoading[ch.id]"
+									:aria-disabled="Boolean(channelActionLoading[ch.id])"
+									title="刷新余额" aria-label="刷新余额">
+									<i data-lucide="wallet" aria-hidden="true"></i>
+								</button>
+								<button type="button" @click.stop="resetCooldown(ch.id)"
+									x-show="channelStates[ch.id]?.cooldownUntil > Date.now()" class="icon-btn warn"
+									:disabled="channelActionLoading[ch.id]"
+									:aria-disabled="Boolean(channelActionLoading[ch.id])"
+									title="解除冷却" aria-label="解除冷却">
+									<i data-lucide="snowflake" aria-hidden="true"></i>
+								</button>
+								<button type="button" @click.stop="redeemChannel(ch.id)"
+									x-show="channelStates[ch.id]?.status !== 'available'"
+									:disabled="channelActionLoading[ch.id]"
+									:aria-disabled="Boolean(channelActionLoading[ch.id])"
+									class="icon-btn" title="重新探测渠道" aria-label="重新探测渠道">
+									<i data-lucide="refresh-cw" aria-hidden="true"></i>
+								</button>
+								<button type="button" @click.stop="resetUsage(ch.id)" class="icon-btn"
+									title="重置用量计数"
+									aria-label="重置用量计数">
+									<i data-lucide="rotate-ccw" aria-hidden="true"></i>
+								</button>
+							</div>
+						</div>
+					</template>
+				</div>
+			</div>
 
-        <!-- ── Channels ── -->
-        <div x-show="page === 'channels'" role="region" aria-labelledby="channels-title">
-            <div class="page-header">
-                <h2 id="channels-title">渠道管理</h2>
-                <div class="page-actions">
-                    <button type="button" class="btn outline" @click="openQuickImport()">
+			<!-- ── Channels ── -->
+			<div x-show="page === 'channels'" role="region" aria-labelledby="channels-title">
+				<div class="page-header">
+					<h2 id="channels-title">渠道管理</h2>
+					<div class="page-actions">
+						<button type="button" class="btn outline" @click="openQuickImport()">
                         <i data-lucide="download" aria-hidden="true"></i>
                         快速导入
                     </button>
-                    <button type="button" class="btn" @click="openNew()">
+						<button type="button" class="btn" @click="openNew()">
                         <i data-lucide="plus" aria-hidden="true"></i>
                         新增渠道
                     </button>
-                </div>
-            </div>
-            <div class="channel-toolbar">
-                <input type="text" class="search" x-model.trim="channelQuery" aria-label="搜索渠道"
-                    autocomplete="off" spellcheck="false" placeholder="搜索名称、备注、URL、模型映射、ID">
-                <select x-model="channelStatusFilter" aria-label="按状态筛选渠道">
-                    <option value="all">全部状态</option>
-                    <option value="available">可用</option>
-                    <option value="uncertain">不确定</option>
-                    <option value="cooldown">冷却中</option>
-                    <option value="dead">死源</option>
-                    <option value="disabled">停用</option>
-                </select>
-                <select x-model="channelTypeFilter" aria-label="按类型筛选渠道">
-                    <option value="all">全部类型</option>
-                    <option value="openai">OpenAI</option>
-                    <option value="claude">Claude</option>
-                    <option value="claude-compatible">Claude 兼容</option>
-                    <option value="openai+claude">OpenAI + Claude</option>
-                    <option value="openai+claude-compatible">OpenAI + Claude 兼容</option>
-                </select>
-            </div>
-            <div class="channel-toolbar-meta">
-                <span x-text="`显示 ${visibleChannels.length} / ${channels.length} 个渠道`"></span>
-                <span class="stale-marker" x-show="hasLoadError('channels')">
-                    <i data-lucide="alert-triangle" aria-hidden="true"></i>
-                    <span>上次刷新失败，列表与状态可能已过期</span>
-                </span>
-            </div>
-            <div class="table-wrap desktop-only">
-                <table class="table" aria-label="渠道列表">
-                    <thead>
-                        <tr>
-                            <th scope="col" class="sortable" @click="setChannelSort('name')"
-                                @keydown.enter.prevent="setChannelSort('name')"
-                                @keydown.space.prevent="setChannelSort('name')" tabindex="0"
-                                :aria-sort="channelSort === 'name' ? (channelSortDir === 'asc' ? 'ascending' : 'descending') : 'none'">
+					</div>
+				</div>
+				<div class="channel-toolbar">
+					<input type="text" class="search" x-model.trim="channelQuery" aria-label="搜索渠道"
+						autocomplete="off" spellcheck="false" placeholder="搜索名称、备注、URL、模型映射、ID">
+					<select x-model="channelStatusFilter" aria-label="按状态筛选渠道">
+						<option value="all">全部状态</option>
+						<option value="available">可用</option>
+						<option value="uncertain">不确定</option>
+						<option value="cooldown">冷却中</option>
+						<option value="dead">死源</option>
+						<option value="disabled">停用</option>
+					</select>
+					<select x-model="channelTypeFilter" aria-label="按类型筛选渠道">
+						<option value="all">全部类型</option>
+						<option value="openai">OpenAI</option>
+						<option value="claude">Claude</option>
+						<option value="claude-compatible">Claude 兼容</option>
+						<option value="openai+claude">OpenAI + Claude</option>
+						<option value="openai+claude-compatible">OpenAI + Claude 兼容</option>
+					</select>
+				</div>
+				<div class="channel-toolbar-meta">
+					<span x-text="`显示 ${visibleChannels.length} / ${channels.length} 个渠道`"></span>
+					<span class="stale-marker" x-show="hasLoadError('channels')">
+						<i data-lucide="alert-triangle" aria-hidden="true"></i>
+						<span>上次刷新失败，列表与状态可能已过期</span>
+					</span>
+				</div>
+				<div class="table-wrap desktop-only">
+					<table class="table" aria-label="渠道列表">
+						<thead>
+							<tr>
+								<th scope="col" class="sortable" @click="setChannelSort('name')"
+									@keydown.enter.prevent="setChannelSort('name')"
+									@keydown.space.prevent="setChannelSort('name')" tabindex="0"
+									:aria-sort="channelSort === 'name' ? (channelSortDir === 'asc' ? 'ascending' : 'descending') : 'none'">
                                 名称 <span class="sort-indicator" aria-hidden="true"
                                     x-text="channelSortIndicator('name')"></span>
                             </th>
-                            <th scope="col" class="sortable" @click="setChannelSort('type')"
-                                @keydown.enter.prevent="setChannelSort('type')"
-                                @keydown.space.prevent="setChannelSort('type')" tabindex="0"
-                                :aria-sort="channelSort === 'type' ? (channelSortDir === 'asc' ? 'ascending' : 'descending') : 'none'">
+								<th scope="col" class="sortable" @click="setChannelSort('type')"
+									@keydown.enter.prevent="setChannelSort('type')"
+									@keydown.space.prevent="setChannelSort('type')" tabindex="0"
+									:aria-sort="channelSort === 'type' ? (channelSortDir === 'asc' ? 'ascending' : 'descending') : 'none'">
                                 类型 <span class="sort-indicator" aria-hidden="true"
                                     x-text="channelSortIndicator('type')"></span>
                             </th>
-                            <th scope="col" class="sortable" @click="setChannelSort('priority')"
-                                @keydown.enter.prevent="setChannelSort('priority')"
-                                @keydown.space.prevent="setChannelSort('priority')" tabindex="0"
-                                :aria-sort="channelSort === 'priority' ? (channelSortDir === 'asc' ? 'ascending' : 'descending') : 'none'">
+								<th scope="col" class="sortable" @click="setChannelSort('priority')"
+									@keydown.enter.prevent="setChannelSort('priority')"
+									@keydown.space.prevent="setChannelSort('priority')" tabindex="0"
+									:aria-sort="channelSort === 'priority' ? (channelSortDir === 'asc' ? 'ascending' : 'descending') : 'none'">
                                 优先级 <span class="sort-indicator" aria-hidden="true"
                                     x-text="channelSortIndicator('priority')"></span>
                             </th>
-							<th scope="col">余额</th>
-                            <th scope="col" class="sortable" @click="setChannelSort('status')"
-                                @keydown.enter.prevent="setChannelSort('status')"
-                                @keydown.space.prevent="setChannelSort('status')" tabindex="0"
-                                :aria-sort="channelSort === 'status' ? (channelSortDir === 'asc' ? 'ascending' : 'descending') : 'none'">
+								<th scope="col">余额</th>
+								<th scope="col" class="sortable" @click="setChannelSort('status')"
+									@keydown.enter.prevent="setChannelSort('status')"
+									@keydown.space.prevent="setChannelSort('status')" tabindex="0"
+									:aria-sort="channelSort === 'status' ? (channelSortDir === 'asc' ? 'ascending' : 'descending') : 'none'">
                                 状态 <span class="sort-indicator" aria-hidden="true"
                                     x-text="channelSortIndicator('status')"></span>
                             </th>
-                            <th scope="col" style="text-align: right; padding-right: 20px;">操作</th>
-                        </tr>
-                    </thead>
-                    <tbody>
-                        <template x-for="ch in visibleChannels" :key="ch.id">
-                            <tr class="channel-row" :id="`channel-row-${ch.id}`"
-                                :class="{ disabled: !ch.enabled, 'highlight-glow': highlightedChannelId === ch.id }">
-                                <td data-label="名称" class="channel-name-cell">
-                                    <strong x-text="ch.name"></strong>
-                                    <span class="description" x-text="ch.notes"></span>
-                                </td>
-                                <td data-label="类型">
-                                    <span class="badge" :class="ch.type" x-text="ch.type"></span>
-                                </td>
-                                <td data-label="优先级" class="channel-priority-cell" x-text="`P${ch.priority}`">
-                                </td>
-								<td data-label="余额" :title="balanceTitle(ch)" x-text="balanceLabel(ch)"></td>
-                                <td data-label="状态" class="channel-status-cell">
-                                    <span
-                                        x-text="ch.enabled ? (channelStates[ch.id]?.statusLabel ?? '启用') : '停用'"></span>
-                                    <span x-show="ch.checkinEnabled">
+								<th scope="col" style="text-align: right; padding-right: 20px;">操作</th>
+							</tr>
+						</thead>
+						<tbody>
+							<template x-for="ch in visibleChannels" :key="ch.id">
+								<tr class="channel-row" :id="`channel-row-${ch.id}`"
+									:class="{ disabled: !ch.enabled, 'highlight-glow': highlightedChannelId === ch.id }">
+									<td data-label="名称" class="channel-name-cell">
+										<strong x-text="ch.name"></strong>
+										<span class="description" x-text="ch.notes"></span>
+									</td>
+									<td data-label="类型">
+										<span class="badge" :class="ch.type" x-text="ch.type"></span>
+									</td>
+									<td data-label="优先级" class="channel-priority-cell"
+										x-text="`P${ch.priority}`"></td>
+									<td data-label="余额" :title="balanceTitle(ch)" x-text="balanceLabel(ch)"></td>
+									<td data-label="状态" class="channel-status-cell">
+										<span
+											x-text="ch.enabled ? (channelStates[ch.id]?.statusLabel ?? '启用') : '停用'"></span>
+										<span x-show="ch.checkinEnabled">
                                         · 签</span>
-									<span class="description" x-show="rateLimitLabel(ch.id)"
-										x-text="rateLimitLabel(ch.id)"></span>
-                                </td>
-                                <td data-label="操作" class="table-actions">
-                                    <div class="channel-actions-icons">
-                                        <button type="button" @click="editChannel(ch)" class="icon-btn" title="编辑渠道"
-                                            aria-label="编辑渠道">
-                                            <i data-lucide="pencil" aria-hidden="true"></i>
-                                        </button>
-                                        <button type="button" @click="toggleEnabled(ch)" class="icon-btn"
-											:disabled="channelActionLoading[ch.id]"
-											:aria-disabled="Boolean(channelActionLoading[ch.id])"
-                                            :title="ch.enabled ? '停用渠道' : '启用渠道'"
-                                            :aria-label="ch.enabled ? '停用渠道' : '启用渠道'">
-                                            <i data-lucide="power" aria-hidden="true"></i>
-                                        </button>
-                                        <button type="button" @click="redeemChannel(ch.id)" class="icon-btn"
-											:disabled="channelActionLoading[ch.id]"
-											:aria-disabled="Boolean(channelActionLoading[ch.id])"
-                                            x-show="ch.enabled && channelStates[ch.id]?.status !== 'available'"
-                                            title="重新探测渠道" aria-label="重新探测渠道">
-                                            <i data-lucide="refresh-cw" aria-hidden="true"></i>
-                                        </button>
-                                        <button type="button" @click="confirmDelete(ch)" class="icon-btn danger"
-											title="删除渠道" :disabled="channelActionLoading[ch.id]"
-											:aria-disabled="Boolean(channelActionLoading[ch.id])"
-                                            aria-label="删除渠道">
-                                            <i data-lucide="trash-2" aria-hidden="true"></i>
-                                        </button>
-                                    </div>
-                                </td>
-                            </tr>
-                        </template>
-                    </tbody>
-                </table>
-            </div>
-            <p class="empty desktop-only" x-show="visibleChannels.length === 0">
+										<span class="description" x-show="rateLimitLabel(ch.id)"
+											x-text="rateLimitLabel(ch.id)"></span>
+									</td>
+									<td data-label="操作" class="table-actions">
+										<div class="channel-actions-icons">
+											<button type="button" @click="editChannel(ch)" class="icon-btn"
+												title="编辑渠道"
+												aria-label="编辑渠道">
+												<i data-lucide="pencil" aria-hidden="true"></i>
+											</button>
+											<button type="button" @click="toggleEnabled(ch)" class="icon-btn"
+												:disabled="channelActionLoading[ch.id]"
+												:aria-disabled="Boolean(channelActionLoading[ch.id])"
+												:title="ch.enabled ? '停用渠道' : '启用渠道'"
+												:aria-label="ch.enabled ? '停用渠道' : '启用渠道'">
+												<i data-lucide="power" aria-hidden="true"></i>
+											</button>
+											<button type="button" @click="redeemChannel(ch.id)" class="icon-btn"
+												:disabled="channelActionLoading[ch.id]"
+												:aria-disabled="Boolean(channelActionLoading[ch.id])"
+												x-show="ch.enabled && channelStates[ch.id]?.status !== 'available'"
+												title="重新探测渠道" aria-label="重新探测渠道">
+												<i data-lucide="refresh-cw" aria-hidden="true"></i>
+											</button>
+											<button type="button" @click="confirmDelete(ch)" class="icon-btn danger"
+												title="删除渠道" :disabled="channelActionLoading[ch.id]"
+												:aria-disabled="Boolean(channelActionLoading[ch.id])"
+												aria-label="删除渠道">
+												<i data-lucide="trash-2" aria-hidden="true"></i>
+											</button>
+										</div>
+									</td>
+								</tr>
+							</template>
+						</tbody>
+					</table>
+				</div>
+				<p class="empty desktop-only" x-show="visibleChannels.length === 0">
                 没有匹配的渠道。清空搜索词或把状态、类型筛选改回“全部”，也可以点右上角“新增渠道”。
             </p>
-            <div class="mobile-channel-list mobile-only">
-                <template x-for="ch in visibleChannels" :key="`mobile-${ch.id}`">
-                    <article class="mobile-channel-card" :id="`channel-card-${ch.id}`"
-                        :class="[statusClass(ch), highlightedChannelId === ch.id ? 'highlight-glow' : '']">
-                        <div class="mobile-channel-head">
-                            <div class="mobile-channel-title">
-                                <strong x-text="ch.name"></strong>
-                                <div class="mobile-channel-badges">
-                                    <span class="badge" :class="ch.type" x-text="ch.type"></span>
-                                    <span x-show="ch.checkinEnabled" class="badge checkin">签</span>
-                                </div>
-                            </div>
-                            <span class="priority" :class="cooldownLabel(ch.id) ? 'cooling' : ''"
-                                x-text="cooldownLabel(ch.id) || `P${ch.priority}`"></span>
-                        </div>
-
-                        <div class="mobile-channel-grid">
-                            <div class="mobile-channel-item wide">
-                                <span class="mobile-label">状态</span>
-                                <span x-text="ch.enabled ? (channelStates[ch.id]?.statusLabel ?? '启用') : '停用'"></span>
-								<span x-show="rateLimitLabel(ch.id)" x-text="rateLimitLabel(ch.id)"></span>
-                            </div>
-							<div class="mobile-channel-item wide" x-show="ch.pluginId">
-								<span class="mobile-label">余额</span>
-								<span :title="balanceTitle(ch)" x-text="balanceLabel(ch)"></span>
+				<div class="mobile-channel-list mobile-only">
+					<template x-for="ch in visibleChannels" :key="`mobile-${ch.id}`">
+						<article class="mobile-channel-card" :id="`channel-card-${ch.id}`"
+							:class="[statusClass(ch), highlightedChannelId === ch.id ? 'highlight-glow' : '']">
+							<div class="mobile-channel-head">
+								<div class="mobile-channel-title">
+									<strong x-text="ch.name"></strong>
+									<div class="mobile-channel-badges">
+										<span class="badge" :class="ch.type" x-text="ch.type"></span>
+										<span x-show="ch.checkinEnabled" class="badge checkin">签</span>
+									</div>
+								</div>
+								<span class="priority" :class="cooldownLabel(ch.id) ? 'cooling' : ''"
+									x-text="cooldownLabel(ch.id) || `P${ch.priority}`"></span>
 							</div>
-                            <div class="mobile-channel-item wide" x-show="ch.notes">
-                                <span class="mobile-label">备注</span>
-                                <span class="mobile-note" x-text="ch.notes"></span>
-                            </div>
-                        </div>
 
-                        <div class="mobile-channel-actions channel-actions-icons">
-                            <button type="button" @click="editChannel(ch)" class="icon-btn" title="编辑渠道"
-                                aria-label="编辑渠道">
-                                <i data-lucide="pencil" aria-hidden="true"></i>
-                            </button>
-                            <button type="button" @click="toggleEnabled(ch)" class="icon-btn"
-								:disabled="channelActionLoading[ch.id]"
-								:aria-disabled="Boolean(channelActionLoading[ch.id])"
-                                :title="ch.enabled ? '停用渠道' : '启用渠道'"
-                                :aria-label="ch.enabled ? '停用渠道' : '启用渠道'">
-                                <i data-lucide="power" aria-hidden="true"></i>
-                            </button>
-                            <button type="button" @click="redeemChannel(ch.id)" class="icon-btn"
-								:disabled="channelActionLoading[ch.id]"
-								:aria-disabled="Boolean(channelActionLoading[ch.id])"
-                                x-show="ch.enabled && channelStates[ch.id]?.status !== 'available'"
-                                title="重新探测渠道" aria-label="重新探测渠道">
-                                <i data-lucide="refresh-cw" aria-hidden="true"></i>
-                            </button>
-                            <button type="button" @click="confirmDelete(ch)" class="icon-btn danger" title="删除渠道"
-								:disabled="channelActionLoading[ch.id]"
-								:aria-disabled="Boolean(channelActionLoading[ch.id])"
-                                aria-label="删除渠道">
-                                <i data-lucide="trash-2" aria-hidden="true"></i>
-                            </button>
-                        </div>
-                    </article>
-                </template>
-            </div>
-            <p class="empty mobile-only" x-show="visibleChannels.length === 0">
+							<div class="mobile-channel-grid">
+								<div class="mobile-channel-item wide">
+									<span class="mobile-label">状态</span>
+									<span
+										x-text="ch.enabled ? (channelStates[ch.id]?.statusLabel ?? '启用') : '停用'"></span>
+									<span x-show="rateLimitLabel(ch.id)" x-text="rateLimitLabel(ch.id)"></span>
+								</div>
+								<div class="mobile-channel-item wide" x-show="ch.pluginId">
+									<span class="mobile-label">余额</span>
+									<span :title="balanceTitle(ch)" x-text="balanceLabel(ch)"></span>
+								</div>
+								<div class="mobile-channel-item wide" x-show="ch.notes">
+									<span class="mobile-label">备注</span>
+									<span class="mobile-note" x-text="ch.notes"></span>
+								</div>
+							</div>
+
+							<div class="mobile-channel-actions channel-actions-icons">
+								<button type="button" @click="editChannel(ch)" class="icon-btn" title="编辑渠道"
+									aria-label="编辑渠道">
+									<i data-lucide="pencil" aria-hidden="true"></i>
+								</button>
+								<button type="button" @click="toggleEnabled(ch)" class="icon-btn"
+									:disabled="channelActionLoading[ch.id]"
+									:aria-disabled="Boolean(channelActionLoading[ch.id])"
+									:title="ch.enabled ? '停用渠道' : '启用渠道'"
+									:aria-label="ch.enabled ? '停用渠道' : '启用渠道'">
+									<i data-lucide="power" aria-hidden="true"></i>
+								</button>
+								<button type="button" @click="redeemChannel(ch.id)" class="icon-btn"
+									:disabled="channelActionLoading[ch.id]"
+									:aria-disabled="Boolean(channelActionLoading[ch.id])"
+									x-show="ch.enabled && channelStates[ch.id]?.status !== 'available'"
+									title="重新探测渠道" aria-label="重新探测渠道">
+									<i data-lucide="refresh-cw" aria-hidden="true"></i>
+								</button>
+								<button type="button" @click="confirmDelete(ch)" class="icon-btn danger"
+									title="删除渠道"
+									:disabled="channelActionLoading[ch.id]"
+									:aria-disabled="Boolean(channelActionLoading[ch.id])"
+									aria-label="删除渠道">
+									<i data-lucide="trash-2" aria-hidden="true"></i>
+								</button>
+							</div>
+						</article>
+					</template>
+				</div>
+				<p class="empty mobile-only" x-show="visibleChannels.length === 0">
                 没有匹配的渠道。清空搜索词或把状态、类型筛选改回“全部”，也可以点上方“新增渠道”。
             </p>
-        </div>
+			</div>
 
-        <!-- ── Checkin ── -->
-        <div x-show="page === 'checkin'" role="region" aria-labelledby="checkin-title">
-            <h2 id="checkin-title">签到管理</h2>
-            <div class="checkin-list">
-                <template x-for="ch in checkinChannels" :key="ch.id">
-                    <div class="checkin-row">
-                        <div>
-                            <strong x-text="ch.name"></strong>
-                            <span class="meta" x-text="lastCheckinLabel(ch.id)"></span>
-                        </div>
-                        <button type="button" class="btn" @click="triggerCheckin(ch.id)"
-                            :disabled="checkinLoading[ch.id]" :aria-disabled="Boolean(checkinLoading[ch.id])"
-                            :aria-label="`为渠道 ${ch.name} 立即签到`">
-                            <i data-lucide="calendar-check" aria-hidden="true"></i>
-                            <span x-show="!checkinLoading[ch.id]">立即签到</span>
-                            <span x-show="checkinLoading[ch.id]">签到中…</span>
-                        </button>
-                    </div>
-                </template>
-                <p x-show="checkinChannels.length === 0" class="empty">
+			<!-- ── Checkin ── -->
+			<div x-show="page === 'checkin'" role="region" aria-labelledby="checkin-title">
+				<h2 id="checkin-title">签到管理</h2>
+				<div class="checkin-list">
+					<template x-for="ch in checkinChannels" :key="ch.id">
+						<div class="checkin-row">
+							<div>
+								<strong x-text="ch.name"></strong>
+								<span class="meta" x-text="lastCheckinLabel(ch.id)"></span>
+							</div>
+							<button type="button" class="btn" @click="triggerCheckin(ch.id)"
+								:disabled="checkinLoading[ch.id]" :aria-disabled="Boolean(checkinLoading[ch.id])"
+								:aria-label="`为渠道 ${ch.name} 立即签到`">
+								<i data-lucide="calendar-check" aria-hidden="true"></i>
+								<span x-show="!checkinLoading[ch.id]">立即签到</span>
+								<span x-show="checkinLoading[ch.id]">签到中…</span>
+							</button>
+						</div>
+					</template>
+					<p x-show="checkinChannels.length === 0" class="empty">
                     暂无配置签到的渠道。到“渠道”页编辑目标渠道，选好插件后打开“签到”开关即可。
                 </p>
-            </div>
-            <h3 id="checkin-log-title">签到结果</h3>
-            <div class="log-area" role="log" aria-live="polite" aria-labelledby="checkin-log-title">
-                <template x-for="(line, i) in checkinLogLines" :key="i">
-                    <div :class="line.cls">
-                        <span x-text="line.time"></span>
-                        <span x-text="line.msg"></span>
-                    </div>
-                </template>
-            </div>
-        </div>
+				</div>
+				<h3 id="checkin-log-title">签到结果</h3>
+				<div class="log-area" role="log" aria-live="polite" aria-labelledby="checkin-log-title">
+					<template x-for="(line, i) in checkinLogLines" :key="i">
+						<div :class="line.cls">
+							<span x-text="line.time"></span>
+							<span x-text="line.msg"></span>
+						</div>
+					</template>
+				</div>
+			</div>
 
-        <!-- ── Logs ── -->
-        <div x-show="page === 'logs'" role="region" aria-labelledby="logs-title">
-            <div class="page-header">
-                <h2 id="logs-title">请求日志</h2>
-                <div class="page-actions">
-					<button type="button" class="btn" @click="loadLogs()" :disabled="logsLoading || logsClearing"
-						:aria-disabled="logsLoading || logsClearing">
-						<i data-lucide="rotate-cw" aria-hidden="true"></i>
-						<span x-text="logsLoading ? '刷新中…' : '刷新'"></span>
-					</button>
-					<button type="button" class="btn danger" @click="clearLogs()"
-						:disabled="logsLoading || logsClearing" :aria-disabled="logsLoading || logsClearing">
-						<i data-lucide="trash-2" aria-hidden="true"></i>
-						<span x-text="logsClearing ? '清空中…' : '清空日志'"></span>
-                    </button>
-                </div>
-            </div>
-            <h3 id="system-logs-title">系统日志</h3>
-            <div class="table-wrap desktop-only" :aria-busy="logsLoading || logsClearing">
-                <table class="table log-table" aria-labelledby="system-logs-title">
-                    <thead>
-                        <tr>
-                            <th scope="col">时间</th>
-                            <th scope="col">渠道</th>
-                            <th scope="col">状态</th>
-                            <th scope="col">耗时</th>
-                            <th scope="col">消息</th>
-                        </tr>
-                    </thead>
-                    <tbody>
-                        <template x-for="(entry, i) in logs" :key="i">
-                            <tr :class="entry.level">
-                                <td x-text="fmtTime(entry.ts)"></td>
-                                <td x-text="entry.channel ?? '-'"></td>
-                                <td x-text="entry.code ?? entry.level"></td>
-                                <td x-text="entry.ms ? entry.ms + 'ms' : '-'">
-                                </td>
-                                <td x-text="entry.msg"></td>
-                            </tr>
-                        </template>
-                    </tbody>
-                </table>
-            </div>
-            <div class="mobile-log-list mobile-only" :aria-busy="logsLoading || logsClearing">
-                <template x-for="(entry, i) in logs" :key="`mobile-log-${i}`">
-                    <article class="mobile-log-card" :class="entry.level">
-                        <div class="mobile-log-head">
-                            <span class="mobile-log-code" x-text="entry.code ?? entry.level"></span>
-                            <span class="mobile-log-time" x-text="fmtTime(entry.ts)"></span>
-                        </div>
-                        <p class="mobile-log-msg" x-text="entry.msg"></p>
-                        <div class="mobile-log-meta">
-                            <span x-text="`渠道 ${entry.channel ?? '-'}`"></span>
-                            <span x-text="entry.ms ? `${entry.ms}ms` : '耗时 -'"></span>
-                        </div>
-                    </article>
-                </template>
-            </div>
-            <p class="empty" x-show="logs.length === 0">
+			<!-- ── Logs ── -->
+			<div x-show="page === 'logs'" role="region" aria-labelledby="logs-title">
+				<div class="page-header">
+					<h2 id="logs-title">请求日志</h2>
+					<div class="page-actions">
+						<button type="button" class="btn" @click="loadLogs()"
+							:disabled="logsLoading || logsClearing"
+							:aria-disabled="logsLoading || logsClearing">
+							<i data-lucide="rotate-cw" aria-hidden="true"></i>
+							<span x-text="logsLoading ? '刷新中…' : '刷新'"></span>
+						</button>
+						<button type="button" class="btn danger" @click="clearLogs()"
+							:disabled="logsLoading || logsClearing" :aria-disabled="logsLoading || logsClearing">
+							<i data-lucide="trash-2" aria-hidden="true"></i>
+							<span x-text="logsClearing ? '清空中…' : '清空日志'"></span>
+						</button>
+					</div>
+				</div>
+				<h3 id="system-logs-title">系统日志</h3>
+				<div class="table-wrap desktop-only" :aria-busy="logsLoading || logsClearing">
+					<table class="table log-table" aria-labelledby="system-logs-title">
+						<thead>
+							<tr>
+								<th scope="col">时间</th>
+								<th scope="col">渠道</th>
+								<th scope="col">状态</th>
+								<th scope="col">耗时</th>
+								<th scope="col">消息</th>
+							</tr>
+						</thead>
+						<tbody>
+							<template x-for="(entry, i) in logs" :key="i">
+								<tr :class="entry.level">
+									<td x-text="fmtTime(entry.ts)"></td>
+									<td x-text="entry.channel ?? '-'"></td>
+									<td x-text="entry.code ?? entry.level"></td>
+									<td x-text="entry.ms ? entry.ms + 'ms' : '-'"></td>
+									<td x-text="entry.msg"></td>
+								</tr>
+							</template>
+						</tbody>
+					</table>
+				</div>
+				<div class="mobile-log-list mobile-only" :aria-busy="logsLoading || logsClearing">
+					<template x-for="(entry, i) in logs" :key="`mobile-log-${i}`">
+						<article class="mobile-log-card" :class="entry.level">
+							<div class="mobile-log-head">
+								<span class="mobile-log-code" x-text="entry.code ?? entry.level"></span>
+								<span class="mobile-log-time" x-text="fmtTime(entry.ts)"></span>
+							</div>
+							<p class="mobile-log-msg" x-text="entry.msg"></p>
+							<div class="mobile-log-meta">
+								<span x-text="`渠道 ${entry.channel ?? '-'}`"></span>
+								<span x-text="entry.ms ? `${entry.ms}ms` : '耗时 -'"></span>
+							</div>
+						</article>
+					</template>
+				</div>
+				<p class="empty" x-show="logs.length === 0">
                 暂无日志。发起一次 <code>/v1/*</code> 代理请求后点上方“刷新”即可看到记录。
             </p>
-        </div>
+			</div>
 
-        <!-- ── Settings ── -->
-        <div x-show="page === 'settings'" role="region" aria-labelledby="settings-title">
-            <h2 id="settings-title">系统设置</h2>
-            <form @submit.prevent="saveSettings()" class="form">
-                <fieldset>
-                    <legend>代理 API Key</legend>
-                    <div class="form-row">
-                        <label for="settings-proxy-key">Proxy API Key</label>
-                        <div class="key-row">
-                            <input type="text" id="settings-proxy-key" :value="freshProxyKey || settings.proxyApiKey"
-                                readonly autocomplete="off" spellcheck="false">
-							<button type="button" class="btn" @click="revealKey()"
-								:disabled="settingsSaving || proxyKeyRevealing || proxyKeyRegenerating"
-								:aria-disabled="settingsSaving || proxyKeyRevealing || proxyKeyRegenerating">
-								<i data-lucide="eye" aria-hidden="true"></i>
-								<span x-text="proxyKeyRevealing ? '读取中…' : '显示'"></span>
-							</button>
-							<button type="button" class="btn" @click="regenKey()"
-								:disabled="settingsSaving || proxyKeyRegenerating"
-								:aria-disabled="settingsSaving || proxyKeyRegenerating">
-								<i data-lucide="key-round" aria-hidden="true"></i>
-								<span x-text="proxyKeyRegenerating ? '生成中…' : '重新生成'"></span>
-                            </button>
-                        </div>
-                    </div>
-                    <div class="key-reveal" x-show="freshProxyKey" role="status" aria-live="polite">
-                        <div>
-                            <strong
-                                x-text="proxyKeyWasRegenerated ? '这是新生成的完整 Key，仅本次显示' : '这是当前完整 Key，仅本次显示'"></strong>
-                            <p x-text="`${proxyKeyHideIn} 秒后自动恢复掩码；离开“设置”页或刷新页面也会立即恢复。`"></p>
-                        </div>
-                        <div class="key-reveal-actions">
-                            <button type="button" class="btn outline" @click="copyFreshProxyKey()">
+			<!-- ── Settings ── -->
+			<div x-show="page === 'settings'" role="region" aria-labelledby="settings-title">
+				<h2 id="settings-title">系统设置</h2>
+				<form @submit.prevent="saveSettings()" class="form">
+					<fieldset>
+						<legend>代理 API Key</legend>
+						<div class="form-row">
+							<label for="settings-proxy-key">Proxy API Key</label>
+							<div class="key-row">
+								<input type="text" id="settings-proxy-key"
+									:value="freshProxyKey || settings.proxyApiKey"
+									readonly autocomplete="off" spellcheck="false">
+								<button type="button" class="btn" @click="revealKey()"
+									:disabled="settingsSaving || proxyKeyRevealing || proxyKeyRegenerating"
+									:aria-disabled="settingsSaving || proxyKeyRevealing || proxyKeyRegenerating">
+									<i data-lucide="eye" aria-hidden="true"></i>
+									<span x-text="proxyKeyRevealing ? '读取中…' : '显示'"></span>
+								</button>
+								<button type="button" class="btn" @click="regenKey()"
+									:disabled="settingsSaving || proxyKeyRegenerating"
+									:aria-disabled="settingsSaving || proxyKeyRegenerating">
+									<i data-lucide="key-round" aria-hidden="true"></i>
+									<span x-text="proxyKeyRegenerating ? '生成中…' : '重新生成'"></span>
+								</button>
+							</div>
+						</div>
+						<div class="key-reveal" x-show="freshProxyKey" role="status" aria-live="polite">
+							<div>
+								<strong
+									x-text="proxyKeyWasRegenerated ? '这是新生成的完整 Key，仅本次显示' : '这是当前完整 Key，仅本次显示'"></strong>
+								<p
+									x-text="`${proxyKeyHideIn} 秒后自动恢复掩码；离开“设置”页或刷新页面也会立即恢复。`"></p>
+							</div>
+							<div class="key-reveal-actions">
+								<button type="button" class="btn outline" @click="copyFreshProxyKey()">
                                 <i data-lucide="copy" aria-hidden="true"></i>
                                 复制 Key
                             </button>
-                            <button type="button" class="btn outline" @click="hideProxyKey()">
+								<button type="button" class="btn outline" @click="hideProxyKey()">
                                 <i data-lucide="eye-off" aria-hidden="true"></i>
                                 隐藏
                             </button>
-                        </div>
-                    </div>
-                </fieldset>
+							</div>
+						</div>
+					</fieldset>
 
-                <fieldset>
-                    <legend>管理令牌 (Admin Token)</legend>
-                    <div class="form-row">
-                        <label for="settings-admin-token">Admin Token</label>
-                        <div class="key-row">
-                            <input type="password" id="settings-admin-token" x-model="adminToken"
-                                autocomplete="current-password" spellcheck="false"
-                                placeholder="部署启用 ADMIN_TOKEN 时填写"
-                                @keydown.enter.prevent="saveAdminToken()">
-                            <button type="button" class="btn" @click="saveAdminToken()">
+					<fieldset>
+						<legend>管理令牌 (Admin Token)</legend>
+						<div class="form-row">
+							<label for="settings-admin-token">Admin Token</label>
+							<div class="key-row">
+								<input type="password" id="settings-admin-token" x-model="adminToken"
+									autocomplete="current-password" spellcheck="false"
+									placeholder="部署启用 ADMIN_TOKEN 时填写"
+									@keydown.enter.prevent="saveAdminToken()">
+								<button type="button" class="btn" @click="saveAdminToken()">
                                 <i data-lucide="shield-check" aria-hidden="true"></i>
                                 保存令牌
                             </button>
-                        </div>
-                    </div>
-                    <div class="form-row form-row-hint">
-                        <span></span>
-                        <small>
+							</div>
+						</div>
+						<div class="form-row form-row-hint">
+							<span></span>
+							<small>
                             仅当服务设置了 <code>ADMIN_TOKEN</code> 时需要。令牌保存在本浏览器
                             (<code>localStorage</code>)，随后所有管理请求会带上
                             <code>Authorization: Bearer</code>。留空并保存即可清除。
                         </small>
-                    </div>
-                </fieldset>
+						</div>
+					</fieldset>
 
-                <fieldset>
-                    <legend>邮件通知</legend>
-                    <div class="form-row">
-                        <label for="settings-smtp-host">SMTP Host:Port</label>
-                        <input type="text" id="settings-smtp-host" x-model="settings.smtpHost" autocomplete="off"
-                            spellcheck="false" placeholder="smtp.gmail.com:587">
-                    </div>
-                    <div class="form-row">
-                        <label for="settings-smtp-user">用户名</label>
-                        <input type="text" id="settings-smtp-user" x-model="settings.smtpUser" autocomplete="off"
-                            spellcheck="false">
-                    </div>
-                    <div class="form-row">
-                        <label for="settings-smtp-pass">密码</label>
-                        <input type="password" id="settings-smtp-pass" x-model="settings.smtpPass" autocomplete="off">
-                    </div>
-                    <div class="form-row">
-                        <label for="settings-smtp-to">收件地址</label>
-                        <input type="email" id="settings-smtp-to" x-model="settings.smtpTo" multiple
-                            autocomplete="off" inputmode="email" spellcheck="false" placeholder="ops@example.com">
-                        <small>多个地址用英文逗号分隔。</small>
-                    </div>
-                </fieldset>
+					<fieldset>
+						<legend>图片生成工具</legend>
+						<div class="form-row">
+							<label for="settings-image-generation-enabled">启用图片生成</label>
+							<label class="switch settings-switch">
+								<input type="checkbox" id="settings-image-generation-enabled"
+									x-model="settings.imageGenerationEnabled">
+								<span class="slider" aria-hidden="true"></span>
+							</label>
+							<small>关闭后，聊天中的模型不会再拿到生图工具，即使有可用的图片模型。</small>
+						</div>
+						<div class="form-row">
+							<label for="settings-image-generation-model">指定图片模型</label>
+							<input type="text" id="settings-image-generation-model"
+								x-model.trim="settings.imageGenerationModel" autocomplete="off" spellcheck="false"
+								placeholder="留空则自动选择"
+								:disabled="!settings.imageGenerationEnabled">
+							<small>聊天页始终选择文本模型。文本模型理解用户命令后调用工具，后端再用图片模型生成。留空时只自动选择有明确生图证据的模型（优先与当前对话同渠道），不会因渠道存在图片接口就把其中所有聊天模型当成图片模型；无模态元数据的自定义生图模型可在这里明确指定。指定模型不可达时会自动回退。</small>
+						</div>
+					</fieldset>
 
-                <fieldset>
-                    <legend>定时任务</legend>
-                    <div class="form-row">
-                        <label for="settings-checkin-cron">签到 Cron</label>
-                        <input type="text" id="settings-checkin-cron" x-model="settings.checkinCron"
-                            autocomplete="off" spellcheck="false" placeholder="0 8 * * *">
-                        <small>仅支持每天整点，例如 <code>0 8 * * *</code>；留空表示停用。保存后立即生效。</small>
-                    </div>
-                    <div class="form-row">
-                        <label for="settings-log-max-mb">日志最大 MB</label>
-                        <input type="number" id="settings-log-max-mb" x-model.number="settings.logMaxMb" min="1"
-                            max="500" step="1" inputmode="numeric">
-                        <small>重启服务后生效。</small>
-                    </div>
-                </fieldset>
+					<fieldset>
+						<legend>邮件通知</legend>
+						<div class="form-row">
+							<label for="settings-smtp-host">SMTP Host:Port</label>
+							<input type="text" id="settings-smtp-host" x-model="settings.smtpHost"
+								autocomplete="off"
+								spellcheck="false" placeholder="smtp.gmail.com:587">
+						</div>
+						<div class="form-row">
+							<label for="settings-smtp-user">用户名</label>
+							<input type="text" id="settings-smtp-user" x-model="settings.smtpUser"
+								autocomplete="off"
+								spellcheck="false">
+						</div>
+						<div class="form-row">
+							<label for="settings-smtp-pass">密码</label>
+							<input type="password" id="settings-smtp-pass" x-model="settings.smtpPass"
+								autocomplete="off">
+						</div>
+						<div class="form-row">
+							<label for="settings-smtp-to">收件地址</label>
+							<input type="email" id="settings-smtp-to" x-model="settings.smtpTo" multiple
+								autocomplete="off" inputmode="email" spellcheck="false"
+								placeholder="ops@example.com">
+							<small>多个地址用英文逗号分隔。</small>
+						</div>
+					</fieldset>
 
-                <fieldset>
-                    <legend>速率限制</legend>
-                    <div class="form-row">
-                        <label for="settings-proxy-rate-limit">代理层 (次/分/IP)</label>
-                        <input type="number" id="settings-proxy-rate-limit" x-model.number="settings.proxyRateLimit"
-                            min="0" max="10000" step="1" inputmode="numeric">
-                        <small><code>0</code> 表示不限流。保存后立即生效。</small>
-                    </div>
-                </fieldset>
+					<fieldset>
+						<legend>定时任务</legend>
+						<div class="form-row">
+							<label for="settings-checkin-cron">签到 Cron</label>
+							<input type="text" id="settings-checkin-cron" x-model="settings.checkinCron"
+								autocomplete="off" spellcheck="false" placeholder="0 8 * * *">
+							<small>仅支持每天整点，例如 <code>0 8 * * *</code>；留空表示停用。保存后立即生效。</small>
+						</div>
+						<div class="form-row">
+							<label for="settings-log-max-mb">日志最大 MB</label>
+							<input type="number" id="settings-log-max-mb" x-model.number="settings.logMaxMb"
+								min="1"
+								max="500" step="1" inputmode="numeric">
+							<small>重启服务后生效。</small>
+						</div>
+					</fieldset>
 
-                <div>
-					<button type="submit" class="btn" :disabled="settingsSaving || proxyKeyRegenerating"
-						:aria-disabled="settingsSaving || proxyKeyRegenerating">
-                        <i data-lucide="save" aria-hidden="true"></i>
-						<span x-text="settingsSaving ? '保存中…' : '保存设置'"></span>
-                    </button>
-                    <span class="save-msg" x-show="saveMsg" x-text="saveMsg" role="status" aria-live="polite"></span>
-                </div>
-            </form>
-        </div>
-    </main>
+					<fieldset>
+						<legend>速率限制</legend>
+						<div class="form-row">
+							<label for="settings-proxy-rate-limit">代理层 (次/分/IP)</label>
+							<input type="number" id="settings-proxy-rate-limit"
+								x-model.number="settings.proxyRateLimit"
+								min="0" max="10000" step="1" inputmode="numeric">
+							<small><code>0</code> 表示不限流。保存后立即生效。</small>
+						</div>
+					</fieldset>
 
-    <!-- ── Channel Modal ── -->
-    <div class="modal-overlay" x-show="modal.open" @click.self="requestCloseModal()"
-        @keydown.escape.window="modal.open && requestCloseModal()">
-        <div class="modal channel-modal" x-show="modal.open" x-ref="channelModal" role="dialog" aria-modal="true"
-            aria-labelledby="channel-modal-title"
-            @keydown.tab="trapModalFocus($event)"
-            x-effect="modal.open && focusModal()">
-            <h3 id="channel-modal-title" x-text="modal.isNew ? '新增渠道' : '编辑渠道'"></h3>
-            <div class="modal-tabs">
-                <button type="button" class="modal-tab" :class="{ active: modal.tab === 'manual' }"
-                    :aria-current="modal.tab === 'manual' ? 'true' : 'false'"
-                    @click="modal.tab = 'manual'">
+					<div>
+						<button type="submit" class="btn" :disabled="settingsSaving || proxyKeyRegenerating"
+							:aria-disabled="settingsSaving || proxyKeyRegenerating">
+							<i data-lucide="save" aria-hidden="true"></i>
+							<span x-text="settingsSaving ? '保存中…' : '保存设置'"></span>
+						</button>
+						<span class="save-msg" x-show="saveMsg" x-text="saveMsg" role="status"
+							aria-live="polite"></span>
+					</div>
+				</form>
+			</div>
+		</main>
+
+		<!-- ── Channel Modal ── -->
+		<div class="modal-overlay" x-show="modal.open" @click.self="requestCloseModal()"
+			@keydown.escape.window="modal.open && requestCloseModal()">
+			<div class="modal channel-modal" x-show="modal.open" x-ref="channelModal" role="dialog"
+				aria-modal="true"
+				aria-labelledby="channel-modal-title"
+				@keydown.tab="trapModalFocus($event)"
+				x-effect="modal.open && focusModal()">
+				<h3 id="channel-modal-title" x-text="modal.isNew ? '新增渠道' : '编辑渠道'"></h3>
+				<div class="modal-tabs" role="group" aria-label="渠道配置方式">
+					<button type="button" class="modal-tab" :class="{ active: modal.tab === 'manual' }"
+						:aria-pressed="modal.tab === 'manual'"
+						@click="modal.tab = 'manual'">
                     手动填写
                 </button>
-                <button type="button" class="modal-tab" :class="{ active: modal.tab === 'import' }"
-                    :aria-current="modal.tab === 'import' ? 'true' : 'false'"
-                    @click="modal.tab = 'import'">
+					<button type="button" class="modal-tab" :class="{ active: modal.tab === 'import' }"
+						:aria-pressed="modal.tab === 'import'"
+						@click="modal.tab = 'import'">
                     快速导入
                 </button>
-                <button type="button" class="modal-tab" :class="{ active: modal.tab === 'template' }"
-                    :aria-current="modal.tab === 'template' ? 'true' : 'false'"
-                    @click="modal.tab = 'template'">
+					<button type="button" class="modal-tab" :class="{ active: modal.tab === 'template' }"
+						:aria-pressed="modal.tab === 'template'"
+						@click="modal.tab = 'template'">
                     复制模板
                 </button>
-            </div>
-            <form @submit.prevent="saveChannel()" class="form">
-                <div class="import-panel" x-show="modal.tab === 'import'">
-                    <div class="import-format-tabs">
-                        <button type="button" class="import-format-tab"
-                            :class="{ active: modal.importFormat === 'newapi' }"
-                            :aria-current="modal.importFormat === 'newapi' ? 'true' : 'false'"
-                            @click="modal.importFormat = 'newapi'">
+				</div>
+				<form @submit.prevent="saveChannel()" class="form">
+					<div class="import-panel" x-show="modal.tab === 'import'">
+						<div class="import-format-tabs">
+							<button type="button" class="import-format-tab"
+								:class="{ active: modal.importFormat === 'newapi' }"
+								:aria-current="modal.importFormat === 'newapi' ? 'true' : 'false'"
+								@click="modal.importFormat = 'newapi'">
                             newapi
                         </button>
-                    </div>
-                    <div class="form-row">
-                        <label for="import-compat-type">兼容格式</label>
-                        <select id="import-compat-type" x-model="modal.importType">
-                            <option value="openai">OpenAI</option>
-                            <option value="claude">Anthropic</option>
-                            <option value="openai+claude">
+						</div>
+						<div class="form-row">
+							<label for="import-compat-type">兼容格式</label>
+							<select id="import-compat-type" x-model="modal.importType">
+								<option value="openai">OpenAI</option>
+								<option value="claude">Anthropic</option>
+								<option value="openai+claude">
                                 OpenAI + Anthropic
                             </option>
-                        </select>
-                    </div>
-                    <div class="form-row">
-                        <label for="import-raw">粘贴配置</label>
-                        <textarea id="import-raw" x-model="modal.importRaw" rows="7" spellcheck="false"
-                            placeholder='{"_type":"newapi_channel_conn","key":"sk-***","url":"https://coderelay.cn"}'></textarea>
-                    </div>
-                    <div class="import-help">
-                        <p>
+							</select>
+						</div>
+						<div class="form-row">
+							<label for="import-raw">粘贴配置</label>
+							<textarea id="import-raw" x-model="modal.importRaw" rows="7" spellcheck="false"
+								placeholder='{"_type":"newapi_channel_conn","key":"sk-***","url":"https://coderelay.cn"}'></textarea>
+						</div>
+						<div class="import-help">
+							<p>
                             <code>newapi_channel_conn</code> 支持 OpenAI /
                             Anthropic 两种兼容方式。
                         </p>
-                        <p>
+							<p>
                             导入为 OpenAI 时会自动把地址写成 <code>/v1</code> 版本。
                         </p>
-                    </div>
-                    <p class="import-error" x-show="modal.importError" x-text="modal.importError" role="alert">
-                    </p>
-                    <div class="modal-actions">
-                        <button type="button" class="btn" @click="importChannelConfig()">
+						</div>
+						<p class="import-error" x-show="modal.importError" x-text="modal.importError"
+							role="alert"></p>
+						<div class="modal-actions">
+							<button type="button" class="btn" @click="importChannelConfig()">
                             导入到表单
                         </button>
-                        <button type="button" class="btn outline" @click="requestCloseModal()">
+							<button type="button" class="btn outline" @click="requestCloseModal()">
                             取消
                         </button>
-                    </div>
-                </div>
+						</div>
+					</div>
 
-                <div class="import-panel" x-show="modal.tab === 'template'">
-                    <div class="template-picker" role="radiogroup" aria-label="选择要复制的模板渠道">
-                        <template x-for="channel in channels.filter((item) => item.id !== modal.data.id)"
-                            :key="`template-${channel.id}`">
-                            <label class="template-option">
-                                <input type="radio" name="template-channel" x-model="modal.data.templateChannelId"
-                                    :value="channel.id">
-                                <span class="template-option-copy">
-                                    <strong x-text="channel.name"></strong>
-                                    <span
-                                        x-text="channel.type === 'openai+claude' ? 'OpenAI + Claude' : channel.type === 'openai+claude-compatible' ? 'OpenAI + Claude 兼容' : channel.type === 'claude-compatible' ? 'Claude 兼容' : channel.type"></span>
-                                    <code x-text="channel.baseUrl"></code>
-                                </span>
-                            </label>
-                        </template>
-                    </div>
-                    <p class="import-error" x-show="modal.templateError" x-text="modal.templateError" role="alert">
-                    </p>
-                    <div class="modal-actions">
-                        <button type="button" class="btn"
-                            @click="modal.data.templateChannelId ? (modal.templateError = '', applyChannelTemplate(modal.data.templateChannelId, { jumpBack: true })) : (modal.templateError = '请选择一个模板渠道')">
+					<div class="import-panel" x-show="modal.tab === 'template'">
+						<div class="template-picker" role="radiogroup" aria-label="选择要复制的模板渠道">
+							<template x-for="channel in channels.filter((item) => item.id !== modal.data.id)"
+								:key="`template-${channel.id}`">
+								<label class="template-option">
+									<input type="radio" name="template-channel" x-model="modal.data.templateChannelId"
+										:value="channel.id">
+									<span class="template-option-copy">
+										<strong x-text="channel.name"></strong>
+										<span
+											x-text="channel.type === 'openai+claude' ? 'OpenAI + Claude' : channel.type === 'openai+claude-compatible' ? 'OpenAI + Claude 兼容' : channel.type === 'claude-compatible' ? 'Claude 兼容' : channel.type"></span>
+										<code x-text="channel.baseUrl"></code>
+									</span>
+								</label>
+							</template>
+						</div>
+						<p class="import-error" x-show="modal.templateError" x-text="modal.templateError"
+							role="alert"></p>
+						<div class="modal-actions">
+							<button type="button" class="btn"
+								@click="modal.data.templateChannelId ? (modal.templateError = '', applyChannelTemplate(modal.data.templateChannelId, { jumpBack: true })) : (modal.templateError = '请选择一个模板渠道')">
                             复制到表单
                         </button>
-                        <button type="button" class="btn outline" @click="requestCloseModal()">
+							<button type="button" class="btn outline" @click="requestCloseModal()">
                             取消
                         </button>
-                    </div>
-                </div>
+						</div>
+					</div>
 
-                <div class="channel-manual-panel" x-show="modal.tab === 'manual'">
-                    <div class="form-row">
-                        <label for="channel-name">名称 *</label>
-                        <input type="text" id="channel-name" x-model="modal.data.name" required aria-required="true"
-                            autocomplete="off" spellcheck="false">
-                    </div>
-                    <div class="form-row">
-                        <label for="channel-type">类型 *</label>
-                        <select id="channel-type" x-model="modal.data.type" aria-required="true">
-                            <option value="openai">OpenAI 兼容接口</option>
-                            <option value="claude">Claude 官方接口</option>
-                            <option value="claude-compatible">
+					<div class="channel-manual-panel" x-show="modal.tab === 'manual'">
+						<div class="form-row">
+							<label for="channel-name">名称 *</label>
+							<input type="text" id="channel-name" x-model="modal.data.name" required
+								aria-required="true"
+								autocomplete="off" spellcheck="false">
+						</div>
+						<div class="form-row">
+							<label for="channel-type">类型 *</label>
+							<select id="channel-type" x-model="modal.data.type" aria-required="true">
+								<option value="openai">OpenAI 兼容接口</option>
+								<option value="claude">Claude 官方接口</option>
+								<option value="claude-compatible">
                                 Claude 兼容接口 (第三方)
                             </option>
-                            <option value="openai+claude">
+								<option value="openai+claude">
                                 OpenAI + Claude 双接口
                             </option>
-                            <option value="openai+claude-compatible">
+								<option value="openai+claude-compatible">
                                 OpenAI + Claude 兼容双接口
                             </option>
-                        </select>
-                    </div>
-                <div class="form-row">
-                    <label for="channel-base-url"
-                        x-text="(modal.data.type === 'openai+claude' || modal.data.type === 'openai+claude-compatible') ? 'Base URL (OpenAI) *' : 'Base URL *'"></label>
-                    <input type="url" id="channel-base-url" x-model="modal.data.baseUrl"
-                        placeholder="https://api.openai.com" required aria-required="true" autocomplete="off"
-                        inputmode="url" spellcheck="false">
-                </div>
-                <div class="form-row"
-                    x-show="modal.data.type === 'openai+claude' || modal.data.type === 'openai+claude-compatible'">
-                    <label for="channel-base-url-claude">Base URL (Claude) *</label>
-                    <input type="url" id="channel-base-url-claude" x-model="modal.data.baseUrlClaude"
-                        placeholder="https://api.anthropic.com" autocomplete="off" inputmode="url" spellcheck="false"
-                        :required="modal.data.type === 'openai+claude' || modal.data.type === 'openai+claude-compatible'"
-                        :aria-required="modal.data.type === 'openai+claude' || modal.data.type === 'openai+claude-compatible'">
-                </div>
-                <div class="form-row">
-                    <label for="channel-api-key" x-text="modalRequiresApiKey() ? 'API Key *' : 'API Key'"></label>
-                    <input type="password" id="channel-api-key" x-model="modal.data.apiKey" autocomplete="off"
-                        :required="modalRequiresApiKey()" :aria-required="modalRequiresApiKey()">
-                </div>
-                <div class="form-row inline">
-                    <label for="channel-cooldown">冷却时长</label>
-                    <input type="text" id="channel-cooldown" x-model.trim="modal.data.cooldownDuration"
-                        autocomplete="off" spellcheck="false" placeholder="0 / 30s / 5m / 2h / 1d">
-                </div>
-                <div class="form-row inline">
-                    <label for="channel-treat401">401 重试</label>
-                    <label class="switch">
-                        <input type="checkbox" id="channel-treat401" x-model="modal.data.treat401AsCooldown">
-                        <span class="slider"></span>
-                    </label>
-                </div>
-                <div class="form-row form-row-hint">
-                    <span></span>
-                    <small>
+							</select>
+						</div>
+						<div class="form-row channel-connection-field">
+							<label for="channel-base-url"
+								x-text="(modal.data.type === 'openai+claude' || modal.data.type === 'openai+claude-compatible') ? 'Base URL (OpenAI) *' : 'Base URL *'"></label>
+							<input type="url" id="channel-base-url" x-model="modal.data.baseUrl"
+								placeholder="https://api.openai.com" required aria-required="true"
+								autocomplete="off"
+								inputmode="url" spellcheck="false">
+						</div>
+						<div class="form-row channel-connection-field"
+							x-show="modal.data.type === 'openai+claude' || modal.data.type === 'openai+claude-compatible'">
+							<label for="channel-base-url-claude">Base URL (Claude) *</label>
+							<input type="url" id="channel-base-url-claude" x-model="modal.data.baseUrlClaude"
+								placeholder="https://api.anthropic.com" autocomplete="off" inputmode="url"
+								spellcheck="false"
+								:required="modal.data.type === 'openai+claude' || modal.data.type === 'openai+claude-compatible'"
+								:aria-required="modal.data.type === 'openai+claude' || modal.data.type === 'openai+claude-compatible'">
+						</div>
+						<div class="form-row channel-connection-field">
+							<label for="channel-api-key"
+								x-text="modalRequiresApiKey() ? 'API Key *' : 'API Key'"></label>
+							<input type="password" id="channel-api-key" x-model="modal.data.apiKey"
+								autocomplete="off"
+								:required="modalRequiresApiKey()" :aria-required="modalRequiresApiKey()">
+						</div>
+						<div class="form-row inline">
+							<label for="channel-cooldown">冷却时长</label>
+							<input type="text" id="channel-cooldown" x-model.trim="modal.data.cooldownDuration"
+								autocomplete="off" spellcheck="false" placeholder="0 / 30s / 5m / 2h / 1d">
+						</div>
+						<div class="form-row inline">
+							<label for="channel-treat401">401 重试</label>
+							<label class="switch">
+								<input type="checkbox" id="channel-treat401"
+									x-model="modal.data.treat401AsCooldown">
+								<span class="slider"></span>
+							</label>
+						</div>
+						<div class="form-row form-row-hint">
+							<span></span>
+							<small>
                         <code>0</code>表示无限重试；其他值必须带单位。开启后 <code>401</code>会按限流处理。
                     </small>
-                </div>
-                <div class="form-row form-row-block">
-                    <label for="channel-manual-model">手动模型列表</label>
-                    <div class="manual-models-editor">
-                        <div class="manual-models-hint">
+						</div>
+						<div class="form-row form-row-block">
+							<label for="channel-manual-model">手动模型列表</label>
+							<div class="manual-models-editor">
+								<div class="manual-models-hint">
                             设置后将替代自动拉取的模型列表（claude 类型必填）。
                         </div>
-                        <div class="manual-models-input-row">
-                            <input type="text" id="channel-manual-model" class="manual-model-input"
-                                autocomplete="off" spellcheck="false" placeholder="输入模型名，回车或点 + 添加"
-                                x-model="modal.manualModelInput" @keydown.enter.prevent="addManualModel()">
-                            <button type="button" class="btn" @click="addManualModel()" aria-label="添加模型">+</button>
-                        </div>
-                        <div class="manual-models-tags"
-                            x-show="modal.data.manualModels && modal.data.manualModels.length > 0">
-                            <template x-for="(model, idx) in (modal.data.manualModels ?? [])" :key="idx">
-                                <span class="manual-model-tag">
-                                    <span x-text="model"></span>
-                                    <button type="button" class="manual-model-tag-remove"
-                                        @click="removeManualModel(idx)" :title="`删除模型 ${model}`"
-                                        :aria-label="`删除模型 ${model}`">×</button>
-                                </span>
-                            </template>
-                        </div>
-                    </div>
-                </div>
-                <div class="form-row form-row-block" role="group" aria-labelledby="channel-mapping-label">
-                    <label id="channel-mapping-label">模型映射</label>
-                    <div class="mapping-editor">
-                        <div class="mapping-toolbar">
-                            <div class="flex-box">
-                                <div class="mapping-toolbar-copy">
-                                    <strong>渠道内模型映射</strong>
-                                    <span>请求模型 -&gt; 上游模型 建议先拉模型建议。</span>
-                                </div>
-                                <div class="mapping-toolbar-actions">
-                                    <button type="button" class="btn outline" @click="fetchModelSuggestions()"
-                                        :disabled="modal.fetchingModelSuggestions || modal.saving"
-                                        :aria-disabled="modal.fetchingModelSuggestions || modal.saving">
-                                        <span x-text="modal.fetchingModelSuggestions ? '检索中…' : '检索模型'"></span>
-                                    </button>
-                                    <button type="button" class="btn" @click="addModelMappingRow()">
+								<div class="manual-models-input-row">
+									<input type="text" id="channel-manual-model" class="manual-model-input"
+										autocomplete="off" spellcheck="false" placeholder="输入模型名，回车或点 + 添加"
+										x-model="modal.manualModelInput" @keydown.enter.prevent="addManualModel()">
+									<button type="button" class="btn" @click="addManualModel()"
+										aria-label="添加模型">+</button>
+								</div>
+								<div class="manual-models-tags"
+									x-show="modal.data.manualModels && modal.data.manualModels.length > 0">
+									<template x-for="(model, idx) in (modal.data.manualModels ?? [])" :key="idx">
+										<span class="manual-model-tag">
+											<span x-text="model"></span>
+											<button type="button" class="manual-model-tag-remove"
+												@click="removeManualModel(idx)" :title="`删除模型 ${model}`"
+												:aria-label="`删除模型 ${model}`">×</button>
+										</span>
+									</template>
+								</div>
+							</div>
+						</div>
+						<div class="form-row form-row-block" role="group"
+							aria-labelledby="channel-mapping-label">
+							<label id="channel-mapping-label">模型映射</label>
+							<div class="mapping-editor">
+								<div class="mapping-toolbar">
+									<div class="flex-box">
+										<div class="mapping-toolbar-copy">
+											<strong>渠道内模型映射</strong>
+											<span>请求模型 -&gt; 上游模型 建议先拉模型建议。</span>
+										</div>
+										<div class="mapping-toolbar-actions">
+											<button type="button" class="btn outline" @click="fetchModelSuggestions()"
+												:disabled="modal.fetchingModelSuggestions || modal.saving"
+												:aria-disabled="modal.fetchingModelSuggestions || modal.saving">
+												<span
+													x-text="modal.fetchingModelSuggestions ? '检索中…' : '检索模型'"></span>
+											</button>
+											<button type="button" class="btn" @click="addModelMappingRow()">
                                         + 添加映射
                                     </button>
-                                </div>
-                            </div>
+										</div>
+									</div>
 
+									<!-- Mappings Presets -->
+									<div class="mapping-presets" role="group" aria-labelledby="mapping-presets-label">
+										<span class="preset-label" id="mapping-presets-label">模型映射预设:</span>
+										<button type="button" class="preset-btn"
+											@click="applyMappingPreset('openai')">OpenAI</button>
+										<button type="button" class="preset-btn"
+											@click="applyMappingPreset('claude')">Claude</button>
+										<button type="button" class="preset-btn"
+											@click="applyMappingPreset('deepseek')">DeepSeek</button>
+										<button type="button" class="preset-btn"
+											@click="applyMappingPreset('gemini')">Gemini</button>
+										<button type="button" class="preset-btn warn"
+											@click="clearAllMappings()">清空映射</button>
+									</div>
 
-                            <!-- Mappings Presets -->
-                            <div class="mapping-presets" role="group" aria-labelledby="mapping-presets-label">
-                                <span class="preset-label" id="mapping-presets-label">模型映射预设:</span>
-                                <button type="button" class="preset-btn"
-                                    @click="applyMappingPreset('openai')">OpenAI</button>
-                                <button type="button" class="preset-btn"
-                                    @click="applyMappingPreset('claude')">Claude</button>
-                                <button type="button" class="preset-btn"
-                                    @click="applyMappingPreset('deepseek')">DeepSeek</button>
-                                <button type="button" class="preset-btn"
-                                    @click="applyMappingPreset('gemini')">Gemini</button>
-                                <button type="button" class="preset-btn warn" @click="clearAllMappings()">清空映射</button>
-                            </div>
+									<div class="mapping-list">
+										<p class="mapping-error" x-show="modal.modelSuggestionsError" role="alert"
+											x-text="modal.modelSuggestionsError"></p>
 
-                            <div class="mapping-list">
-                                <p class="mapping-error" x-show="modal.modelSuggestionsError" role="alert"
-                                    x-text="modal.modelSuggestionsError">
-                                </p>
+										<div class="mapping-hints"
+											x-show="modal.aggregateModels.length || modal.upstreamModels.length">
+											<span class="mapping-hint-chip" x-show="modal.aggregateModels.length > 0"
+												x-text="`聚合建议 ${modal.aggregateModels.length}`"></span>
+											<span class="mapping-hint-chip" x-show="modal.upstreamModels.length > 0"
+												x-text="`上游建议 ${modal.upstreamModels.length}`"></span>
+										</div>
 
-                                <div class="mapping-hints" x-show="modal.aggregateModels.length || modal.upstreamModels.length">
-                                    <span class="mapping-hint-chip" x-show="modal.aggregateModels.length > 0"
-                                        x-text="`聚合建议 ${modal.aggregateModels.length}`"></span>
-                                    <span class="mapping-hint-chip" x-show="modal.upstreamModels.length > 0"
-                                        x-text="`上游建议 ${modal.upstreamModels.length}`"></span>
-                                </div>
+										<div class="mapping-empty" x-show="modal.mappingRows.length === 0">
+											<span>还没有映射规则。</span>
+											<span>点“添加映射”后可直接从建议里补全。</span>
+										</div>
 
-                                <div class="mapping-empty" x-show="modal.mappingRows.length === 0">
-                                    <span>还没有映射规则。</span>
-                                    <span>点“添加映射”后可直接从建议里补全。</span>
-                                </div>
+										<div class="mapping-list" x-show="modal.mappingRows.length > 0">
+											<template x-for="(row, rowIndex) in modal.mappingRows"
+												:key="`mapping-${rowIndex}`">
+												<div class="mapping-row">
+													<div class="mapping-cell">
+														<span class="mapping-label">请求模型</span>
+														<div class="combo-box" @click.outside="closeMappingSuggestions()">
+															<input type="text" x-model="row.source" placeholder="如 gpt-5.4"
+																:aria-label="`第 ${rowIndex + 1} 条映射的请求模型`"
+																autocomplete="off" spellcheck="false"
+																@focus="openMappingSuggestions(rowIndex, 'source')"
+																@input="openMappingSuggestions(rowIndex, 'source')"
+																@keydown="handleMappingKeydown($event, rowIndex, 'source')">
+															<div class="combo-panel"
+																x-show="isMappingSuggestionsOpen(rowIndex, 'source') && filteredMappingSuggestions(rowIndex, 'source').length > 0"
+																@mousedown.prevent>
+																<template
+																	x-for="item in filteredMappingSuggestions(rowIndex, 'source')"
+																	:key="`source-${rowIndex}-${item.value}`">
+																	<button type="button" class="combo-item"
+																		@mousedown.prevent="applyMappingSuggestion(rowIndex, 'source', item.value)">
+																		<span class="combo-value" x-text="item.value"></span>
+																		<span class="combo-meta" x-text="item.source"></span>
+																	</button>
+																</template>
+															</div>
+														</div>
+													</div>
 
-                                <div class="mapping-list" x-show="modal.mappingRows.length > 0">
-                                    <template x-for="(row, rowIndex) in modal.mappingRows" :key="`mapping-${rowIndex}`">
-                                        <div class="mapping-row">
-                                            <div class="mapping-cell">
-                                                <span class="mapping-label">请求模型</span>
-                                                <div class="combo-box" @click.outside="closeMappingSuggestions()">
-                                                    <input type="text" x-model="row.source" placeholder="如 gpt-5.4"
-                                                        :aria-label="`第 ${rowIndex + 1} 条映射的请求模型`"
-                                                        autocomplete="off" spellcheck="false"
-                                                        @focus="openMappingSuggestions(rowIndex, 'source')"
-                                                        @input="openMappingSuggestions(rowIndex, 'source')"
-                                                        @keydown="handleMappingKeydown($event, rowIndex, 'source')">
-                                                    <div class="combo-panel"
-                                                        x-show="isMappingSuggestionsOpen(rowIndex, 'source') && filteredMappingSuggestions(rowIndex, 'source').length > 0"
-                                                        @mousedown.prevent>
-                                                        <template
-                                                            x-for="item in filteredMappingSuggestions(rowIndex, 'source')"
-                                                            :key="`source-${rowIndex}-${item.value}`">
-                                                            <button type="button" class="combo-item"
-                                                                @mousedown.prevent="applyMappingSuggestion(rowIndex, 'source', item.value)">
-                                                                <span class="combo-value" x-text="item.value"></span>
-                                                                <span class="combo-meta" x-text="item.source"></span>
-                                                            </button>
-                                                        </template>
-                                                    </div>
-                                                </div>
-                                            </div>
+													<div class="mapping-arrow" aria-hidden="true">→</div>
 
-                                            <div class="mapping-arrow" aria-hidden="true">→</div>
+													<div class="mapping-cell">
+														<span class="mapping-label">上游模型</span>
+														<div class="combo-box" @click.outside="closeMappingSuggestions()">
+															<input type="text" x-model="row.target"
+																placeholder="如 claude-opus-4-8"
+																:aria-label="`第 ${rowIndex + 1} 条映射的上游模型`"
+																autocomplete="off" spellcheck="false"
+																@focus="openMappingSuggestions(rowIndex, 'target')"
+																@input="openMappingSuggestions(rowIndex, 'target')"
+																@keydown="handleMappingKeydown($event, rowIndex, 'target')">
+															<div class="combo-panel"
+																x-show="isMappingSuggestionsOpen(rowIndex, 'target') && filteredMappingSuggestions(rowIndex, 'target').length > 0"
+																@mousedown.prevent>
+																<template
+																	x-for="item in filteredMappingSuggestions(rowIndex, 'target')"
+																	:key="`target-${rowIndex}-${item.value}`">
+																	<button type="button" class="combo-item"
+																		@mousedown.prevent="applyMappingSuggestion(rowIndex, 'target', item.value)">
+																		<span class="combo-value" x-text="item.value"></span>
+																		<span class="combo-meta" x-text="item.source"></span>
+																	</button>
+																</template>
+															</div>
+														</div>
+													</div>
 
-                                            <div class="mapping-cell">
-                                                <span class="mapping-label">上游模型</span>
-                                                <div class="combo-box" @click.outside="closeMappingSuggestions()">
-                                                    <input type="text" x-model="row.target"
-                                                        placeholder="如 claude-opus-4-8"
-                                                        :aria-label="`第 ${rowIndex + 1} 条映射的上游模型`"
-                                                        autocomplete="off" spellcheck="false"
-                                                        @focus="openMappingSuggestions(rowIndex, 'target')"
-                                                        @input="openMappingSuggestions(rowIndex, 'target')"
-                                                        @keydown="handleMappingKeydown($event, rowIndex, 'target')">
-                                                    <div class="combo-panel"
-                                                        x-show="isMappingSuggestionsOpen(rowIndex, 'target') && filteredMappingSuggestions(rowIndex, 'target').length > 0"
-                                                        @mousedown.prevent>
-                                                        <template
-                                                            x-for="item in filteredMappingSuggestions(rowIndex, 'target')"
-                                                            :key="`target-${rowIndex}-${item.value}`">
-                                                            <button type="button" class="combo-item"
-                                                                @mousedown.prevent="applyMappingSuggestion(rowIndex, 'target', item.value)">
-                                                                <span class="combo-value" x-text="item.value"></span>
-                                                                <span class="combo-meta" x-text="item.source"></span>
-                                                            </button>
-                                                        </template>
-                                                    </div>
-                                                </div>
-                                            </div>
-
-                                            <button type="button" class="mapping-remove"
-                                                @click="removeModelMappingRow(rowIndex)"
-                                                :title="`删除第 ${rowIndex + 1} 条映射`"
-                                                :aria-label="`删除第 ${rowIndex + 1} 条映射`">
+													<button type="button" class="mapping-remove"
+														@click="removeModelMappingRow(rowIndex)"
+														:title="`删除第 ${rowIndex + 1} 条映射`"
+														:aria-label="`删除第 ${rowIndex + 1} 条映射`">
                                                 删除
                                             </button>
-                                        </div>
-                                    </template>
-                                </div>
-                            </div>
-                        </div>
-                    </div>
-                </div>
-                        <div class="form-row inline">
-                            <label for="channel-priority">优先级</label>
-                            <input type="number" id="channel-priority" x-model.number="modal.data.priority" min="1"
-                                max="999" step="1" inputmode="numeric">
-                        </div>
-                        <div class="form-row inline">
-                            <label for="channel-enabled">启用</label>
-                            <label class="switch">
-                                <input type="checkbox" id="channel-enabled" x-model="modal.data.enabled">
-                                <span class="slider"></span>
-                            </label>
-                        </div>
+												</div>
+											</template>
+										</div>
+									</div>
+								</div>
+							</div>
+						</div>
+						<div class="form-row inline">
+							<label for="channel-priority">优先级</label>
+							<input type="number" id="channel-priority" x-model.number="modal.data.priority"
+								min="1"
+								max="999" step="1" inputmode="numeric">
+						</div>
+						<div class="form-row inline">
+							<label for="channel-enabled">启用</label>
+							<label class="switch">
+								<input type="checkbox" id="channel-enabled" x-model="modal.data.enabled">
+								<span class="slider"></span>
+							</label>
+						</div>
 
-                        <!-- Plugin -->
-                        <div class="form-row inline">
-                            <label for="channel-plugin">插件</label>
-                            <select id="channel-plugin" x-model="modal.data.pluginId" @change="changePlugin()">
-                                <option value="">无</option>
-                                <template x-for="p in plugins" :key="p.id">
-                                    <option :value="p.id"
-                                        x-text="p.name + (p.description ? ' — ' + p.description : '')">
-                                    </option>
-                                </template>
-                            </select>
-                        </div>
-                        <div class="form-row inline">
-                            <label for="channel-checkin">签到</label>
-                            <label class="switch">
-                                <input type="checkbox" id="channel-checkin" x-model="modal.data.checkinEnabled">
-                                <span class="slider"></span>
-                            </label>
-                        </div>
+						<!-- Plugin -->
+						<div class="form-row inline">
+							<label for="channel-plugin">插件</label>
+							<select id="channel-plugin" x-model="modal.data.pluginId" @change="changePlugin()">
+								<option value="">无</option>
+								<template x-for="p in plugins" :key="p.id">
+									<option :value="p.id"
+										x-text="p.name + (p.description ? ' — ' + p.description : '')"></option>
+								</template>
+							</select>
+						</div>
+						<div class="form-row inline">
+							<label for="channel-checkin">签到</label>
+							<label class="switch">
+								<input type="checkbox" id="channel-checkin" x-model="modal.data.checkinEnabled">
+								<span class="slider"></span>
+							</label>
+						</div>
 
-                        <!-- Dynamic plugin extra fields -->
-                        <template x-if="modal.pluginFields.length > 0">
-                            <div class="plugin-fields">
-                                <h4 x-text="modal.pluginName"></h4>
-                                <template x-for="f in modal.pluginFields" :key="f.key">
-                                    <div class="form-row">
-                                        <label :for="`plugin-field-${f.key}`" x-text="f.label"></label>
+						<!-- Dynamic plugin extra fields -->
+						<template x-if="modal.pluginFields.length > 0">
+							<div class="plugin-fields">
+								<h4 x-text="modal.pluginName"></h4>
+								<template x-for="f in modal.pluginFields" :key="f.key">
+									<div class="form-row">
+										<label :for="`plugin-field-${f.key}`" x-text="f.label"></label>
 										<template x-if="f.type === 'select'">
 											<select :id="`plugin-field-${f.key}`"
 												:value="modal.data.pluginExtra[f.key] ?? ''"
@@ -1167,7 +1217,8 @@
 											</label>
 										</template>
 										<template x-if="f.type !== 'select' && f.type !== 'boolean'">
-											<input :type="f.type === 'password' ? 'password' : (f.type === 'number' ? 'number' : 'text')"
+											<input
+												:type="f.type === 'password' ? 'password' : (f.type === 'number' ? 'number' : 'text')"
 												:id="`plugin-field-${f.key}`"
 												:placeholder="f.placeholder ?? ''" :required="f.required"
 												:aria-required="Boolean(f.required)"
@@ -1177,36 +1228,35 @@
 												@input="modal.data.pluginExtra[f.key] = f.type === 'number' ? $event.target.valueAsNumber : $event.target.value">
 										</template>
 										<small x-show="f.hint" x-text="f.hint"></small>
-                                    </div>
-                                </template>
-                            </div>
-                        </template>
+									</div>
+								</template>
+							</div>
+						</template>
 
-                        <div class="form-row form-row-block">
-                            <label for="channel-notes">备注</label>
-                            <textarea id="channel-notes" x-model="modal.data.notes" placeholder="可选说明"
-                                rows="3"></textarea>
-                        </div>
+						<div class="form-row form-row-block">
+							<label for="channel-notes">备注</label>
+							<textarea id="channel-notes" x-model="modal.data.notes" placeholder="可选说明"
+								rows="3"></textarea>
+						</div>
 
-                        <div class="modal-actions">
-                            <button type="submit" class="btn"
-                                :disabled="modal.saving || modal.fetchingModelSuggestions"
-                                :aria-disabled="modal.saving || modal.fetchingModelSuggestions">
-                                <span x-text="modal.saving ? '保存中…' : '保存'"></span>
-                            </button>
-                            <button type="button" class="btn outline" @click="requestCloseModal()"
-                                :disabled="modal.saving" :aria-disabled="modal.saving">
+						<div class="modal-actions">
+							<button type="submit" class="btn"
+								:disabled="modal.saving || modal.fetchingModelSuggestions"
+								:aria-disabled="modal.saving || modal.fetchingModelSuggestions">
+								<span x-text="modal.saving ? '保存中…' : '保存'"></span>
+							</button>
+							<button type="button" class="btn outline" @click="requestCloseModal()"
+								:disabled="modal.saving" :aria-disabled="modal.saving">
                                 取消
                             </button>
-                        </div>
-                </div>
-            </form>
-        </div>
-    </div>
+						</div>
+					</div>
+				</form>
+			</div>
+		</div>
 
-    <!-- Toast -->
-    <div class="toast" x-show="toast.show" x-text="toast.msg" :class="toast.type" role="status"
-        aria-live="polite" aria-atomic="true">
-    </div></body>
-
+		<!-- Toast -->
+		<div class="toast" x-show="toast.show" x-text="toast.msg" :class="toast.type" role="status"
+			aria-live="polite" aria-atomic="true"></div>
+	</body>
 </html>

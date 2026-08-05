@@ -12,8 +12,9 @@ import type {
 import type { Channel } from "../../types/channel.ts"
 import { isServable, normalizeBaseUrl } from "../compat.ts"
 import { drain, fetchWithTimeout, readResponseBody } from "../../util/http.ts"
-import { boundText, log, redactText } from "../../util/log.ts"
+import { boundText, log, redactText, redactValues } from "../../util/log.ts"
 import { normalizeModelId, normalizeModelIds } from "../models/normalize.ts"
+import { modelIdLooksLikeImageGenerator } from "../models/discovery.ts"
 import { discoverChannelModels, probeChannelHealth } from "../../plugins/registry.ts"
 import { resolvePluginBaseUrl } from "../../plugins/context.ts"
 import { buildUpstreamTarget, transportConfiguredModels } from "../upstream-transport.ts"
@@ -46,7 +47,7 @@ const PROBE_VALIDATION_STATUSES = new Set([400, 409, 415, 422])
 const MAX_PROBE_ERROR_BYTES = 64 * 1024
 /** Cap on an upstream explanation kept for the admin UI. */
 const MAX_PROBE_MESSAGE_CHARS = 300
-const MAX_CONCURRENT_DEPLOYMENT_PROBES = 4
+export const MAX_CONCURRENT_DEPLOYMENT_PROBES = 4
 
 export interface ProbeChannelOptions {
 	signal?: AbortSignal
@@ -123,6 +124,7 @@ const ENDPOINT_RESULT_ARRAY: Partial<Record<string, string>> = {
 	responses: "output",
 	embeddings: "data",
 	images: "data",
+	imageEdits: "data",
 	messages: "content",
 }
 
@@ -173,7 +175,10 @@ function isPlausibleEndpointBody(bytes: Uint8Array | undefined, endpoint: string
  * exhausted quota, and an endpoint that answers 200 with prose — which are four
  * completely different things to go and fix.
  */
-function upstreamProbeMessage(body: Uint8Array | undefined): string | undefined {
+function upstreamProbeMessage(
+	body: Uint8Array | undefined,
+	secret?: string,
+): string | undefined {
 	if (!body || body.length === 0) return undefined
 	let payload: unknown
 	try {
@@ -187,7 +192,12 @@ function upstreamProbeMessage(body: Uint8Array | undefined): string | undefined 
 	const nested = error && typeof error === "object" ? error as Record<string, unknown> : undefined
 	for (const candidate of [nested?.message, error, record.msg, record.message, record.detail]) {
 		if (typeof candidate === "string" && candidate.trim()) {
-			return boundText(redactText(candidate), MAX_PROBE_MESSAGE_CHARS)
+			// Both maskings, per the contract in `redactValues`: the patterns catch a
+			// key echoed with its name or a known prefix, and the exact-value pass
+			// catches a bare credential echoed with neither. This message is persisted
+			// into the capability record, which no rotation or log retention reaches.
+			const masked = secret ? redactValues(candidate, [secret]) : candidate
+			return boundText(redactText(masked), MAX_PROBE_MESSAGE_CHARS)
 		}
 	}
 	return undefined
@@ -197,30 +207,45 @@ function upstreamProbeMessage(body: Uint8Array | undefined): string | undefined 
 async function classifyPost(
 	url: string,
 	headers: HeadersInit,
-	azure = false,
-	signal?: AbortSignal,
-	endpoint = "",
+	opts: {
+		azure?: boolean
+		signal?: AbortSignal
+		endpoint?: string
+		body?: string
+		/** Channel credential, masked out of any message this captures. */
+		secret?: string
+	} = {},
 ): Promise<{ existence: Existence; message?: string }> {
+	const { azure = false, signal, endpoint = "", body = "{}", secret } = opts
 	try {
 		const res = await fetchWithTimeout(
 			url,
-			{ method: "POST", headers, body: "{}", redirect: "error", signal },
+			{ method: "POST", headers, body, redirect: "error", signal },
 			PROBE_TIMEOUT_MS,
 		)
+		// Read on every status, not just the ones that are acted on. A rejection
+		// body is the only place an upstream explains itself, and the probe is the
+		// last chance to capture it: a channel whose endpoint is recorded missing
+		// never serves a request, so nothing later ever logs why. Bounded by
+		// MAX_PROBE_ERROR_BYTES and the probe timeout, against a request that
+		// generated nothing.
+		//
+		// Failing to read it is not a verdict. An oversized or stalled error page
+		// would otherwise discard the status entirely and report `error`, so a 400
+		// that proves the endpoint exists — or a 404 that proves it does not —
+		// became "unreachable" on the strength of the page's size. Statuses are
+		// authoritative on their own; the body only ever adds detail.
 		let errorBody: Uint8Array | undefined
-		// A 2xx has to be inspected, not trusted: see isPlausibleEndpointBody. An
-		// auth-shaped rejection is read too, because a shared pool reports an
-		// exhausted quota as 403 and only the body says so.
-		if (
-			(azure && PROBE_VALIDATION_STATUSES.has(res.status)) || res.ok ||
-			res.status === 401 || res.status === 403
-		) {
+		try {
 			errorBody = await readResponseBody(res, MAX_PROBE_ERROR_BYTES, PROBE_TIMEOUT_MS, signal)
-		} else {
-			await drain(res)
+		} catch (err) {
+			// A cancelled probe has no verdict to give; only a body-shaped failure
+			// falls through to status-based classification.
+			if (signal?.aborted || (err instanceof DOMException && err.name === "AbortError")) throw err
+			errorBody = undefined
 		}
-		const message = upstreamProbeMessage(errorBody)
-		if (res.status === 404) return { existence: "missing" }
+		const message = upstreamProbeMessage(errorBody, secret)
+		if (res.status === 404) return { existence: "missing", message }
 		if (res.status === 401 || res.status === 403) {
 			// A declared quota problem is not a credential problem: the endpoint is
 			// there and the key is accepted, the pool is simply empty for now.
@@ -229,14 +254,23 @@ async function classifyPost(
 				message,
 			}
 		}
-		if (azure && errorBody && isAzureUnsupportedError(errorBody)) return { existence: "missing" }
+		if (azure && errorBody && isAzureUnsupportedError(errorBody)) {
+			return { existence: "missing", message }
+		}
 		if (res.ok) {
 			return {
 				existence: isPlausibleEndpointBody(errorBody, endpoint) ? "exists" : "unavailable",
 				message,
 			}
 		}
-		if (PROBE_VALIDATION_STATUSES.has(res.status)) return { existence: "exists" }
+		if (PROBE_VALIDATION_STATUSES.has(res.status)) return { existence: "exists", message }
+		// An upstream that names the offending parameter has parsed the body and
+		// reached the handler, which is what the probe is trying to establish. The
+		// status it chose for that complaint is not reliable: relays answer a
+		// model-less image request with 402, 405 or 500 as readily as with 400, and
+		// judging by status alone recorded those endpoints missing while the same
+		// relay served them normally.
+		if (declaresParameterRejection(errorBody)) return { existence: "exists", message }
 		return { existence: "unavailable", message }
 	} catch (err) {
 		return {
@@ -244,6 +278,41 @@ async function classifyPost(
 			message: boundText(redactText(String(err)), MAX_PROBE_MESSAGE_CHARS),
 		}
 	}
+}
+
+/**
+ * Whether a non-ok probe rejection declares a problem with a FIELD of the
+ * request rather than with the route itself.
+ *
+ * Deliberately narrower than the 2xx leniency in `isPlausibleEndpointBody`,
+ * which accepts any error envelope. Applying that rule here would count every
+ * 5xx carrying an error object as proof of existence and would re-admit the
+ * retired-route false positive that the empty-body probe exists to catch. Only
+ * a named parameter, or a machine-readable validation type, shows the request
+ * reached the handler and was understood well enough to be faulted.
+ */
+function declaresParameterRejection(body: Uint8Array | undefined): boolean {
+	if (!body || body.length === 0) return false
+	let payload: unknown
+	try {
+		payload = JSON.parse(new TextDecoder().decode(body))
+	} catch {
+		return false
+	}
+	if (!payload || typeof payload !== "object") return false
+	const error = (payload as Record<string, unknown>).error
+	const record = error && typeof error === "object" ? error as Record<string, unknown> : undefined
+	if (!record) return false
+	if (typeof record.param === "string" && record.param.trim()) return true
+	// `invalid_request_error` is deliberately absent. It is OpenAI's catch-all for
+	// unknown routes, wrong methods and malformed input alike, so accepting it
+	// would mark a retired endpoint as present whenever the relay answers with
+	// something other than 404 — the exact false positive the empty-body probe
+	// exists to catch. Only a parameter-specific claim counts.
+	return [record.type, record.code].some((token) =>
+		typeof token === "string" &&
+		/invalid[_-]?param|missing[_-]?param|param[_-]?required|unknown[_-]?param/i.test(token)
+	)
 }
 
 /**
@@ -439,6 +508,7 @@ async function probeOpenAI(
 						responses: "error" as Existence,
 						embeddings: "error" as Existence,
 						images: "error" as Existence,
+						imageEdits: "error" as Existence,
 						messages: [] as string[],
 						aborted: true,
 					}
@@ -448,18 +518,33 @@ async function probeOpenAI(
 				const responsesTarget = target("responses", requestedModel)
 				const embeddingsTarget = target("embeddings", requestedModel)
 				const imagesTarget = target("images/generations", requestedModel)
-				const [chat, completions, responses, embeddings, images] = await Promise.all([
-					classifyPost(chatTarget.url, chatTarget.headers, azure, signal, "chat"),
-					classifyPost(
-						completionsTarget.url,
-						completionsTarget.headers,
-						azure,
-						signal,
-						"completions",
-					),
-					classifyPost(responsesTarget.url, responsesTarget.headers, azure, signal, "responses"),
-					classifyPost(embeddingsTarget.url, embeddingsTarget.headers, azure, signal, "embeddings"),
-					classifyPost(imagesTarget.url, imagesTarget.headers, azure, signal, "images"),
+				// Probed separately: a relay that generates images very often does not
+				// edit them, and treating one as evidence for the other made the
+				// gateway offer editing it could not perform.
+				const imageEditsTarget = target("images/edits", requestedModel)
+				const probeOpts = { azure, signal, secret: channel.apiKey }
+				const [chat, completions, responses, embeddings, images, imageEdits] = await Promise.all([
+					classifyPost(chatTarget.url, chatTarget.headers, { ...probeOpts, endpoint: "chat" }),
+					classifyPost(completionsTarget.url, completionsTarget.headers, {
+						...probeOpts,
+						endpoint: "completions",
+					}),
+					classifyPost(responsesTarget.url, responsesTarget.headers, {
+						...probeOpts,
+						endpoint: "responses",
+					}),
+					classifyPost(embeddingsTarget.url, embeddingsTarget.headers, {
+						...probeOpts,
+						endpoint: "embeddings",
+					}),
+					classifyPost(imagesTarget.url, imagesTarget.headers, {
+						...probeOpts,
+						endpoint: "images",
+					}),
+					classifyPost(imageEditsTarget.url, imageEditsTarget.headers, {
+						...probeOpts,
+						endpoint: "imageEdits",
+					}),
 				])
 				return {
 					chat: chat.existence,
@@ -467,7 +552,8 @@ async function probeOpenAI(
 					responses: responses.existence,
 					embeddings: embeddings.existence,
 					images: images.existence,
-					messages: [chat, completions, responses, embeddings, images]
+					imageEdits: imageEdits.existence,
+					messages: [chat, completions, responses, embeddings, images, imageEdits]
 						.map((result) => result.message)
 						.filter((message): message is string => message !== undefined),
 				}
@@ -486,6 +572,38 @@ async function probeOpenAI(
 	// probe a single implicit deployment, so this collapses to the old behavior.
 	const supportedAnywhere = (name: EndpointName): boolean =>
 		endpointState(name).some((result) => result === "exists")
+	// A model-less image probe is ambiguous on relays that substitute a default
+	// model: one answered `{}` with "no available channel for model dall-e",
+	// which is a statement about that substituted default and not about the
+	// endpoint. Naming a model the listing actually advertises turns the reply
+	// into a complaint about the missing prompt instead, which does identify the
+	// endpoint. Still no prompt, so there is nothing to generate and nothing to
+	// bill; only attempted when the cheap probe already failed.
+	const imageProbeModel = (models.models ?? []).find(modelIdLooksLikeImageGenerator)
+	const imageRetries: Array<[EndpointName, string]> = []
+	if (imageProbeModel) {
+		if (!supportedAnywhere("images")) imageRetries.push(["images", "images/generations"])
+		if (!supportedAnywhere("imageEdits")) imageRetries.push(["imageEdits", "images/edits"])
+	}
+	for (const [name, endpointPath] of imageRetries) {
+		if (signal.aborted) break
+		const retryTarget = target(endpointPath, imageProbeModel)
+		const retry = await classifyPost(retryTarget.url, retryTarget.headers, {
+			azure,
+			signal,
+			endpoint: name,
+			body: JSON.stringify({ model: imageProbeModel }),
+			secret: channel.apiKey,
+		})
+		if (retry.existence === "exists") {
+			for (const result of deploymentResults) result[name] = "exists"
+		}
+		if (retry.message) {
+			for (const result of deploymentResults) {
+				if (!result.messages.includes(retry.message)) result.messages.push(retry.message)
+			}
+		}
+	}
 	const endpoints: EndpointSupport = {
 		models: models.exists,
 		chat: supportedAnywhere("chat"),
@@ -493,8 +611,11 @@ async function probeOpenAI(
 		responses: supportedAnywhere("responses"),
 		embeddings: supportedAnywhere("embeddings"),
 		images: supportedAnywhere("images"),
+		imageEdits: supportedAnywhere("imageEdits"),
 	}
-	const reachable = (["chat", "completions", "responses", "embeddings", "images"] as const)
+	const reachable = (
+		["chat", "completions", "responses", "embeddings", "images", "imageEdits"] as const
+	)
 		.some(supportedAnywhere)
 	const inference = deploymentResults.flatMap((result) =>
 		[
@@ -503,11 +624,31 @@ async function probeOpenAI(
 			result.responses,
 			result.embeddings,
 			result.images,
+			result.imageEdits,
 		] as Existence[]
 	)
 	const upstreamMessages: string[] = [
 		...new Set(deploymentResults.flatMap((result) => result.messages)),
 	]
+	// A reachable channel discards `error`, so an endpoint that failed on its own
+	// leaves no record anywhere: the capability row shows a bare `false` and the
+	// operator cannot tell a retired route from a spent quota or a rejected model.
+	// The endpoint booleans alone were not enough to act on.
+	//
+	// Only a verdict worth investigating qualifies. `missing` is the ordinary
+	// answer from an upstream that simply does not offer an endpoint, and treating
+	// every absence as noteworthy logged a line for each healthy chat-only relay
+	// on every sweep.
+	const unexplained = inference.some((state) =>
+		state === "unavailable" || state === "error" || state === "exhausted"
+	)
+	if (reachable && unexplained && upstreamMessages.length > 0) {
+		log.info("some upstream endpoints were not confirmed", {
+			channelId: channel.id,
+			endpoints,
+			upstream: upstreamMessages,
+		})
+	}
 	return {
 		reachable,
 		endpoints,
@@ -537,7 +678,11 @@ async function probeAnthropic(
 		headers: initialHeaders,
 	})
 	const [messages, models] = await Promise.all([
-		classifyPost(messagesTarget.url, messagesTarget.headers, false, signal, "messages"),
+		classifyPost(messagesTarget.url, messagesTarget.headers, {
+			signal,
+			endpoint: "messages",
+			secret: channel.apiKey,
+		}),
 		fetchModels(modelsTarget.url, modelsTarget.headers, signal),
 	])
 	const endpoints: EndpointSupport = {
@@ -783,7 +928,7 @@ function unreachableReason(
 }
 
 /** Endpoints an OpenAI-compatible deployment probe classifies. */
-type EndpointName = "chat" | "completions" | "responses" | "embeddings" | "images"
+type EndpointName = "chat" | "completions" | "responses" | "embeddings" | "images" | "imageEdits"
 
 /**
  * One deployment's probe verdicts, plus whatever the upstream said about them.

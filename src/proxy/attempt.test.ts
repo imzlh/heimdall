@@ -272,3 +272,197 @@ Deno.test("runAttempt sends Azure requests through deployment URL and api-key au
 		globalThis.fetch = originalFetch
 	}
 })
+
+Deno.test("runAttempt sends image edits as multipart binary attachments", async () => {
+	const { inbound, route } = standardAttempt()
+	inbound.endpoint = "openai.images"
+	inbound.bodyBytes = new TextEncoder().encode(
+		JSON.stringify({ model: "m", prompt: "keep the subject, add a garden", n: 1 }),
+	)
+	inbound.attachment = {
+		field: "image",
+		name: "source.png",
+		mime: "image/png",
+		bytes: new Uint8Array([137, 80, 78, 71]),
+	}
+
+	const originalFetch = globalThis.fetch
+	globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+		assertEquals(String(input), "https://standard.example/v1/images/edits")
+		assertEquals(new Headers(init?.headers).has("content-type"), false)
+		const form = init?.body as FormData
+		assertEquals(form instanceof FormData, true)
+		assertEquals(form.get("model"), "m")
+		assertEquals(form.get("prompt"), "keep the subject, add a garden")
+		assertEquals(form.get("n"), "1")
+		const file = form.get("image")
+		assertEquals(file instanceof File, true)
+		assertEquals((file as File).name, "source.png")
+		assertEquals((file as File).type, "image/png")
+		assertEquals([...new Uint8Array(await (file as File).arrayBuffer())], [137, 80, 78, 71])
+		return Response.json({ data: [{ url: "https://images.example/result.png" }] })
+	}) as typeof fetch
+	try {
+		const result = await runAttempt(inbound, route)
+		assertEquals(result.kind, "success")
+	} finally {
+		globalThis.fetch = originalFetch
+	}
+})
+
+Deno.test("runAttempt rebuilds a public multipart edit and maps its model", async () => {
+	const { inbound, route } = standardAttempt()
+	inbound.endpoint = "openai.images"
+	inbound.imageOperation = "edits"
+	inbound.model = "public-image"
+	route.channel.modelMap = { "public-image": "provider-image" }
+	inbound.multipart = {
+		fields: [
+			{ name: "model", value: "public-image" },
+			{ name: "prompt", value: "keep the face" },
+		],
+		files: [{
+			field: "image",
+			name: "source.webp",
+			mime: "image/webp",
+			bytes: new Uint8Array([82, 73, 70, 70]),
+		}],
+	}
+
+	const originalFetch = globalThis.fetch
+	globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+		assertEquals(String(input), "https://standard.example/v1/images/edits")
+		assertEquals(new Headers(init?.headers).has("content-type"), false)
+		const form = init?.body as FormData
+		assertEquals(form.get("model"), "provider-image")
+		assertEquals(form.get("prompt"), "keep the face")
+		const file = form.get("image") as File
+		assertEquals(file.name, "source.webp")
+		assertEquals(file.type, "image/webp")
+		assertEquals([...new Uint8Array(await file.arrayBuffer())], [82, 73, 70, 70])
+		return Response.json({ data: [{ b64_json: "AA==" }] })
+	}) as typeof fetch
+	try {
+		assertEquals((await runAttempt(inbound, route)).kind, "success")
+	} finally {
+		globalThis.fetch = originalFetch
+	}
+})
+
+Deno.test("Responses-only routing uploads images and forwards only file ids", async () => {
+	const { inbound, route } = standardAttempt()
+	route.requiresConversion = true
+	route.target = "openai.responses"
+	const rawImage = new Uint8Array([137, 80, 78, 71])
+	const image = btoa(String.fromCharCode(...rawImage))
+	inbound.bodyBytes = new TextEncoder().encode(JSON.stringify({
+		model: "m",
+		messages: [{
+			role: "user",
+			content: [
+				{ type: "text", text: "inspect it" },
+				{ type: "image_url", image_url: { url: `data:image/png;base64,${image}` } },
+			],
+		}],
+		stream: false,
+	}))
+
+	const calls: Array<{ method: string; url: string }> = []
+	const originalFetch = globalThis.fetch
+	globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+		const url = String(input)
+		const method = init?.method ?? "GET"
+		calls.push({ method, url })
+		if (method === "POST" && url.endsWith("/v1/files")) {
+			const form = init?.body as FormData
+			assertEquals(form instanceof FormData, true)
+			assertEquals(form.get("purpose"), "vision")
+			const file = form.get("file") as File
+			assertEquals(file.name, "image-1.png")
+			assertEquals(file.type, "image/png")
+			assertEquals([...new Uint8Array(await file.arrayBuffer())], [...rawImage])
+			return Response.json({ id: "file_img_1", object: "file" })
+		}
+		if (method === "POST" && url.endsWith("/v1/responses")) {
+			const body = JSON.parse(new TextDecoder().decode(init?.body as ArrayBuffer))
+			const serialized = JSON.stringify(body)
+			assertEquals(serialized.includes("data:image"), false)
+			assertEquals(serialized.includes("base64"), false)
+			assertEquals(body.input[0].content, [
+				{ type: "input_text", text: "inspect it" },
+				{ type: "input_image", file_id: "file_img_1" },
+			])
+			return Response.json({ id: "resp_1", output: [] })
+		}
+		if (method === "DELETE" && url.endsWith("/v1/files/file_img_1")) {
+			return Response.json({ id: "file_img_1", deleted: true })
+		}
+		throw new Error(`unexpected request: ${method} ${url}`)
+	}) as typeof fetch
+	try {
+		const result = await runAttempt(inbound, route)
+		assertEquals(result.kind, "success")
+		if (result.kind === "success") await result.cleanup?.()
+		assertEquals(calls, [
+			{ method: "POST", url: "https://standard.example/v1/files" },
+			{ method: "POST", url: "https://standard.example/v1/responses" },
+			{ method: "DELETE", url: "https://standard.example/v1/files/file_img_1" },
+		])
+	} finally {
+		globalThis.fetch = originalFetch
+	}
+})
+
+Deno.test("an external client's JSON image edit is not rebuilt as a generation", async () => {
+	const { inbound, route } = standardAttempt()
+	inbound.endpoint = "openai.images"
+	// What a client sends per the OpenAI docs. No `attachment`: that marker is
+	// server-owned and only the chat orchestrator sets it.
+	inbound.imageOperation = "edits"
+	inbound.bodyBytes = new TextEncoder().encode(
+		JSON.stringify({ model: "m", prompt: "make it blue", image: "data:image/png;base64,AA==" }),
+	)
+
+	let seen = ""
+	const originalFetch = globalThis.fetch
+	globalThis.fetch = (async (input: RequestInfo | URL) => {
+		seen = String(input)
+		return new Response(JSON.stringify({ data: [{ b64_json: "AA==" }] }), {
+			status: 200,
+			headers: { "content-type": "application/json" },
+		})
+	}) as typeof fetch
+	try {
+		await runAttempt(inbound, route)
+	} finally {
+		globalThis.fetch = originalFetch
+	}
+
+	// Forwarding an edit to `images/generations` does not fail — it returns a
+	// brand-new unrelated picture with HTTP 200, so the client cannot tell that
+	// its edit was never performed.
+	assertEquals(seen, "https://standard.example/v1/images/edits")
+})
+
+Deno.test("a generation request is still sent to images/generations", async () => {
+	const { inbound, route } = standardAttempt()
+	inbound.endpoint = "openai.images"
+	inbound.imageOperation = "generations"
+	inbound.bodyBytes = new TextEncoder().encode(JSON.stringify({ model: "m", prompt: "a cat" }))
+
+	let seen = ""
+	const originalFetch = globalThis.fetch
+	globalThis.fetch = (async (input: RequestInfo | URL) => {
+		seen = String(input)
+		return new Response(JSON.stringify({ data: [{ b64_json: "AA==" }] }), {
+			status: 200,
+			headers: { "content-type": "application/json" },
+		})
+	}) as typeof fetch
+	try {
+		await runAttempt(inbound, route)
+	} finally {
+		globalThis.fetch = originalFetch
+	}
+	assertEquals(seen, "https://standard.example/v1/images/generations")
+})

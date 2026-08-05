@@ -10,6 +10,7 @@ import {
 	validateChatWsClientEvent,
 } from "./chat-ws-session.ts"
 import type { ChatServerEvent } from "../types/chat.ts"
+import { MAX_ASK_USER_QUESTIONS } from "../config/constants.ts"
 
 function deferred<T = void>(): { promise: Promise<T>; resolve: (v: T) => void } {
 	let resolve!: (v: T) => void
@@ -31,6 +32,88 @@ Deno.test("validateChatWsClientEvent rejects non-objects and unknown types", () 
 	assertThrows(() => validateChatWsClientEvent([]))
 	assertThrows(() => validateChatWsClientEvent({ type: "bogus" }))
 	assertThrows(() => validateChatWsClientEvent({ type: "send" }))
+})
+
+Deno.test("legacy image fields cannot block a text chat send", () => {
+	const event = validateChatWsClientEvent({
+		type: "send",
+		model: "gpt-4",
+		mode: "image",
+		imageModel: "x".repeat(10_000),
+	})
+	assertEquals(event, {
+		type: "send",
+		model: "gpt-4",
+		conversationId: undefined,
+		systemPrompt: undefined,
+		reasoningEffort: undefined,
+		text: undefined,
+		assetIds: undefined,
+		askResponse: undefined,
+	})
+})
+
+Deno.test("reasoning effort accepts only the supported chat values", () => {
+	const event = validateChatWsClientEvent({
+		type: "send",
+		model: "gpt-4",
+		reasoningEffort: "high",
+	})
+	assert(event.type === "send")
+	assertEquals(event.reasoningEffort, "high")
+	assertThrows(() =>
+		validateChatWsClientEvent({ type: "send", model: "gpt-4", reasoningEffort: "extreme" })
+	)
+})
+
+Deno.test("ask-user responses are bounded and normalized", () => {
+	const event = validateChatWsClientEvent({
+		type: "send",
+		model: "gpt-4",
+		conversationId: "c1",
+		askResponse: {
+			requestId: " ask_1 ",
+			answers: [{ questionId: " question_1 ", value: " Docker " }],
+		},
+	})
+	assert(event.type === "send")
+	assertEquals(event.askResponse, {
+		requestId: "ask_1",
+		answers: [{ questionId: "question_1", value: "Docker" }],
+	})
+	assertThrows(() =>
+		validateChatWsClientEvent({
+			type: "send",
+			model: "gpt-4",
+			askResponse: { requestId: "ask_1", answers: [] },
+		})
+	)
+
+	// The socket must accept exactly as many answers as the tool is allowed to ask
+	// questions. When these two numbers were written out separately, raising the
+	// question cap left the socket rejecting the fourth answer of a question set the
+	// model had already been permitted to ask — so the user could not reply at all.
+	const four = Array.from({ length: MAX_ASK_USER_QUESTIONS }, (_, index) => ({
+		questionId: `question_${index + 1}`,
+		value: "y",
+	}))
+	const full = validateChatWsClientEvent({
+		type: "send",
+		model: "gpt-4",
+		askResponse: { requestId: "ask_1", answers: four },
+	})
+	assert(full.type === "send")
+	assertEquals(full.askResponse?.answers.length, MAX_ASK_USER_QUESTIONS)
+	assertThrows(() =>
+		validateChatWsClientEvent({
+			type: "send",
+			model: "gpt-4",
+			askResponse: {
+				requestId: "ask_1",
+				answers: [...four, { questionId: "question_5", value: "y" }],
+			},
+		})
+	)
 })
 
 function assertThrows(fn: () => unknown) {
@@ -249,6 +332,8 @@ function parkedSession(
 						title: "t",
 						model: "gpt-4",
 						systemPrompt: "",
+						reasoningEffort: "medium",
+						titleAuto: false,
 						mode: "text",
 						imageModel: "",
 						createdAt: 0,

@@ -3,8 +3,10 @@ import type { AntRequest, AntResponse, OAIChatRequest, OAIChatResponse } from ".
 import {
 	anthropicRequestToOpenAI,
 	anthropicResponseToOpenAI,
+	chatRequestToResponses,
 	openAIRequestToAnthropic,
 	openAIResponseToAnthropic,
+	responsesResponseToChat,
 } from "./index.ts"
 
 // ── Anthropic request -> OpenAI ─────────────────────────────────────────
@@ -37,6 +39,57 @@ Deno.test("anthropic->openai: image block becomes image_url data URL", () => {
 	const out = anthropicRequestToOpenAI(req)
 	const parts = out.messages[0].content as unknown as Array<Record<string, unknown>>
 	assertEquals(parts[1], { type: "image_url", image_url: { url: "data:image/png;base64,AAAA" } })
+})
+
+Deno.test("openai chat -> responses: images become uploaded file ids", async () => {
+	const uploaded: Array<{ mime: string; bytes: number[] }> = []
+	const out = await chatRequestToResponses({
+		model: "m",
+		messages: [{
+			role: "user",
+			content: [
+				{ type: "text", text: "look" },
+				{ type: "image_url", image_url: { url: "data:image/png;base64,iVBORw==" } },
+			],
+		}],
+	}, (file) => {
+		uploaded.push({ mime: file.mime, bytes: [...file.bytes] })
+		return Promise.resolve("file_1")
+	})
+	assertEquals(uploaded, [{ mime: "image/png", bytes: [137, 80, 78, 71] }])
+	assertEquals((out.input as Array<Record<string, unknown>>)[0].content, [
+		{ type: "input_text", text: "look" },
+		{ type: "input_image", file_id: "file_1" },
+	])
+})
+
+Deno.test("openai chat -> responses: named tool choice uses Responses shape", async () => {
+	const out = await chatRequestToResponses({
+		model: "m",
+		messages: [{ role: "user", content: "draw" }],
+		tools: [{ type: "function", function: { name: "draw", parameters: {} } }],
+		tool_choice: { type: "function", function: { name: "draw" } },
+	}, () => Promise.reject(new Error("unexpected upload")))
+	assertEquals(out.tool_choice, { type: "function", name: "draw" })
+})
+
+Deno.test("responses -> openai chat: text and function calls survive", () => {
+	const out = responsesResponseToChat({
+		id: "resp_1",
+		model: "m",
+		output: [
+			{ type: "message", content: [{ type: "output_text", text: "hello" }] },
+			{ type: "function_call", call_id: "call_1", name: "draw", arguments: "{}" },
+		],
+		usage: { input_tokens: 3, output_tokens: 4 },
+	})
+	assertEquals(out.choices[0].message.content, "hello")
+	assertEquals(out.choices[0].message.tool_calls?.[0], {
+		id: "call_1",
+		type: "function",
+		function: { name: "draw", arguments: "{}" },
+	})
+	assertEquals(out.usage, { prompt_tokens: 3, completion_tokens: 4, total_tokens: 7 })
 })
 
 Deno.test("openai->anthropic: a usable image_url survives in both source shapes", () => {
@@ -199,7 +252,7 @@ Deno.test("anthropic->openai response: max_tokens stop maps to length", () => {
 // NOTE: response_format is intentionally NOT passed through because it is
 // an OpenAI-specific feature that Anthropic does not support.
 
-Deno.test("openai->anthropic request: passes through sampling controls but not response_format", () => {
+Deno.test("openai->anthropic request: forwards only fields Anthropic accepts", () => {
 	const req: OAIChatRequest = {
 		model: "m",
 		max_tokens: 10,
@@ -215,19 +268,30 @@ Deno.test("openai->anthropic request: passes through sampling controls but not r
 		reasoning_effort: "high",
 	}
 	const out = openAIRequestToAnthropic(req) as unknown as Record<string, unknown>
-	// response_format is OpenAI-specific and must not leak into Anthropic requests
-	assertEquals(out.response_format, undefined)
-	assertEquals(out.seed, 42)
-	assertEquals(out.presence_penalty, 0.5)
-	assertEquals(out.frequency_penalty, -0.25)
-	assertEquals(out.n, 2)
-	assertEquals(out.logprobs, true)
-	assertEquals(out.user, "u-1")
+	// Anthropic rejects unknown top-level fields, so every OpenAI-only control has
+	// to stay behind. Forwarding them made a valid OpenAI request 400 depending on
+	// which upstream won selection.
+	for (
+		const field of [
+			"response_format",
+			"seed",
+			"presence_penalty",
+			"frequency_penalty",
+			"n",
+			"logprobs",
+			"user",
+			"reasoning_effort",
+		]
+	) {
+		assertEquals(out[field], undefined, `${field} must not reach an Anthropic body`)
+	}
+	// Anthropic understands these two, so they travel.
 	assertEquals(out.metadata, { trace: "abc" })
-	assertEquals(out.reasoning_effort, "high")
+	// The reasoning request is translated rather than forwarded or dropped.
+	assertEquals(out.thinking, { type: "enabled", budget_tokens: 9 })
 })
 
-Deno.test("anthropic->openai request: passes through sampling controls but not response_format", () => {
+Deno.test("anthropic->openai request: forwards controls OpenAI accepts", () => {
 	const req: AntRequest = {
 		model: "m",
 		max_tokens: 10,
@@ -239,8 +303,10 @@ Deno.test("anthropic->openai request: passes through sampling controls but not r
 		reasoning_effort: "low",
 	}
 	const out = anthropicRequestToOpenAI(req) as unknown as Record<string, unknown>
-	// response_format is OpenAI-specific and must not leak into Anthropic requests
-	assertEquals(out.response_format, undefined)
+	// Going the other way these are all valid OpenAI fields, so a client that sent
+	// them keeps them — including `response_format`, whose loss silently discarded
+	// every structured-output request on a converted route.
+	assertEquals(out.response_format, { type: "json_object" })
 	assertEquals(out.seed, 7)
 	assertEquals(out.presence_penalty, 0.1)
 	assertEquals(out.metadata, { user_id: "u-9" })
@@ -376,4 +442,103 @@ Deno.test("cached input tokens keep their meaning across both conversions", () =
 	assertEquals(toOpenAI.usage?.completion_tokens, 4)
 	assertEquals(toOpenAI.usage?.total_tokens, 244)
 	assertEquals(toOpenAI.usage?.prompt_tokens_details?.cached_tokens, 30)
+})
+
+Deno.test("cross-protocol conversion never sends Anthropic a field it rejects", () => {
+	const req = {
+		model: "m",
+		max_tokens: 8000,
+		messages: [{ role: "user" as const, content: "hi" }],
+		reasoning_effort: "high",
+		seed: 7,
+		n: 1,
+		logprobs: true,
+		top_logprobs: 3,
+		logit_bias: { "1": 1 },
+		presence_penalty: 0.1,
+		frequency_penalty: 0.2,
+		user: "u",
+		parallel_tool_calls: true,
+		response_format: { type: "json_object" },
+		metadata: { trace: "abc" },
+		service_tier: "auto",
+	}
+	const out = openAIRequestToAnthropic(req as never) as Record<string, unknown>
+
+	// Anthropic's Messages API refuses unknown top-level fields, so forwarding
+	// these turned a valid OpenAI request into a 400 that depended on which
+	// upstream won selection — the same request working or failing by routing.
+	for (
+		const field of [
+			"reasoning_effort",
+			"seed",
+			"n",
+			"logprobs",
+			"top_logprobs",
+			"logit_bias",
+			"presence_penalty",
+			"frequency_penalty",
+			"user",
+			"parallel_tool_calls",
+			"response_format",
+		]
+	) {
+		assertEquals(Object.hasOwn(out, field), false, `${field} must not reach an Anthropic body`)
+	}
+	// Fields Anthropic does accept still travel.
+	assertEquals(out.metadata, { trace: "abc" })
+	assertEquals(out.service_tier, "auto")
+})
+
+Deno.test("a reasoning request survives conversion in both directions", () => {
+	// OpenAI's coarse label becomes a real Anthropic thinking budget.
+	const toAnthropic = openAIRequestToAnthropic(
+		{
+			model: "m",
+			max_tokens: 8000,
+			messages: [{ role: "user" as const, content: "hi" }],
+			reasoning_effort: "high",
+		} as never,
+	) as Record<string, unknown>
+	// `high` asks for 16384 tokens, capped just under this request's max_tokens.
+	assertEquals(toAnthropic.thinking, { type: "enabled", budget_tokens: 7999 })
+
+	// Anthropic requires max_tokens to exceed the budget, so a small ceiling caps
+	// it rather than producing a request the upstream refuses.
+	const capped = openAIRequestToAnthropic(
+		{
+			model: "m",
+			max_tokens: 500,
+			messages: [{ role: "user" as const, content: "hi" }],
+			reasoning_effort: "high",
+		} as never,
+	) as Record<string, unknown>
+	assertEquals(capped.thinking, { type: "enabled", budget_tokens: 499 })
+
+	// An extended-thinking request becomes the label an OpenAI model understands.
+	// Dropping it left a client unable to tell a declined thought from a request
+	// the gateway discarded.
+	for (const [budget, expected] of [[20000, "high"], [5000, "medium"], [1024, "low"]] as const) {
+		const toOpenAI = anthropicRequestToOpenAI(
+			{
+				model: "m",
+				max_tokens: 100,
+				messages: [{ role: "user" as const, content: "hi" }],
+				thinking: { type: "enabled", budget_tokens: budget },
+			} as never,
+		) as Record<string, unknown>
+		assertEquals(toOpenAI.reasoning_effort, expected)
+		assertEquals(Object.hasOwn(toOpenAI, "thinking"), false)
+	}
+
+	// Thinking explicitly disabled is OpenAI's default, so nothing is asked for.
+	const disabled = anthropicRequestToOpenAI(
+		{
+			model: "m",
+			max_tokens: 100,
+			messages: [{ role: "user" as const, content: "hi" }],
+			thinking: { type: "disabled" },
+		} as never,
+	) as Record<string, unknown>
+	assertEquals(disabled.reasoning_effort, undefined)
 })

@@ -7,6 +7,12 @@ export interface ChatTextPart {
 	text: string
 }
 
+/** Reasoning text explicitly exposed by the upstream, kept separate from the answer. */
+export interface ChatReasoningPart {
+	type: "reasoning"
+	text: string
+}
+
 export interface ChatAssetPart {
 	type: "asset"
 	assetId: string
@@ -23,6 +29,16 @@ export interface ChatAssetPart {
 	 * what it depicted — so asked to revise, it has nothing to revise from.
 	 */
 	prompt?: string
+	/**
+	 * For a generated image, whether it was produced by editing an existing image.
+	 *
+	 * Set only on `generated_image` parts. It separates "here is a new picture of
+	 * X" from "here is the previous picture changed into X", which the prompt alone
+	 * does not convey: an edit prompt describes the finished image, so replayed
+	 * without this a model reads its own edit as an unrelated new drawing and
+	 * offers to apply the change it already made.
+	 */
+	editing?: boolean
 }
 
 export interface ChatErrorPart {
@@ -30,13 +46,101 @@ export interface ChatErrorPart {
 	message: string
 }
 
-export type ChatContentPart = ChatTextPart | ChatAssetPart | ChatErrorPart
+/** Durable inline state for a server-owned image tool call. */
+export interface ChatImageGenerationPart {
+	type: "image_generation"
+	generationId: string
+	prompt: string
+	status: "generating" | "failed"
+	message?: string
+	/**
+	 * Whether the call was editing an existing image rather than drawing a new one.
+	 *
+	 * Only affects wording — the placeholder while it runs, and the marker a later
+	 * request replays — but that wording is the only thing distinguishing "drawing
+	 * this" from "changing the one above", which is otherwise invisible both to the
+	 * reader watching and to the model reviewing its own answer.
+	 */
+	editing?: boolean
+}
+
+export interface ChatAskUserOption {
+	label: string
+	description: string
+}
+
+export interface ChatAskUserQuestion {
+	id: string
+	header: string
+	question: string
+	/**
+	 * Preset choices, or empty for an open question answered only by typing.
+	 *
+	 * Empty is a first-class case rather than a degenerate one: some questions have
+	 * no enumerable answer set (a name, a port, a path), and forcing two choices
+	 * onto one makes the model invent a pair of guesses that are usually both wrong.
+	 * The card renders its free-text input either way, so an option-less question
+	 * is a text box with a prompt above it.
+	 */
+	options: ChatAskUserOption[]
+	/**
+	 * Whether several options may be chosen at once.
+	 *
+	 * Absent means single-choice, which keeps every question stored before this
+	 * field existed reading correctly. It changes only how the card behaves and how
+	 * many labels end up joined into `ChatAskUserAnswer.value`; the server treats
+	 * the answer as free text in both cases, because the user may always type one
+	 * instead of picking.
+	 */
+	multiSelect?: boolean
+}
+
+export interface ChatAskUserAnswer {
+	questionId: string
+	/**
+	 * The answer as the user left it: one label, several labels joined by `, `, or
+	 * text they typed themselves.
+	 *
+	 * Deliberately one string rather than a string array. The value is replayed to
+	 * the model as prose inside a tool result, so it has to collapse to text at
+	 * some point regardless; doing it here keeps one shape for every question kind
+	 * and leaves the stored `ask_user` part readable without a schema migration.
+	 */
+	value: string
+}
+
+/** A durable pause created when the conversational model asks the user a question. */
+export interface ChatAskUserPart {
+	type: "ask_user"
+	requestId: string
+	toolCallId: string
+	questions: ChatAskUserQuestion[]
+	status: "pending" | "answered"
+	answers?: ChatAskUserAnswer[]
+}
+
+export type ChatContentPart =
+	| ChatTextPart
+	| ChatReasoningPart
+	| ChatAssetPart
+	| ChatErrorPart
+	| ChatImageGenerationPart
+	| ChatAskUserPart
 
 export interface ChatConversation {
 	id: string
 	title: string
 	model: string
 	systemPrompt: string
+	/** Conversation-level reasoning effort forwarded to compatible models. */
+	reasoningEffort: "low" | "medium" | "high"
+	/**
+	 * Whether the title is still server-derived and may be replaced by a better
+	 * one. Cleared the moment a title is chosen deliberately — by the operator
+	 * renaming the conversation, by a caller creating it with a title, or by the
+	 * summary written once the opening exchange is known.
+	 */
+	titleAuto: boolean
 	mode: "text" | "image"
 	imageModel: string
 	createdAt: number
@@ -84,10 +188,12 @@ export type ChatWsClientEvent =
 		conversationId?: string
 		model: string
 		systemPrompt?: string
+		reasoningEffort?: "low" | "medium" | "high"
 		text?: string
 		assetIds?: string[]
 		mode?: "text" | "image"
 		imageModel?: string
+		askResponse?: { requestId: string; answers: ChatAskUserAnswer[] }
 	}
 	| { type: "stop"; runId?: string; conversationId?: string }
 
@@ -95,7 +201,8 @@ export type ChatServerEvent =
 	| { type: "conversation"; conversation: ChatConversationDetail }
 	| { type: "message"; message: ChatMessage }
 	| { type: "delta"; messageId: string; text: string }
-	| { type: "asset"; asset: ChatAsset; messageId?: string }
+	| { type: "reasoning_delta"; messageId: string; text: string }
+	| { type: "asset"; asset: ChatAsset; messageId?: string; generationId?: string }
 	| { type: "done"; runId: string; message: ChatMessage }
 	| { type: "stopped"; runId?: string; message?: ChatMessage }
 	| { type: "error"; message: string; runId?: string; messageId?: string }

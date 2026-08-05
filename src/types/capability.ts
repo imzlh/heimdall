@@ -17,6 +17,16 @@ export interface EndpointSupport {
 	responses?: boolean
 	embeddings?: boolean
 	images?: boolean
+	/**
+	 * `images/edits`, probed separately from `images/generations`.
+	 *
+	 * Plenty of OpenAI-compatible relays implement generation and not editing, so
+	 * `images` is no evidence for this one. Treating them as one capability made
+	 * the gateway offer image editing it could not perform: every edit walked the
+	 * failover chain to collect a 404, and the reader was told the edit failed for
+	 * no stated reason.
+	 */
+	imageEdits?: boolean
 	// Anthropic-style
 	messages?: boolean
 	// Shared (model listing)

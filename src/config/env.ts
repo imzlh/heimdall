@@ -28,6 +28,25 @@ const SUSPICIOUS_SHUTDOWN_TIMEOUT_MS = 1_000
 /** Addresses that bind every interface, including public ones. */
 const WILDCARD_HOSTS: ReadonlySet<string> = new Set(["0.0.0.0", "::", "0:0:0:0:0:0:0:0"])
 
+/**
+ * Lower-cased substrings that mark a value copied out of `.env.example` instead
+ * of a real credential.
+ *
+ * A search API key is an opaque random token, so an English word such as
+ * "replace" inside one is near-certain evidence that the line was uncommented
+ * without being edited. Matching on intent like this rather than on the exact
+ * documented placeholder keeps the check working when that placeholder is
+ * reworded, and still catches the hand-written variants operators reach for.
+ */
+const PLACEHOLDER_MARKERS: readonly string[] = [
+	"replace",
+	"your-key",
+	"your_key",
+	"yourkey",
+	"changeme",
+	"xxxx",
+]
+
 const HOSTNAME_PATTERN = /^[A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9])?$/
 const IPV6_PATTERN = /^[0-9A-Fa-f:.]+(%[A-Za-z0-9._-]+)?$/
 
@@ -63,6 +82,15 @@ export interface Env {
 	 * external reverse proxy. When unset we log a loud warning at startup.
 	 */
 	adminToken?: string
+	/**
+	 * Optional Tavily API key enabling web search for the chat assistant.
+	 * SECRET: never printed to the log or the startup banner, and never echoed in
+	 * a diagnostic — only its presence and shape are ever described.
+	 *
+	 * Absent means search is off unless an operator turns on the scraped fallback
+	 * in Settings.
+	 */
+	tavilyApiKey?: string
 }
 
 /**
@@ -218,6 +246,92 @@ function readAdminToken(diag: Diagnostics): string | undefined {
 	return raw
 }
 
+/**
+ * Resolve `TAVILY_API_KEY` to the exact string the search backend should send.
+ *
+ * Trimming is safe here, unlike `ADMIN_TOKEN`: this key travels as a field in a
+ * JSON request body rather than being compared verbatim against a value a client
+ * supplies, so padding can never be part of the real credential and removing it
+ * only prevents an authentication failure. `readStr` is bypassed so this stays a
+ * single definition of the resolved value, shared by startup validation and
+ * {@link searchApiKey}.
+ *
+ * Returns undefined for unset, empty, or whitespace-only values so that
+ * "configured" and "usable" are the same condition everywhere downstream.
+ */
+function resolveSearchApiKey(): string | undefined {
+	let raw: string | undefined
+	try {
+		raw = Deno.env.get("TAVILY_API_KEY")
+	} catch {
+		// Env access can be withheld (a test with narrowed permissions, or a
+		// hardened deployment). Search is optional, so degrade to "not configured"
+		// rather than taking down a request path that works without it.
+		return undefined
+	}
+	if (raw === undefined) return undefined
+	const trimmed = raw.trim()
+	return trimmed === "" ? undefined : trimmed
+}
+
+/**
+ * The resolved search API key, or undefined when search is not configured.
+ *
+ * Safe to call before — or entirely without — {@link loadEnv}: it reads the
+ * environment directly and never throws, which keeps chat construction working
+ * on paths that never load startup config. Validation of the same value happens
+ * once in `loadEnv`, so an operator who does load env still gets every warning
+ * at startup instead of per request.
+ */
+export function searchApiKey(): string | undefined {
+	return resolveSearchApiKey()
+}
+
+function readSearchApiKey(diag: Diagnostics): string | undefined {
+	const raw = Deno.env.get("TAVILY_API_KEY")
+	if (raw === undefined || raw === "") return undefined
+	const key = resolveSearchApiKey()
+	if (key === undefined) {
+		diag.warnings.push(
+			"TAVILY_API_KEY is only whitespace and was treated as unset, so web search is off " +
+				"unless you enable the scraped fallback in Settings. Remove the variable or give " +
+				"it a real key.",
+		)
+		return undefined
+	}
+	// Padding is nearly always an accident in a .env line, and trimming it away in
+	// silence would hide the typo that produced it.
+	if (raw !== key) {
+		diag.warnings.push(
+			"TAVILY_API_KEY has leading or trailing whitespace, which is ignored when the key is " +
+				"sent upstream. Remove the padding so the value in .env is exactly the key " +
+				"(quote it if the spacing is intentional).",
+		)
+	}
+	const lowered = key.toLowerCase()
+	if (PLACEHOLDER_MARKERS.some((marker) => lowered.includes(marker))) {
+		// Without this, an unedited placeholder is a syntactically valid string that
+		// switches search on and then fails every upstream call as denied — which
+		// surfaces only as an assistant that appears to refuse to search.
+		diag.warnings.push(
+			"TAVILY_API_KEY looks like the example placeholder rather than a real key. Tavily " +
+				"will reject it and every search will fail. Copy your key from " +
+				"https://tavily.com, or comment the variable out to leave search off.",
+		)
+	} else if (/\s/.test(key)) {
+		// Interior whitespace survives trimming and usually means a wrapped or
+		// partially pasted line, which fails upstream exactly like a typo.
+		diag.warnings.push(
+			"TAVILY_API_KEY contains whitespace inside the value, which suggests it was pasted " +
+				"across a line break. Check that it is the whole key on one line.",
+		)
+	}
+	// No format or length check beyond this: the provider's key format is not
+	// something this repo should assume, and rejecting a valid key an operator
+	// really holds is a worse failure than staying quiet about an odd-looking one.
+	return key
+}
+
 function readShutdownTimeout(diag: Diagnostics): number {
 	const raw = readStr("SHUTDOWN_TIMEOUT_MS")
 	if (!raw) return DEFAULT_SHUTDOWN_TIMEOUT_MS
@@ -325,6 +439,7 @@ export function loadEnv(options: LoadEnvOptions = {}): LoadedEnv {
 	const port = readPort(diag)
 	const host = readHost(diag)
 	const adminToken = readAdminToken(diag)
+	const tavilyApiKey = readSearchApiKey(diag)
 	const shutdownTimeoutMs = readShutdownTimeout(diag)
 	const allowInsecureAdmin = readBoolFlag("ALLOW_INSECURE_ADMIN", diag)
 
@@ -352,6 +467,7 @@ export function loadEnv(options: LoadEnvOptions = {}): LoadedEnv {
 		sqlitePath: join(dataDir, "conversations.sqlite3"),
 		filesDir: join(dataDir, "files"),
 		adminToken,
+		tavilyApiKey,
 		hostIsLoopback,
 		hostIsWildcard,
 		adminProtection,

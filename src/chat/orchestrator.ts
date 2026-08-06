@@ -62,7 +62,8 @@ import {
 	getImageModelCandidates,
 	getImageModels,
 } from "../core/models/discovery.ts"
-import { getSettings } from "../store/settings.ts"
+import { getSettings, type Settings } from "../store/settings.ts"
+import { searchApiKey } from "../config/env.ts"
 import { boundText, log } from "../util/log.ts"
 import { type ChatTool, offerTools, toolFailure, type ToolSchema } from "./tools/registry.ts"
 import { currentTimeTool, fetchUrlTool, webSearchTool } from "./tools/web-tools.ts"
@@ -2573,9 +2574,16 @@ async function runTextCompletion(ctx: TextRunContext): Promise<ChatMessage> {
 	// reason: a model can put its whole answer in `reasoning_content` and leave
 	// `content` null, and failing that run replaces text the reader watched
 	// arrive with "empty completion response".
+	//
+	// A tool run counts too, and for the same reason rather than because it is an
+	// answer: the activity is already on the page and durable, so failing here
+	// replaces something the reader watched happen with an error about emptiness.
+	// A model that searched and then said nothing has answered badly, which is not
+	// the same as a run that produced nothing and is not worth destroying the
+	// visible record over.
 	const hasContent = completed.some((part) =>
 		part.type === "asset" || part.type === "image_generation" ||
-		part.type === "reasoning" ||
+		part.type === "reasoning" || part.type === "tool_activity" ||
 		(part.type === "text" && part.text.trim())
 	)
 	if (!hasContent) throw new Error("empty completion response")
@@ -3125,6 +3133,47 @@ async function generateConversationTitle(
 }
 
 /**
+ * Resolve a value within a budget, or report that it could not be.
+ *
+ * Returns `undefined` on both timeout and failure, and says which in the log.
+ * A tool that quietly stops being offered is indistinguishable to a reader from a
+ * model choosing not to use it, so the one thing this must not do is fail in
+ * silence.
+ */
+async function withinBudget<T>(
+	what: string,
+	budgetMs: number,
+	resolve: () => Promise<T>,
+): Promise<T | undefined> {
+	let timer: ReturnType<typeof setTimeout> | undefined
+	try {
+		const settled = await Promise.race([
+			resolve(),
+			new Promise<typeof TIMED_OUT>((done) => {
+				timer = setTimeout(() => done(TIMED_OUT), budgetMs)
+			}),
+		])
+		if (settled !== TIMED_OUT) return settled
+		log.warn("chat tool configuration timed out; continuing without it", {
+			what,
+			budgetMs,
+		})
+		return undefined
+	} catch (err) {
+		log.warn("chat tool configuration unavailable; continuing without it", {
+			what,
+			error: err instanceof Error ? err.message : String(err),
+		})
+		return undefined
+	} finally {
+		if (timer !== undefined) clearTimeout(timer)
+	}
+}
+
+/** Distinguishes "the budget expired" from a resolved `undefined`. */
+const TIMED_OUT = Symbol("timed out")
+
+/**
  * Which outward-facing tools this deployment has configured.
  *
  * Every failure degrades to "not available" rather than failing the run. A
@@ -3132,50 +3181,61 @@ async function generateConversationTitle(
  * must not cost the reader an ordinary text answer — the tools are an
  * enhancement, and a reply without them is still a reply.
  *
- * Bounded by the same short race the image tool uses, for the same reason: a
- * wedged store would otherwise hold every send hostage.
+ * The notes are read on their own budget rather than inside the settings one.
+ * Sharing a budget makes enabling memory a tax on tools that do not depend on it:
+ * two serialized store reads against one ceiling, so a slow store withdrew search
+ * and page reading from a deployment that had asked for neither to be conditional
+ * on notes. A run that cannot list notes in time is still a run that can search.
  */
-async function configuredWebTools(): Promise<WebToolAvailability> {
+async function configuredWebTools(
+	deps: { settings?: () => Promise<Settings>; notes?: () => Promise<MemoryNote[]> } = {},
+): Promise<WebToolAvailability> {
+	const readSettings = deps.settings ?? getSettings
+	const readNotes = deps.notes ?? listMemoryNotes
 	const unavailable: WebToolAvailability = {
 		search: false,
 		fetch: false,
 		memory: false,
 		memoryNotes: [],
 	}
-	let timer: ReturnType<typeof setTimeout> | undefined
-	try {
-		return await Promise.race([
-			(async (): Promise<WebToolAvailability> => {
-				const settings = await getSettings()
-				const tavilyApiKey = Deno.env.get("TAVILY_API_KEY")?.trim() || undefined
-				// A keyless deployment gets the scraped fallback only if an operator
-				// asked for it. Left on by default it would answer "no results" for
-				// most queries, which reads as the model declining to look rather than
-				// as a backend that is not really there.
-				const search = settings.webSearchEnabled === true ||
-					(Boolean(tavilyApiKey) && settings.webSearchEnabled !== false)
-				const memory = settings.memoryEnabled === true
-				return {
-					search,
-					fetch: settings.fetchUrlEnabled !== false,
-					memory,
-					tavilyApiKey,
-					memoryNotes: memory ? await listMemoryNotes() : [],
-				}
-			})(),
-			new Promise<undefined>((resolve) => {
-				timer = setTimeout(() => resolve(undefined), WEB_TOOL_SETTINGS_TIMEOUT_MS)
-			}),
-		]).then((resolved) => resolved ?? unavailable)
-	} catch (err) {
-		log.warn("web tool settings unavailable; continuing without them", {
-			error: err instanceof Error ? err.message : String(err),
-		})
-		return unavailable
-	} finally {
-		if (timer !== undefined) clearTimeout(timer)
+	const settings = await withinBudget("settings", WEB_TOOL_SETTINGS_TIMEOUT_MS, readSettings)
+	if (!settings) return unavailable
+	// Read through the config layer rather than the environment, so the value the
+	// gateway sends is the one startup validated and warned about.
+	const tavilyApiKey = searchApiKey()
+	// A keyless deployment gets the scraped fallback only if an operator asked for
+	// it. Left on by default it would answer "no results" for most queries, which
+	// reads as the model declining to look rather than as a backend that is not
+	// really there.
+	const search = settings.webSearchEnabled === true ||
+		(Boolean(tavilyApiKey) && settings.webSearchEnabled !== false)
+	if (settings.memoryEnabled !== true) {
+		return {
+			search,
+			fetch: settings.fetchUrlEnabled !== false,
+			memory: false,
+			memoryNotes: [],
+			tavilyApiKey,
+		}
+	}
+	const memoryNotes = await withinBudget(
+		"memory notes",
+		WEB_TOOL_SETTINGS_TIMEOUT_MS,
+		readNotes,
+	)
+	return {
+		search,
+		fetch: settings.fetchUrlEnabled !== false,
+		// Withdrawn together with the notes it would act on. Offering `remember`
+		// against a store that could not be read invites a write into something
+		// already struggling, and `forget` would have no list to name.
+		memory: memoryNotes !== undefined,
+		memoryNotes: memoryNotes ?? [],
+		tavilyApiKey,
 	}
 }
+
+export { configuredWebTools as configuredWebToolsForTesting }
 
 export class ChatOrchestrator {
 	#forwarder: ChatForwarder

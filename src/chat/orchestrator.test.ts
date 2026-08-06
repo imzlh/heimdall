@@ -12,6 +12,7 @@ import type { Usage } from "../types/stats.ts"
 import {
 	type ChatForwarder,
 	ChatOrchestrator as ChatOrchestratorClass,
+	configuredWebToolsForTesting,
 	downloadGeneratedImageUrlForTesting,
 	isSafeGeneratedImageUrl,
 	MAX_TOOL_GENERATED_IMAGES_FOR_TESTING,
@@ -6466,6 +6467,120 @@ Deno.test({
 			const occurrences = replies[0].split(UNTRUSTED_FENCE_FOR_TESTING).length - 1
 			assertEquals(occurrences, 2)
 		} finally {
+			await cleanupStore(dir, kv)
+		}
+	},
+})
+
+// A reader who watched a search happen must not have it replaced by an error.
+Deno.test({
+	name: "a reply whose only output was a tool run is complete, not empty",
+	permissions: { env: true, ffi: true, read: true, write: true },
+	fn: async () => {
+		const { dir, kv } = await freshStore()
+		try {
+			const events: ChatServerEvent[] = []
+			let round = 0
+			const orchestrator = untitledOrchestrator((inbound) => {
+				const body = bodyJson(inbound)
+				if (!("tools" in body) || round++ > 0) {
+					// No prose at all, and no further tool calls.
+					return Promise.resolve(sseResponse([]))
+				}
+				return Promise.resolve(sseFrames([{
+					choices: [{
+						delta: {
+							tool_calls: [{
+								index: 0,
+								id: "t0",
+								type: "function",
+								function: { name: "current_time", arguments: "{}" },
+							}],
+						},
+					}],
+				}, { choices: [{ delta: {}, finish_reason: "tool_calls" }] }]))
+			}, { imageModels: () => Promise.resolve([]) })
+
+			await orchestrator.send({ model: "m", text: "what time is it" }, (event) => {
+				events.push(event)
+			})
+
+			assertEquals(eventsOfType(events, "error").length, 0)
+			assertEquals(eventsOfType(events, "done").at(-1)?.message.status, "complete")
+		} finally {
+			await cleanupStore(dir, kv)
+		}
+	},
+})
+
+// Sharing one budget between the settings read and the note read made enabling
+// memory a tax on tools that do not depend on it: two serialized store reads
+// against one ceiling, so a slow store withdrew search and page reading from a
+// deployment that never asked for either to be conditional on notes.
+Deno.test({
+	name: "a slow note read withdraws memory without taking search and fetch with it",
+	permissions: { env: true, ffi: true, read: true, write: true },
+	fn: async () => {
+		const { dir, kv } = await freshStore()
+		try {
+			const { updateSettings } = await import("../store/settings.ts")
+			await updateSettings({ memoryEnabled: true, webSearchEnabled: true })
+			const resolved = await configuredWebToolsForTesting({
+				notes: () => new Promise(() => {}),
+			})
+			assertEquals(resolved.search, true)
+			assertEquals(resolved.fetch, true)
+			// Withdrawn together with the notes it would have acted on: `remember`
+			// against an unreadable store invites a write into something already
+			// struggling, and `forget` would have no list to name.
+			assertEquals(resolved.memory, false)
+			assertEquals(resolved.memoryNotes, [])
+		} finally {
+			await cleanupStore(dir, kv)
+		}
+	},
+})
+
+// A settings read is the one that decides everything, so losing it is the one
+// failure that legitimately withdraws the lot.
+Deno.test({
+	name: "an unreadable settings record withdraws every web tool",
+	permissions: { env: true, ffi: true, read: true, write: true },
+	fn: async () => {
+		const { dir, kv } = await freshStore()
+		try {
+			const resolved = await configuredWebToolsForTesting({
+				settings: () => Promise.reject(new Error("kv down")),
+			})
+			assertEquals(resolved, { search: false, fetch: false, memory: false, memoryNotes: [] })
+		} finally {
+			await cleanupStore(dir, kv)
+		}
+	},
+})
+
+// A tool that quietly stops being offered is indistinguishable to a reader from a
+// model choosing not to use it, so the timeout path must not fail in silence.
+Deno.test({
+	name: "a tool configuration timeout is reported to the log",
+	permissions: { env: true, ffi: true, read: true, write: true },
+	fn: async () => {
+		const { setLogSink } = await import("../util/log.ts")
+		const { dir, kv } = await freshStore()
+		const records: Array<{ level: string; msg: string }> = []
+		try {
+			const { updateSettings } = await import("../store/settings.ts")
+			await updateSettings({ memoryEnabled: true })
+			setLogSink((record) => {
+				records.push({ level: record.level, msg: record.msg })
+			})
+			await configuredWebToolsForTesting({ notes: () => new Promise(() => {}) })
+			const warned = records.find((record) =>
+				record.level === "warn" && record.msg.includes("timed out")
+			)
+			assertExists(warned)
+		} finally {
+			setLogSink(null)
 			await cleanupStore(dir, kv)
 		}
 	},

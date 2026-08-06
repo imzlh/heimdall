@@ -65,6 +65,17 @@ const ADMIN_PROTECTION_SUMMARY: Record<LoadedEnv["adminProtection"], string> = {
 	insecure: "UNPROTECTED BIND (no ADMIN_TOKEN; remote requests get 403)",
 }
 
+/**
+ * Search *status* only — the key itself is a credential and startup output ends
+ * up in log files and pasted issue reports. The distinction an operator needs is
+ * whether a key was seen at all, because the failure mode of a missed one is a
+ * model that merely looks unwilling to search.
+ */
+const SEARCH_SUMMARY: Record<"key" | "none", string> = {
+	key: "TAVILY_API_KEY set (web search available)",
+	none: "no TAVILY_API_KEY (search off unless enabled in Settings)",
+}
+
 function label(text: string): string {
 	return `${text}:`.padEnd(18)
 }
@@ -89,6 +100,7 @@ function printStartupSummary(
 	console.log(`  ${label("Liveness")}http://${authority}/health`)
 	console.log(`  ${label("Readiness")}http://${authority}/ready`)
 	console.log(`  ${label("Admin API")}${ADMIN_PROTECTION_SUMMARY[env.adminProtection]}`)
+	console.log(`  ${label("Web search")}${SEARCH_SUMMARY[env.tavilyApiKey ? "key" : "none"]}`)
 	console.log(`  ${label("Data dir")}${env.dataDir}`)
 	console.log(`  ${label("KV store")}${env.kvPath}`)
 	console.log(`  ${label("Log file")}${env.logPath}`)

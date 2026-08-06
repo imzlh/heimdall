@@ -6,6 +6,7 @@ import {
 	loadEnv,
 	MAX_SHUTDOWN_TIMEOUT_MS,
 	MIN_ADMIN_TOKEN_CHARS,
+	searchApiKey,
 } from "./env.ts"
 import { DEFAULT_DATA_DIR, DEFAULT_PORT } from "./constants.ts"
 
@@ -20,6 +21,7 @@ const MANAGED = [
 	"KV_PATH",
 	"LOG_PATH",
 	"ADMIN_TOKEN",
+	"TAVILY_API_KEY",
 	"SHUTDOWN_TIMEOUT_MS",
 	"ALLOW_INSECURE_ADMIN",
 ] as const
@@ -405,6 +407,154 @@ Deno.test({
 		const message = loadError({ DATA_DIR: "   " })
 		assertStringIncludes(message, "DATA_DIR")
 		assertStringIncludes(message, "writable directory path")
+	},
+})
+
+// ---------------------------------------------------------------------------
+// TAVILY_API_KEY
+// ---------------------------------------------------------------------------
+
+Deno.test({
+	name: "an absent TAVILY_API_KEY leaves search unconfigured without complaint",
+	permissions: { env: true },
+	fn: () => {
+		withEnv({}, () => {
+			const env = loadEnv({ forServing: true })
+			assertEquals(env.tavilyApiKey, undefined)
+			assertEquals(env.warnings, [])
+			assertEquals(searchApiKey(), undefined)
+		})
+	},
+})
+
+Deno.test({
+	name: "a normal TAVILY_API_KEY is returned with no warning",
+	permissions: { env: true },
+	fn: () => {
+		const key = "tvly-dev-9f8e7d6c5b4a3210fedc"
+		withEnv({ TAVILY_API_KEY: key }, () => {
+			const env = loadEnv({ forServing: true })
+			assertEquals(env.tavilyApiKey, key)
+			assertEquals(env.warnings, [])
+		})
+	},
+})
+
+Deno.test({
+	name: "a padded TAVILY_API_KEY is trimmed and the padding is reported",
+	permissions: { env: true },
+	fn: () => {
+		const key = "tvly-dev-0123456789abcdef0123"
+		withEnv({ TAVILY_API_KEY: `  ${key}\t` }, () => {
+			const env = loadEnv({ forServing: true })
+			// Trimming is safe because the key is sent as a JSON body field rather
+			// than compared verbatim, so padding can never be part of the secret.
+			assertEquals(env.tavilyApiKey, key)
+			const warning = env.warnings.find((w) => w.includes("whitespace"))
+			assert(warning, "expected a padding warning")
+			// Silent trimming would hide the typo that produced the padding.
+			assert(!warning.includes(key), "warning leaked the key value")
+		})
+	},
+})
+
+Deno.test({
+	name: "a whitespace-only TAVILY_API_KEY is treated as unset and warns",
+	permissions: { env: true },
+	fn: () => {
+		withEnv({ TAVILY_API_KEY: "   " }, () => {
+			const env = loadEnv({ forServing: true })
+			assertEquals(env.tavilyApiKey, undefined)
+			assert(
+				env.warnings.some((w) => w.includes("TAVILY_API_KEY")),
+				"expected a warning for a whitespace-only key",
+			)
+		})
+	},
+})
+
+Deno.test({
+	name: "an empty TAVILY_API_KEY is treated as unset",
+	permissions: { env: true },
+	fn: () => {
+		withEnv({ TAVILY_API_KEY: "" }, () => {
+			const env = loadEnv({ forServing: true })
+			assertEquals(env.tavilyApiKey, undefined)
+			assertEquals(env.warnings, [])
+		})
+	},
+})
+
+Deno.test({
+	name: "a placeholder TAVILY_API_KEY warns but still starts and is still returned",
+	permissions: { env: true },
+	fn: () => {
+		// Refusing to start over a warning is the worse failure: an operator may
+		// genuinely hold a key that trips the heuristic.
+		for (
+			const key of [
+				"REPLACE-THIS-WITH-YOUR-TAVILY-KEY",
+				"tvly-replace-with-your-key",
+				"tvly-your-key-here",
+				"changeme",
+				"tvly-xxxxxxxxxxxx",
+			]
+		) {
+			withEnv({ TAVILY_API_KEY: key }, () => {
+				const env = loadEnv({ forServing: true })
+				assertEquals(env.tavilyApiKey, key)
+				const warning = env.warnings.find((w) => w.includes("placeholder"))
+				assert(warning, `expected a placeholder warning for ${key}`)
+				assert(!warning.includes(key), "warning leaked the key value")
+			})
+		}
+	},
+})
+
+Deno.test({
+	name: "a TAVILY_API_KEY split across a line break is reported",
+	permissions: { env: true },
+	fn: () => {
+		withEnv({ TAVILY_API_KEY: "tvly-dev-0123 456789abcdef" }, () => {
+			const env = loadEnv({ forServing: true })
+			assert(
+				env.warnings.some((w) => w.includes("whitespace inside")),
+				"expected a warning for interior whitespace",
+			)
+		})
+	},
+})
+
+Deno.test({
+	name: "no TAVILY_API_KEY warning ever contains the key itself",
+	permissions: { env: true },
+	fn: () => {
+		// A startup banner and its warnings routinely end up in log files and
+		// pasted issue reports, so the credential must never appear in one.
+		const secret = "tvly-replace-secret-value-42"
+		withEnv({ TAVILY_API_KEY: `  ${secret}  ` }, () => {
+			const env = loadEnv({ forServing: true })
+			assert(env.warnings.length > 0, "expected warnings for a padded placeholder")
+			for (const warning of env.warnings) {
+				assert(!warning.includes(secret), `warning leaked the key: ${warning}`)
+			}
+		})
+	},
+})
+
+Deno.test({
+	name: "searchApiKey resolves the trimmed key with or without loadEnv",
+	permissions: { env: true },
+	fn: () => {
+		const key = "tvly-dev-abcdef0123456789abcd"
+		// Chat construction happens on paths that never load startup config, so the
+		// accessor must not depend on loadEnv having run.
+		withEnv({ TAVILY_API_KEY: `\t${key} ` }, () => {
+			assertEquals(searchApiKey(), key)
+			loadEnv({ forServing: true })
+			assertEquals(searchApiKey(), key)
+		})
+		withEnv({}, () => assertEquals(searchApiKey(), undefined))
 	},
 })
 

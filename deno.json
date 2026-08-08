@@ -1,6 +1,8 @@
 {
 	"version": "1.0.0",
 	"imports": {
+		"@b-fuze/deno-dom": "jsr:@b-fuze/deno-dom@0.1.56",
+		"@mozilla/readability": "npm:@mozilla/readability@0.6.0",
 		"@std/assert": "jsr:@std/assert@1.0.19",
 		"hono": "jsr:@hono/hono@4.12.16",
 		"hono/deno": "jsr:@hono/hono@4.12.16/deno",
@@ -8,13 +10,13 @@
 		"selfsigned": "npm:selfsigned@2.4.1"
 	},
 	"tasks": {
-		"start": "deno run --env-file=.env --unstable-kv -A main.ts",
-		"dev": "deno run --env-file=.env --unstable-kv -A --watch main.ts",
+		"start": "deno run --env-file=.env --unstable-kv --unstable-worker-options -A main.ts",
+		"dev": "deno run --env-file=.env --unstable-kv --unstable-worker-options -A --watch main.ts",
 		"check": "deno check --frozen main.ts",
 		"lint": "deno lint main.ts main.test.ts src scripts tests",
 		"fmt:check": "deno fmt --check main.ts main.test.ts src scripts tests deno.json",
-		"test": "deno test --frozen --unstable-kv -A main.test.ts src scripts",
-		"e2e": "deno test --frozen --unstable-kv -A tests/e2e",
+		"test": "deno test --frozen --unstable-kv --unstable-worker-options -A main.test.ts src scripts",
+		"e2e": "deno test --frozen --unstable-kv --unstable-worker-options -A tests/e2e",
 		"verify": "deno task fmt:check && deno task lint && deno task check && deno task test",
 		"verify:all": "deno task verify && deno task e2e",
 		"migrate": "deno run --unstable-kv -A scripts/migrate.ts"

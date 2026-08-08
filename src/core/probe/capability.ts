@@ -48,6 +48,15 @@ const MAX_PROBE_ERROR_BYTES = 64 * 1024
 /** Cap on an upstream explanation kept for the admin UI. */
 const MAX_PROBE_MESSAGE_CHARS = 300
 export const MAX_CONCURRENT_DEPLOYMENT_PROBES = 4
+/**
+ * How many models a named retry may try before giving up on an endpoint.
+ *
+ * Each one is an empty-bodied request that generates nothing, but they are serial
+ * and every sweep pays for them, so the walk has to end. Three is enough to get
+ * past a listing that happens to open with image models without turning a probe
+ * into a scan of the catalogue.
+ */
+const MAX_NAMED_PROBE_MODELS = 3
 
 export interface ProbeChannelOptions {
 	signal?: AbortSignal
@@ -215,7 +224,7 @@ async function classifyPost(
 		/** Channel credential, masked out of any message this captures. */
 		secret?: string
 	} = {},
-): Promise<{ existence: Existence; message?: string }> {
+): Promise<{ existence: Existence; message?: string; modelRejected?: boolean }> {
 	const { azure = false, signal, endpoint = "", body = "{}", secret } = opts
 	try {
 		const res = await fetchWithTimeout(
@@ -245,33 +254,43 @@ async function classifyPost(
 			errorBody = undefined
 		}
 		const message = upstreamProbeMessage(errorBody, secret)
-		if (res.status === 404) return { existence: "missing", message }
+		// Computed regardless of the verdict below: a caller that can retry with a
+		// different model needs to know the rejection was about the model even when
+		// the status alone would have been conclusive.
+		const modelRejected = declaresModelRejection(errorBody)
+		if (res.status === 404) return { existence: "missing", message, modelRejected }
 		if (res.status === 401 || res.status === 403) {
 			// A declared quota problem is not a credential problem: the endpoint is
 			// there and the key is accepted, the pool is simply empty for now.
 			return {
 				existence: errorBody && declaresProbeRateLimit(errorBody) ? "exhausted" : "unauthorized",
 				message,
+				modelRejected,
 			}
 		}
 		if (azure && errorBody && isAzureUnsupportedError(errorBody)) {
-			return { existence: "missing", message }
+			return { existence: "missing", message, modelRejected }
 		}
 		if (res.ok) {
 			return {
 				existence: isPlausibleEndpointBody(errorBody, endpoint) ? "exists" : "unavailable",
 				message,
+				modelRejected,
 			}
 		}
-		if (PROBE_VALIDATION_STATUSES.has(res.status)) return { existence: "exists", message }
+		if (PROBE_VALIDATION_STATUSES.has(res.status)) {
+			return { existence: "exists", message, modelRejected }
+		}
 		// An upstream that names the offending parameter has parsed the body and
 		// reached the handler, which is what the probe is trying to establish. The
 		// status it chose for that complaint is not reliable: relays answer a
 		// model-less image request with 402, 405 or 500 as readily as with 400, and
 		// judging by status alone recorded those endpoints missing while the same
 		// relay served them normally.
-		if (declaresParameterRejection(errorBody)) return { existence: "exists", message }
-		return { existence: "unavailable", message }
+		if (declaresParameterRejection(errorBody)) {
+			return { existence: "exists", message, modelRejected }
+		}
+		return { existence: "unavailable", message, modelRejected }
 	} catch (err) {
 		return {
 			existence: "error",
@@ -313,6 +332,53 @@ function declaresParameterRejection(body: Uint8Array | undefined): boolean {
 		typeof token === "string" &&
 		/invalid[_-]?param|missing[_-]?param|param[_-]?required|unknown[_-]?param/i.test(token)
 	)
+}
+
+/**
+ * Whether a rejection is a complaint about the MODEL rather than about the route.
+ *
+ * A relay that serves both chat models and dedicated image models answers a chat
+ * probe for one of the latter with "this model is only supported on
+ * /v1/images/generations". That is a true statement about the model the probe
+ * happened to name and says nothing about whether the endpoint exists — but it
+ * arrives as an ordinary rejection, so the probe recorded `chat: false` for the
+ * whole channel and every conversational model it served became unroutable.
+ *
+ * Kept narrow: only a claim that names a route the model does belong to, or that
+ * the model is unknown/unsupported here. A complaint about the missing `messages`
+ * array is about the body and is already proof the endpoint exists.
+ */
+function declaresModelRejection(body: Uint8Array | undefined): boolean {
+	if (!body || body.length === 0) return false
+	let payload: unknown
+	try {
+		payload = JSON.parse(new TextDecoder().decode(body))
+	} catch {
+		return false
+	}
+	if (!payload || typeof payload !== "object") return false
+	const record = payload as Record<string, unknown>
+	const error = record.error
+	const nested = error && typeof error === "object" ? error as Record<string, unknown> : undefined
+	// `param: "model"` is the machine-readable form of the same complaint.
+	if (typeof nested?.param === "string" && nested.param.trim().toLowerCase() === "model") {
+		return true
+	}
+	for (const candidate of [nested?.message, error, record.msg, record.message, record.detail]) {
+		if (typeof candidate !== "string" || !candidate.trim()) continue
+		if (
+			// "…is only supported on /v1/images/generations and /v1/images/edits"
+			/only\s+(?:be\s+)?(?:supported|available|used)\s+(?:on|via|with|through)/i.test(candidate) ||
+			// "unknown provider for model", "model not found", "unsupported model"
+			/\b(?:unknown|unsupported|invalid|unavailable)\s+(?:provider\s+for\s+)?model\b/i.test(
+				candidate,
+			) ||
+			/\bmodel\b[^.]{0,40}\b(?:not\s+(?:found|supported|available)|does\s+not\s+exist)\b/i.test(
+				candidate,
+			)
+		) return true
+	}
+	return false
 }
 
 /**
@@ -553,6 +619,11 @@ async function probeOpenAI(
 					embeddings: embeddings.existence,
 					images: images.existence,
 					imageEdits: imageEdits.existence,
+					modelRejected: {
+						chat: chat.modelRejected,
+						completions: completions.modelRejected,
+						responses: responses.modelRejected,
+					},
 					messages: [chat, completions, responses, embeddings, images, imageEdits]
 						.map((result) => result.message)
 						.filter((message): message is string => message !== undefined),
@@ -572,36 +643,104 @@ async function probeOpenAI(
 	// probe a single implicit deployment, so this collapses to the old behavior.
 	const supportedAnywhere = (name: EndpointName): boolean =>
 		endpointState(name).some((result) => result === "exists")
-	// A model-less image probe is ambiguous on relays that substitute a default
-	// model: one answered `{}` with "no available channel for model dall-e",
-	// which is a statement about that substituted default and not about the
-	// endpoint. Naming a model the listing actually advertises turns the reply
-	// into a complaint about the missing prompt instead, which does identify the
-	// endpoint. Still no prompt, so there is nothing to generate and nothing to
-	// bill; only attempted when the cheap probe already failed.
-	const imageProbeModel = (models.models ?? []).find(modelIdLooksLikeImageGenerator)
-	const imageRetries: Array<[EndpointName, string]> = []
+	// Is the verdict one that naming a model could actually overturn?
+	//
+	// `unavailable` is the ambiguous one: the upstream answered, was understood as
+	// neither confirming nor denying the route, and a body-shaped complaint is
+	// exactly what a model-dispatching relay produces for a model-less probe.
+	// Everything else is settled evidence that a second request cannot move —
+	// `missing` is a statement about the route, `unauthorized` and `exhausted` are
+	// statements about the credential, and `error` means nothing answered at all,
+	// so retrying it only spends another probe timeout.
+	const worthNaming = (name: EndpointName): boolean =>
+		!supportedAnywhere(name) && endpointState(name).some((result) => result === "unavailable")
+	// A model-less probe is ambiguous on any relay that dispatches by model: it
+	// answers the missing `model` field before it ever looks at the route, so the
+	// reply describes the body rather than the endpoint. One answered `{}` with "no
+	// available channel for model dall-e" — a statement about a substituted default
+	// — and another with "unknown provider for model". Naming a model the listing
+	// actually advertises turns the reply into a complaint about the absent
+	// prompt/messages instead, which does identify the endpoint. Still no prompt and
+	// no messages, so there is nothing to generate and nothing to bill; only
+	// attempted when the cheap probe already failed.
+	//
+	// `chat` is retried for the same reason the image endpoints are, and it is the
+	// one that costs an outage when it goes wrong: an endpoint map with
+	// `chat: false` makes `resolveRoute` refuse every conversation the channel's
+	// models are asked for, and the request is rejected before any upstream is
+	// contacted — a 503 in a millisecond, with nothing tried and nothing excluded,
+	// which reads as "this model does not exist here" rather than as a probe
+	// verdict. A relay serving grok models sat in exactly that state: images were
+	// rescued by the retry below while chat was left unconfirmed beside them, from
+	// the same pair of upstream complaints.
+	//
+	// `completions`, `responses` and `embeddings` are deliberately not retried.
+	// Absent is their ordinary state on a chat relay, so a retry each would spend
+	// three extra requests per sweep, forever, on questions whose answer is already
+	// "no" — and none of the three has to be right for a conversation to route.
+	const listed = models.models ?? []
+	const imageProbeModel = listed.find(modelIdLooksLikeImageGenerator)
+	// Naming one model is not enough when the id gives nothing away. The hints are
+	// a heuristic over vendor naming and they do miss: a relay serving grok listed
+	// `grok-imagine-image`, which is a generator, but `imagine` is not `imagen` so
+	// it read as an ordinary chat candidate and spent the single chat retry being
+	// told it "is only supported on /v1/images/generations". The upstream named the
+	// problem precisely, and the answer is to believe it and try the next model
+	// rather than to keep widening a list of substrings until this vendor fits.
+	//
+	// Bounded, and only advanced on that specific evidence: a rejection about the
+	// route, the credential, or the body stops the walk immediately, so an endpoint
+	// that is genuinely absent still costs exactly one extra request.
+	const chatProbeModels = [
+		...listed.filter((model) => !modelIdLooksLikeImageGenerator(model)),
+		// Tried last rather than excluded. On a channel whose every listed id looks
+		// like a generator, one of them is still the only way to name a model at all,
+		// and a relay that dispatches by model cannot answer without one.
+		...listed.filter(modelIdLooksLikeImageGenerator),
+	].slice(0, MAX_NAMED_PROBE_MODELS)
+	const retries: Array<{ name: EndpointName; endpointPath: string; probeModels: string[] }> = []
 	if (imageProbeModel) {
-		if (!supportedAnywhere("images")) imageRetries.push(["images", "images/generations"])
-		if (!supportedAnywhere("imageEdits")) imageRetries.push(["imageEdits", "images/edits"])
-	}
-	for (const [name, endpointPath] of imageRetries) {
-		if (signal.aborted) break
-		const retryTarget = target(endpointPath, imageProbeModel)
-		const retry = await classifyPost(retryTarget.url, retryTarget.headers, {
-			azure,
-			signal,
-			endpoint: name,
-			body: JSON.stringify({ model: imageProbeModel }),
-			secret: channel.apiKey,
-		})
-		if (retry.existence === "exists") {
-			for (const result of deploymentResults) result[name] = "exists"
+		if (worthNaming("images")) {
+			retries.push({
+				name: "images",
+				endpointPath: "images/generations",
+				probeModels: [imageProbeModel],
+			})
 		}
-		if (retry.message) {
-			for (const result of deploymentResults) {
-				if (!result.messages.includes(retry.message)) result.messages.push(retry.message)
+		if (worthNaming("imageEdits")) {
+			retries.push({
+				name: "imageEdits",
+				endpointPath: "images/edits",
+				probeModels: [imageProbeModel],
+			})
+		}
+	}
+	if (chatProbeModels.length > 0 && worthNaming("chat")) {
+		retries.push({ name: "chat", endpointPath: "chat/completions", probeModels: chatProbeModels })
+	}
+	for (const { name, endpointPath, probeModels } of retries) {
+		for (const probeModel of probeModels) {
+			if (signal.aborted) break
+			const retryTarget = target(endpointPath, probeModel)
+			const retry = await classifyPost(retryTarget.url, retryTarget.headers, {
+				azure,
+				signal,
+				endpoint: name,
+				body: JSON.stringify({ model: probeModel }),
+				secret: channel.apiKey,
+			})
+			if (retry.message) {
+				for (const result of deploymentResults) {
+					if (!result.messages.includes(retry.message)) result.messages.push(retry.message)
+				}
 			}
+			if (retry.existence === "exists") {
+				for (const result of deploymentResults) result[name] = "exists"
+				break
+			}
+			// Anything other than "wrong model" is a verdict about something the next
+			// candidate shares, so walking on would ask the same question again.
+			if (!retry.modelRejected) break
 		}
 	}
 	const endpoints: EndpointSupport = {
@@ -938,4 +1077,9 @@ type EndpointName = "chat" | "completions" | "responses" | "embeddings" | "image
 interface DeploymentProbe extends Record<EndpointName, Existence> {
 	messages: string[]
 	aborted?: boolean
+	/**
+	 * Endpoints whose rejection complained about the model rather than the route,
+	 * so a retry naming a different model can still establish existence.
+	 */
+	modelRejected?: Partial<Record<EndpointName, boolean>>
 }

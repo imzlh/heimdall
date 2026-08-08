@@ -6,6 +6,7 @@
 import { assert, assertEquals, assertRejects } from "@std/assert"
 import {
 	ChatWsSession,
+	detachedChatRunCountForTesting,
 	resetActiveChatWsRunsForTesting,
 	validateChatWsClientEvent,
 } from "./chat-ws-session.ts"
@@ -425,4 +426,102 @@ Deno.test("a detached run on a server-created conversation is reachable for shut
 	resetActiveChatWsRunsForTesting()
 	assert(aborted, "a detached run must remain reachable through the run registry")
 	await held.run
+})
+
+Deno.test("adopting a detached run does not permanently consume a budget slot", async () => {
+	resetActiveChatWsRunsForTesting()
+	try {
+		// The whole honest reconnect cycle, repeated. Each pass detaches a run,
+		// adopts it from a new socket, lets it finish, then closes the adopter.
+		// Release used to be bound to the *starting* session while adoption moved
+		// the entry into the adopter's live set, so the settled run stayed pinned
+		// there and the adopter's close charged the budget for a run that had
+		// already released. The counter never came back down, and after
+		// MAX_DETACHED_CHAT_RUNS cycles every close aborted instead of detaching —
+		// silently ending the reconnect grace this budget exists to ration.
+		for (let cycle = 0; cycle < 3; cycle++) {
+			const held = parkedSession(`conv-adopt-${cycle}`, () => {})
+			await held.started
+			held.session.close()
+			assertEquals(detachedChatRunCountForTesting(), 1, `detached after close #${cycle}`)
+
+			const reconnected = new ChatWsSession(() => Promise.resolve(), () => {})
+			await reconnected.handleFrame(
+				JSON.stringify({ type: "stop", conversationId: `conv-adopt-${cycle}` }),
+			)
+			// Adoption transfers responsibility, so the slot is given back now.
+			assertEquals(detachedChatRunCountForTesting(), 0, `adopted at cycle ${cycle}`)
+			await held.run
+
+			reconnected.close()
+			assertEquals(
+				detachedChatRunCountForTesting(),
+				0,
+				`a settled run was recharged to the budget on the adopter's close, cycle ${cycle}`,
+			)
+		}
+	} finally {
+		resetActiveChatWsRunsForTesting()
+	}
+})
+
+Deno.test("a send cannot abort a run owned by another live socket", async () => {
+	resetActiveChatWsRunsForTesting()
+	let victimAborted = false
+	const held = parkedSession("conv-victim", () => {
+		victimAborted = true
+	})
+	await held.started
+	const events: ChatServerEvent[] = []
+	const stranger = new ChatWsSession(() => Promise.resolve(), (event) => events.push(event))
+	// Conversation ids are handed out in plaintext by GET /api/chat/conversations,
+	// so naming one must not be enough to reach its generation. `stop` was gated on
+	// ownership but a superseding `send` aborted straight from the process-wide
+	// registry, which is the same cancellation with none of the checks.
+	await stranger.handleFrame(
+		JSON.stringify({ type: "send", model: "gpt-4", conversationId: "conv-victim" }),
+	)
+	try {
+		assertEquals(
+			victimAborted,
+			false,
+			"a send named another live socket's conversation and aborted its run",
+		)
+		assertEquals(events.length, 1)
+		assertEquals(events[0].type, "error")
+		// Declining only the abort would not be enough: the intruding run would
+		// still register under that id, evicting the victim's registry entry and
+		// leaving its generation unreachable by its own `stop` and by shutdown.
+		let victimStillStoppable = false
+		held.session.handleFrame(JSON.stringify({ type: "stop", conversationId: "conv-victim" }))
+		victimStillStoppable = victimAborted
+		assert(
+			victimStillStoppable,
+			"the owning socket lost the ability to stop its own run",
+		)
+	} finally {
+		resetActiveChatWsRunsForTesting()
+		await held.run
+	}
+})
+
+Deno.test("a send still supersedes a detached run on the same conversation", async () => {
+	resetActiveChatWsRunsForTesting()
+	let aborted = false
+	const held = parkedSession("conv-resend", () => {
+		aborted = true
+	})
+	await held.started
+	// Ownership gating must not break the reconnect path: once the socket is gone
+	// the run has no owner left to protect, and a browser that reconnects and
+	// resends has to be able to take over the conversation.
+	held.session.close()
+	const reconnected = new ChatWsSession(() => Promise.resolve(), () => {})
+	const resend = reconnected.handleFrame(
+		JSON.stringify({ type: "send", model: "gpt-4", conversationId: "conv-resend" }),
+	)
+	assert(aborted, "a reconnected socket must be able to supersede the run it detached from")
+	await held.run
+	await resend
+	resetActiveChatWsRunsForTesting()
 })

@@ -154,6 +154,13 @@ const NAMED_ENTITIES: Record<string, string> = {
 	quot: '"',
 	apos: "'",
 	nbsp: " ",
+	// The fixed-width spaces map to an ordinary one for the same reason `nbsp`
+	// does. Search result pages use them as separators around dates and bylines,
+	// so leaving them undecoded puts a literal `&ensp;` in front of the model as
+	// though it were part of the sentence.
+	ensp: " ",
+	emsp: " ",
+	thinsp: " ",
 	ndash: "–",
 	mdash: "—",
 	hellip: "…",
@@ -791,8 +798,12 @@ function normalizeText(source: string): string {
  * The retreat past a trailing high surrogate matters even when a boundary is
  * found: half a surrogate pair is not a character, and it travels from here
  * into a JSON request body.
+ *
+ * Exported because `readable-markdown.ts` bounds its output the same way, and a
+ * second implementation of the surrogate retreat is a second place for half a
+ * character to escape into a request body.
  */
-function boundText(text: string, maxChars: number): { text: string; truncated: boolean } {
+export function boundText(text: string, maxChars: number): { text: string; truncated: boolean } {
 	const limit = Number.isFinite(maxChars) ? Math.floor(maxChars) : 0
 	if (limit <= 0) return { text: "", truncated: text.length > 0 }
 	if (text.length <= limit) return { text, truncated: false }

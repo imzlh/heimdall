@@ -111,6 +111,49 @@ Deno.test("catalog omits models of a channel the probe marked unreachable", () =
 	assertEquals(catalog.admin, ["dead-model", "good-model"])
 })
 
+Deno.test("a channel reachable on images alone contributes no chat models", () => {
+	// The other half of the grok failure. That relay probed as `models: true,
+	// images: true, imageEdits: true, chat: false` — reachable, so every model it
+	// listed entered the chat picker, while `resolveRoute` found no conversational
+	// target and refused each request before contacting anything. The reader saw
+	// `grok-4.5` offered, chose it, and got `no available upstream` in a
+	// millisecond with nothing tried and nothing excluded.
+	//
+	// Reachability is the wrong question for a chat listing: it is satisfied by any
+	// live inference endpoint. Routability is the right one, and it is asked through
+	// the same `chooseTarget` the router uses so the two cannot drift apart again.
+	const imagesOnly = openaiChannel("painter", ["grok-4.5", "grok-imagine-image"], {
+		endpoints: { models: true, chat: false, images: true, imageEdits: true },
+	})
+	const talker = openaiChannel("talker", ["chatty"])
+
+	const catalog = catalogOf([imagesOnly, talker])
+	assertEquals(catalog.chat, ["chatty"])
+	// Still live and still listed: dropping it from `public` would hide a channel
+	// that serves requests.
+	assertEquals(catalog.public, ["chatty", "grok-4.5", "grok-imagine-image"])
+	// Both ids are image *candidates* — the endpoint is live and the probe published
+	// no modality data to narrow by. Neither is promoted to the confirmed list,
+	// because promotion without modality data rests on the same id hints that miss
+	// `imagine`. So the hint gap costs a generator its listing, which is a missing
+	// entry the operator can see, rather than a chat model that 503s on use.
+	assertEquals(catalog.imageCandidates, ["grok-4.5", "grok-imagine-image"])
+	assertEquals(catalog.images, [])
+})
+
+Deno.test("a channel serving only /responses still contributes chat models", () => {
+	// The converse, and why the test above cannot be written as `requireEndpoint:
+	// "chat"`. There is no `/chat/completions` here, but `chooseTarget` routes a
+	// chat request through `/responses`, so the model is genuinely conversational
+	// and withholding it would hide a channel that works.
+	const catalog = catalogOf([
+		openaiChannel("resp", ["responder"], {
+			endpoints: { models: true, chat: false, responses: true },
+		}),
+	])
+	assertEquals(catalog.chat, ["responder"])
+})
+
 Deno.test("an unprobed channel stays listed", () => {
 	// No snapshot means "never probed", not "known bad". Dropping these would
 	// blank the catalogue for a channel saved before any probe had run.

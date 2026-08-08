@@ -31,7 +31,7 @@ import {
 	toolSuccess,
 } from "./registry.ts"
 import { fetchPage, type FetchPageDeps, isFetchableUrl, PageFetchError } from "./fetch-page.ts"
-import { type SearchDeps, SearchError, searchWeb } from "./search-provider.ts"
+import { type SearchDeps, SearchError, type SearchResults, searchWeb } from "./search-provider.ts"
 import { defuseUntrustedField, wrapUntrusted } from "./untrusted.ts"
 
 /** Bound on a tool error string, matching the orchestrator's own ceiling. */
@@ -39,6 +39,88 @@ const MAX_TOOL_ERROR_CHARS = 200
 
 /** How many characters of a fetched page reach the model. */
 const PAGE_TEXT_BUDGET = MAX_TOOL_TEXT_CHARS
+
+/**
+ * Ceiling on the search block handed to the model.
+ *
+ * Nothing else bounds it. The per-field caps in the search backend bound one row,
+ * but the number of rows times their fields is what actually arrives — and unlike
+ * a page fetch, this text is resent in full on every later round of the same
+ * reply, so an unbounded block is paid for repeatedly. Half the page budget is
+ * ample for five results with their news and deep links, and is a hard stop if a
+ * backend ever returns more than expected.
+ */
+const SEARCH_TEXT_BUDGET = Math.floor(MAX_TOOL_TEXT_CHARS / 2)
+
+/**
+ * Every URL the model is shown, so a later `fetch_url` may accept it.
+ *
+ * Ordered as the model reads them — a result, then its deep links, then the news
+ * block — because the fetchable set is what authorises the model's next move and
+ * a reader following along sees the same order.
+ */
+function collectUrls(found: SearchResults): string[] {
+	const urls: string[] = []
+	for (const result of found.results) {
+		urls.push(result.url)
+		for (const link of result.deepLinks ?? []) urls.push(link.url)
+	}
+	for (const article of found.news ?? []) urls.push(article.url)
+	return urls
+}
+
+/**
+ * Render search results as the numbered block the model reads.
+ *
+ * Every interpolated field goes through `defuseUntrustedField` rather than
+ * relying on the whole-body pass that `wrapUntrusted` applies. That pass removes
+ * the fence and control characters but keeps newlines, and a newline is enough for
+ * a field to invent structure: a `site` value containing `\n[9] Fake result\n…`
+ * would read as an extra numbered row that no backend returned.
+ *
+ * The block is bounded as a whole, and truncation is announced. A model handed a
+ * silently cut list treats the last row it can see as the last row there was.
+ */
+function describeSearch(found: SearchResults): string {
+	const parts: string[] = []
+	found.results.forEach((result, index) => {
+		const lines = [
+			`[${index + 1}] ${defuseUntrustedField(result.title)}`,
+			result.url,
+		]
+		// Attribution and date sit on their own labelled line rather than being
+		// folded into the snippet: a date inside prose is one a model may not
+		// notice, and one it does not notice it substitutes from training.
+		const meta = [
+			result.site ? `site: ${defuseUntrustedField(result.site)}` : "",
+			result.date ? `date: ${defuseUntrustedField(result.date)}` : "",
+		].filter(Boolean).join("  ")
+		if (meta) lines.push(meta)
+		if (result.snippet) lines.push(defuseUntrustedField(result.snippet))
+		for (const link of result.deepLinks ?? []) {
+			lines.push(`  - ${defuseUntrustedField(link.title)}: ${link.url}`)
+		}
+		parts.push(lines.join("\n"))
+	})
+	if (found.news && found.news.length > 0) {
+		const articles = found.news.map((article, index) => {
+			const attribution = [
+				article.source ? defuseUntrustedField(article.source) : "",
+				article.age ? defuseUntrustedField(article.age) : "",
+			].filter(Boolean).join(", ")
+			return [
+				`[N${index + 1}] ${defuseUntrustedField(article.title)}`,
+				article.url,
+				attribution ? `source: ${attribution}` : "",
+				article.snippet ? defuseUntrustedField(article.snippet) : "",
+			].filter(Boolean).join("\n")
+		})
+		parts.push(`News:\n${articles.join("\n\n")}`)
+	}
+	const body = parts.join("\n\n")
+	if (body.length <= SEARCH_TEXT_BUDGET) return body
+	return `${body.slice(0, SEARCH_TEXT_BUDGET).trimEnd()}\n[results truncated]`
+}
 
 /**
  * The clock, as a tool.
@@ -177,12 +259,15 @@ export function webSearchTool(options: WebSearchToolOptions): ChatTool {
 					maxResults: MAX_WEB_SEARCH_RESULTS,
 					tavilyApiKey: options.tavilyApiKey,
 				})
-				options.onResults?.(found.results.map((result) => result.url))
-				const body = found.results
-					.map((result, index) =>
-						`[${index + 1}] ${result.title}\n${result.url}\n${result.snippet}`
-					)
-					.join("\n\n")
+				// Every URL the model is about to be shown becomes fetchable, news and
+				// deep links included. The alternative — showing an address and then
+				// refusing to open it — is the failure the provenance rule exists to
+				// prevent, read the other way round: the model would tell the reader it
+				// consulted an article the gateway then denied it. The justification is
+				// the same one that admits search results at all: the model read the
+				// address here rather than composing it from a name.
+				options.onResults?.(collectUrls(found))
+				const body = describeSearch(found)
 				return {
 					kind: "result",
 					result: toolSuccess({
@@ -249,6 +334,15 @@ export interface FetchUrlToolOptions {
 	remaining?: () => number
 	/** Called immediately before each page is requested. */
 	onFetch?: () => void
+	/**
+	 * Called with the URL that actually served a page, after redirects.
+	 *
+	 * The model is shown that URL, so it is one the model can honestly name — and a
+	 * shortener or a canonical redirect means it is frequently not the one asked
+	 * for. Without this a model that reads a page and then re-reads the address it
+	 * was just given is refused for citing what the gateway told it.
+	 */
+	onFetched?: (url: string) => void
 }
 
 /**
@@ -332,6 +426,7 @@ export function fetchUrlTool(options: FetchUrlToolOptions): ChatTool {
 					signal: options.signal,
 					maxChars: PAGE_TEXT_BUDGET,
 				})
+				options.onFetched?.(page.finalUrl)
 				return {
 					kind: "result",
 					result: toolSuccess({

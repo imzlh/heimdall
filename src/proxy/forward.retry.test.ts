@@ -1,4 +1,4 @@
-import { assertEquals, assertExists, assertLess } from "@std/assert"
+import { assert, assertEquals, assertExists, assertLess } from "@std/assert"
 import { setCapabilities } from "../store/capabilities.ts"
 import { KV_KEYS, setKvForTesting } from "../store/kv.ts"
 import { upsertChannel } from "../store/channels.ts"
@@ -200,6 +200,52 @@ Deno.test({
 	},
 })
 
+Deno.test({
+	name: "cooldownMs=0 keeps routing after repeated 429s pass the dead threshold",
+	permissions: { env: true, read: true, write: true },
+	fn: async () => {
+		const kv = await Deno.openKv(":memory:")
+		setKvForTesting(kv)
+		const model = "zero-cooldown-rate-limit-model"
+		await upsertChannel({ ...channel("zero-cooldown", model, 1), cooldownMs: 0 })
+
+		const originalFetch = globalThis.fetch
+		let calls = 0
+		globalThis.fetch = (() => {
+			calls++
+			if (calls <= 9) {
+				return Promise.resolve(new Response("busy", { status: 429 }))
+			}
+			return Promise.resolve(
+				Response.json({
+					id: "recovered",
+					object: "chat.completion",
+					choices: [{
+						index: 0,
+						message: { role: "assistant", content: "recovered" },
+						finish_reason: "stop",
+					}],
+				}),
+			)
+		}) as typeof fetch
+
+		try {
+			for (let attempt = 0; attempt < 9; attempt++) {
+				assertEquals((await forwardInference(inbound(model))).status, 429)
+			}
+			// Eight transient failures normally escalate a channel to `dead`. The
+			// tenth request proves a zero cooldown keeps the actual route alive, not
+			// merely an in-memory status object that routing later excludes.
+			assertEquals((await forwardInference(inbound(model))).status, 200)
+			assertEquals(calls, 10)
+		} finally {
+			globalThis.fetch = originalFetch
+			await drainHealthSinkForTesting()
+			kv.close()
+		}
+	},
+})
+
 function inboundFor(path: string, model: string) {
 	const value = parseInbound({
 		method: "POST",
@@ -231,6 +277,7 @@ Deno.test({
 		// Every OpenAI SDK surfaces `err.error.message`; a bare string leaves the
 		// caller with `undefined` and no way to see why the request failed.
 		assertEquals(typeof openaiBody.error.message, "string")
+		// Nothing was contacted: the pool has no route for this model at all.
 		assertEquals(openaiBody.error.message, "no available upstream")
 		// A retryable class must be named as such or the SDK's backoff never engages.
 		assertEquals(openaiBody.error.type, "service_unavailable")
@@ -251,6 +298,145 @@ Deno.test({
 		assertEquals(antBody.error.message, "no available upstream")
 		assertEquals(antBody.error.type, "overloaded_error")
 		kv.close()
+	},
+})
+
+Deno.test({
+	name: "every contacted channel failing reports all upstreams failed",
+	permissions: { env: true, read: true, write: true },
+	fn: async () => {
+		const kv = await Deno.openKv(":memory:")
+		setKvForTesting(kv)
+		const model = "all-failed-model"
+		await upsertChannel(channel("fail-a", model, 2))
+		await upsertChannel(channel("fail-b", model, 1))
+		const originalFetch = globalThis.fetch
+		try {
+			globalThis.fetch = (() =>
+				Promise.resolve(new Response("busy", { status: 503 }))) as typeof fetch
+			const response = await forwardInference(inbound(model))
+			assertEquals(response.status, 503)
+			const body = await response.json() as {
+				error: { message: string; type: string }
+				tried: string[]
+			}
+			// Capacity existed; the providers did not answer. That must not read as
+			// "no available upstream", which operators chase as a routing problem.
+			assertEquals(body.error.message, "all upstreams failed")
+			assertEquals(body.error.type, "service_unavailable")
+			assert(Array.isArray(body.tried) && body.tried.length >= 1)
+			assert(body.tried.some((note) => note.includes(":503")))
+		} finally {
+			globalThis.fetch = originalFetch
+			await drainHealthSinkForTesting()
+			kv.close()
+		}
+	},
+})
+
+Deno.test({
+	name: "a failed last-resort attempt on a cooling channel says the channel was cooling",
+	permissions: { env: true, read: true, write: true },
+	fn: async () => {
+		const kv = await Deno.openKv(":memory:")
+		setKvForTesting(kv)
+		const model = "cooling-model"
+		await upsertChannel(channel("cooling-only", model, 1))
+		// Benched, and the only route for this model. The selector hands it back
+		// anyway — a certain 503 is never better than one attempt — and this asserts
+		// the resulting failure is attributed to the bench rather than to the pool.
+		await kv.set(["health", "cooling-only", "openai"], {
+			channelId: "cooling-only",
+			status: "cooldown",
+			consecutiveFailures: 3,
+			cooldownUntil: Date.now() + 600_000,
+		})
+		const originalFetch = globalThis.fetch
+		try {
+			globalThis.fetch = (() =>
+				Promise.resolve(new Response("busy", { status: 503 }))) as typeof fetch
+			const response = await forwardInference(inbound(model))
+			assertEquals(response.status, 503)
+			const body = await response.json() as {
+				error: { message: string }
+				tried: string[]
+				excluded?: string[]
+			}
+			// "all upstreams failed" would be true and useless here: the one upstream
+			// tried was already known to be struggling, so the operator's next move is
+			// to wait for the deadline, not to investigate a healthy channel that broke.
+			assertEquals(body.error.message, "the only upstream was cooling down and failed")
+			assert(Array.isArray(body.tried) && body.tried.length >= 1)
+			assertEquals(body.excluded, ["cooling-only:openai:cooldown"])
+		} finally {
+			globalThis.fetch = originalFetch
+			await drainHealthSinkForTesting()
+			kv.close()
+		}
+	},
+})
+
+Deno.test({
+	name: "a channel that serves the model but has no chat endpoint says so",
+	permissions: { env: true, read: true, write: true },
+	fn: async () => {
+		const kv = await Deno.openKv(":memory:")
+		setKvForTesting(kv)
+		const model = "grok-4.5"
+		// The live failure, end to end. This channel is enabled, reachable, and lists
+		// the model — the probe simply never confirmed an endpoint that can carry a
+		// conversation, because the relay dispatches on `model` and answered the
+		// empty-bodied probe with a complaint about the body. Routing refuses before
+		// anything is contacted, which is why the response arrives in ~1ms.
+		const relay = channel("image-relay", model, 1)
+		relay.compat.openai = {
+			baseUrl: "https://image-relay.example.com",
+			models: [model],
+		}
+		await upsertChannel(relay)
+		await kv.set(["capabilities", "image-relay"], {
+			probedAt: Date.now(),
+			openai: {
+				reachable: true,
+				endpoints: { models: true, chat: false, images: true, imageEdits: true },
+				models: [model],
+			},
+		})
+		const originalFetch = globalThis.fetch
+		let contacted = 0
+		try {
+			globalThis.fetch = (() => {
+				contacted++
+				return Promise.resolve(new Response("should not be reached", { status: 200 }))
+			}) as typeof fetch
+			const response = await forwardInference(inbound(model))
+			assertEquals(response.status, 503)
+			const body = await response.json() as {
+				error: { message: string }
+				tried?: string[]
+				excluded?: string[]
+			}
+			// The whole point. "no available upstream" reads as "nothing is configured",
+			// which sends the reader to add a channel they already have; this names the
+			// probe verdict that actually blocked the request.
+			assertEquals(
+				body.error.message,
+				"matching upstreams serve this model but expose no endpoint that can carry this request",
+			)
+			// Attributed to a channel, so the reader knows which one to re-probe. This
+			// list used to be absent entirely for this case — routing dropped the reason
+			// on the floor, leaving a 503 with nothing tried and nothing excluded.
+			assertEquals(body.excluded, ["image-relay:openai:no_endpoint"])
+			// Nothing was attempted, so there is no upstream message anywhere in this
+			// response — the sentence above is the only account the client gets.
+			assertEquals(body.tried ?? [], [])
+			// And nothing was contacted, which is why it was instant.
+			assertEquals(contacted, 0)
+		} finally {
+			globalThis.fetch = originalFetch
+			await drainHealthSinkForTesting()
+			kv.close()
+		}
 	},
 })
 
@@ -282,6 +468,133 @@ Deno.test({
 			assertEquals(calls, 2)
 		} finally {
 			globalThis.fetch = originalFetch
+			kv.close()
+		}
+	},
+})
+
+Deno.test({
+	name: "a single rate-limited channel says there was nowhere to fail over to",
+	permissions: { env: true, read: true, write: true },
+	fn: async () => {
+		const kv = await Deno.openKv(":memory:")
+		setKvForTesting(kv)
+		const model = "glm-5.2"
+		// Still limited when the wait is over, which is what makes this the failure
+		// report rather than the recovery case: one wait is spent, not a loop until
+		// the quota refills, so the second rejection is the answer.
+		await upsertChannel(channel("sole-limited", model, 1))
+		const originalFetch = globalThis.fetch
+		let calls = 0
+		globalThis.fetch = (() => {
+			calls++
+			return Promise.resolve(
+				new Response("slow down", { status: 429, headers: { "retry-after": "1" } }),
+			)
+		}) as typeof fetch
+		try {
+			const response = await forwardInference(inbound(model))
+			assertEquals(response.status, 429)
+			// One wait, one retry — then the honest 429.
+			assertEquals(calls, 2)
+			assertEquals(response.headers.get("retry-after"), "1")
+			const body = await response.json() as {
+				error: { message: string; type: string }
+				tried: string[]
+			}
+			// "all upstreams failed" is what this used to say. Nothing failed — the
+			// quota is spent, and there was no second channel to try. Those call for
+			// waiting and for adding a channel respectively; neither is "check health".
+			assertEquals(body.error.message, "the only upstream is rate limited")
+			assertEquals(body.error.type, "rate_limit_error")
+			assertEquals(body.tried, ["sole-limited:429"])
+		} finally {
+			globalThis.fetch = originalFetch
+			await drainHealthSinkForTesting()
+			kv.close()
+		}
+	},
+})
+
+Deno.test({
+	name: "a lone rate-limited channel is retried once after its Retry-After",
+	permissions: { env: true, read: true, write: true },
+	fn: async () => {
+		const kv = await Deno.openKv(":memory:")
+		setKvForTesting(kv)
+		const model = "sole-channel-model"
+		await upsertChannel(channel("sole-wait", model, 1))
+		const originalFetch = globalThis.fetch
+		let calls = 0
+		globalThis.fetch = (() => {
+			calls++
+			// Limited on admission, then fine — the case the wait exists for. A short
+			// Retry-After keeps the test honest about waiting rather than mocking time.
+			if (calls === 1) {
+				return Promise.resolve(
+					new Response("slow down", { status: 429, headers: { "retry-after": "1" } }),
+				)
+			}
+			return Promise.resolve(
+				Response.json({
+					id: "ok",
+					choices: [{ message: { role: "assistant", content: "hi" } }],
+				}),
+			)
+		}) as typeof fetch
+		try {
+			const started = Date.now()
+			const response = await forwardInference(inbound(model))
+			// Failing over is the normal answer to a 429, but a single-channel pool has
+			// nowhere to fail over to, so the alternative to waiting is refusing a
+			// channel that is merely busy — instantly, which reads as giving up.
+			assertEquals(response.status, 200)
+			assertEquals(calls, 2)
+			// The provider named one second; the wait is real, not skipped.
+			assert(
+				Date.now() - started >= 900,
+				`expected to wait out the Retry-After, took ${Date.now() - started}ms`,
+			)
+		} finally {
+			globalThis.fetch = originalFetch
+			await drainHealthSinkForTesting()
+			kv.close()
+		}
+	},
+})
+
+Deno.test({
+	name: "a Retry-After longer than the wait ceiling is returned rather than waited out",
+	permissions: { env: true, read: true, write: true },
+	fn: async () => {
+		const kv = await Deno.openKv(":memory:")
+		setKvForTesting(kv)
+		const model = "long-wait-model"
+		await upsertChannel(channel("long-wait", model, 1))
+		const originalFetch = globalThis.fetch
+		let calls = 0
+		globalThis.fetch = (() => {
+			calls++
+			return Promise.resolve(
+				new Response("come back later", {
+					status: 429,
+					// Far past MAX_RATE_LIMIT_WAIT_MS. Holding a client for this long is
+					// worse than answering: the caller can schedule it from Retry-After.
+					headers: { "retry-after": "600" },
+				}),
+			)
+		}) as typeof fetch
+		try {
+			const started = Date.now()
+			const response = await forwardInference(inbound(model))
+			assertEquals(response.status, 429)
+			assertEquals(calls, 1)
+			assertEquals(response.headers.get("retry-after"), "600")
+			assert(Date.now() - started < 2_000, "must not hold the request for a long Retry-After")
+			await response.body?.cancel()
+		} finally {
+			globalThis.fetch = originalFetch
+			await drainHealthSinkForTesting()
 			kv.close()
 		}
 	},

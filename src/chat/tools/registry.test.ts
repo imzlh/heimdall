@@ -124,6 +124,55 @@ Deno.test("interrupting calls are ordered ahead of the rest, stably", () => {
 	)
 })
 
+// A model that writes `get_current_time` for `current_time` has made a spelling
+// mistake, and the run used to end on it: the call was filtered out before
+// dispatch, so the round produced no tool result and the reply stopped after
+// reasoning that promised a lookup. Nothing told the model, and nothing told the
+// reader.
+Deno.test("a near miss for an offered tool is reported as a misspelling", () => {
+	const offer = offerTools([stub("current_time"), stub("web_search")])
+	// An extra word, which is the mistake models actually make.
+	assertEquals(offer.isMisspeltTool("get_current_time"), true)
+	// A plain typo.
+	assertEquals(offer.isMisspeltTool("curent_time"), true)
+	assertEquals(offer.isMisspeltTool("web_serch"), true)
+	// A trailing plural, which is one edit.
+	assertEquals(offer.isMisspeltTool("web_searchs"), true)
+})
+
+Deno.test("an offered name is never a misspelling of itself", () => {
+	const offer = offerTools([stub("current_time")])
+	// Otherwise the orchestrator would accept the same call down two paths, and a
+	// real tool would be answered as though it did not exist.
+	assertEquals(offer.isMisspeltTool("current_time"), false)
+})
+
+// The distinction the whole feature rests on. A tool withheld this round — its
+// budget spent — must not be suggested back to the model: it would call it again,
+// and the withdrawal would achieve nothing.
+Deno.test("a withheld tool is not treated as a misspelling of itself", () => {
+	const offer = offerTools([stub("draw", { available: false }), stub("current_time")])
+	assertEquals(offer.schemas.map((s) => s.function.name), ["current_time"])
+	assertEquals(offer.isMisspeltTool("draw"), false)
+})
+
+Deno.test("an invented name is not mistaken for a misspelling", () => {
+	const offer = offerTools([stub("current_time"), stub("remember"), stub("forget")])
+	// Too short to be a typo of `current_time`: a model calling a bare `time` has
+	// invented a tool, and answering it as a typo invites more guessing.
+	assertEquals(offer.isMisspeltTool("time"), false)
+	assertEquals(offer.isMisspeltTool("execute_shell"), false)
+	assertEquals(offer.isMisspeltTool(""), false)
+})
+
+// `remember` and `forget` are both real tools with opposite effects. Telling a
+// model it misspelt one when it meant the other would send it to the wrong tool
+// with confidence, which is worse than the silence this feature replaces.
+Deno.test("two genuinely different tools are not misspellings of each other", () => {
+	const offer = offerTools([stub("remember")])
+	assertEquals(offer.isMisspeltTool("forget"), false)
+})
+
 Deno.test("parseToolArguments reads an object and treats absent arguments as empty", () => {
 	assertEquals(parseToolArguments('{"a":1}'), { a: 1 })
 	assertEquals(parseToolArguments(""), {})

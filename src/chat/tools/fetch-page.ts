@@ -12,9 +12,10 @@
  *   the cloud metadata endpoint.
  * - Bounded work: one wall-clock deadline covers every hop and the body read, a
  *   byte ceiling covers the response, and a character ceiling covers the text.
- *   Extraction is bounded by the size of its input rather than by that clock,
- *   because it is synchronous and cannot be interrupted once entered; see
- *   {@linkcode MAX_EXTRACT_INPUT_CHARS}.
+ *   HTML extraction runs in a worker under its own enforced deadline, so unlike
+ *   the rest of this module's bounds it is a limit that can actually stop the
+ *   work; see `extract-host.ts`. Non-HTML bodies are reduced inline and are
+ *   bounded by the size of their input, because that path does no parsing.
  * - A body that does not decode to text is refused rather than summarised, so a
  *   binary an origin mislabelled — or never labelled — cannot reach a model as
  *   mojibake it will reason about as content.
@@ -50,8 +51,8 @@ import {
 	drain,
 	readResponseBody,
 } from "../../util/http.ts"
-import { log } from "../../util/log.ts"
-import { decodeTextResponse, extractPlainText, extractReadableText } from "./html-text.ts"
+import { ExtractFailedError, extractInWorker } from "./extract-host.ts"
+import { decodeTextResponse, extractPlainText } from "./html-text.ts"
 
 /**
  * Wall-clock budget for the whole operation, hops and body read together.
@@ -91,12 +92,12 @@ const DEFAULT_MAX_CHARS = 20_000
 /**
  * Ceiling on the characters of markup handed to the extractor.
  *
- * Extraction is synchronous, so once it is entered nothing can cut it short —
- * not the deadline, not the caller's signal. The only lever available before the
- * call is how much input it is given, so this bound is what keeps extraction
- * cost bounded, and it is deliberately independent of `maxBytes`: raising the
- * byte ceiling to admit a large response must not also raise the amount of
- * uninterruptible work that response can buy.
+ * The worker enforces its own deadline, so this is no longer the only thing
+ * bounding extraction — but it is what keeps an ordinary page well inside that
+ * deadline, so the kill-and-respawn path stays reserved for markup that defeats
+ * the extractor's internal gates. It is deliberately independent of `maxBytes`:
+ * raising the byte ceiling to admit a large response must not also raise the
+ * amount of work that response can buy.
  *
  * One mebibyte is measured, not guessed. Across article markup and the shapes
  * that stress a scanner — unterminated quoted attributes, deeply nested `<div>`,
@@ -109,17 +110,6 @@ const DEFAULT_MAX_CHARS = 20_000
  * page when it did not.
  */
 const MAX_EXTRACT_INPUT_CHARS = 1024 * 1024
-
-/**
- * Extraction time past which an operator is told which page was slow.
- *
- * A tool call that stalls a reply is otherwise indistinguishable from a hung
- * gateway, and the URL is the one detail that turns "the assistant froze" into a
- * reproducible report. This sits far above the ~200 ms a full
- * `MAX_EXTRACT_INPUT_CHARS` of hostile markup measures, so an ordinary page
- * never logs and a line here means the extractor met a shape worth looking at.
- */
-const SLOW_EXTRACT_WARN_MS = 2_000
 
 /**
  * How many redirects are followed before the chain is refused.
@@ -402,35 +392,40 @@ function isProbablyText(bytes: Uint8Array, text: string): boolean {
 /**
  * Reduce a decoded body to bounded text, refusing to spend unbounded time on it.
  *
- * The input is cut to `MAX_EXTRACT_INPUT_CHARS` before the extractor is entered
- * because extraction is synchronous: the deadline cannot reach inside it, so the
- * only way to bound it is to bound what it is given. A cut is reported as
- * truncation so the caller never presents a partial page as a whole one.
+ * The input is cut to `MAX_EXTRACT_INPUT_CHARS` before either extractor is
+ * entered. For the HTML path that cut is no longer the only bound — the worker
+ * enforces a deadline too — but it is kept because bounding the input is what
+ * keeps the ordinary page on the fast path and reserves the kill-and-respawn
+ * machinery for genuinely hostile markup. A cut is reported as truncation so the
+ * caller never presents a partial page as a whole one.
+ *
+ * An extraction that fails is not fatal: the page is refused as unsupported,
+ * which is a kind the caller already phrases for a model. Falling back to the
+ * inline text path instead would hand the model a page of navigation furniture
+ * and no signal that the article was missed.
  */
-function extractBounded(
+async function extractBounded(
 	text: string,
 	contentType: string,
 	maxChars: number,
 	url: string,
-): { title?: string; text: string; truncated: boolean } {
+): Promise<{ title?: string; text: string; truncated: boolean }> {
 	const overLimit = text.length > MAX_EXTRACT_INPUT_CHARS
 	const source = overLimit ? text.slice(0, MAX_EXTRACT_INPUT_CHARS) : text
-	const started = performance.now()
-	const page = HTML_CONTENT_TYPES.has(contentType)
-		? extractReadableText(source, maxChars)
-		: extractPlainText(source, maxChars)
-	const elapsed = performance.now() - started
-	if (elapsed > SLOW_EXTRACT_WARN_MS) {
-		// Without this line a slow page is invisible: the reader sees a stalled
-		// reply and an operator has no way to tell which URL caused it.
-		log.warn("page text extraction was slow", {
-			url,
-			contentType,
-			inputChars: source.length,
-			elapsedMs: Math.round(elapsed),
-		})
+	if (!HTML_CONTENT_TYPES.has(contentType)) {
+		// No markup to score and no tags to walk: a JSON or Markdown body means what
+		// it says. This stays inline because it is a linear pass with nothing in it
+		// that a deadline would need to interrupt.
+		const page = extractPlainText(source, maxChars)
+		return { title: page.title, text: page.text, truncated: page.truncated || overLimit }
 	}
-	return { title: page.title, text: page.text, truncated: page.truncated || overLimit }
+	try {
+		const page = await extractInWorker(source, maxChars, url)
+		return { title: page.title, text: page.text, truncated: page.truncated || overLimit }
+	} catch (error) {
+		if (!(error instanceof ExtractFailedError)) throw error
+		throw new PageFetchError(`could not read ${url}: ${error.message}`, "unsupported")
+	}
 }
 
 /**
@@ -522,9 +517,8 @@ function resolveRedirect(location: string, from: string, allowLoopback: boolean)
  * the path to notice.
  *
  * `timeoutMs` bounds the network work — every hop and the body read. It does not
- * reach into extraction, which is synchronous and therefore not interruptible;
- * that work is bounded by the size of its input instead, and a slow extraction is
- * logged rather than cut.
+ * cover extraction, which has its own enforced deadline in the worker that runs
+ * it; see `extract-host.ts`.
  *
  * Throws only {@linkcode PageFetchError}, or the caller's abort reason when
  * `deps.signal` fires.
@@ -537,7 +531,7 @@ export async function fetchPage(rawUrl: string, deps: FetchPageDeps = {}): Promi
 	// One deadline for all of the network work, captured before the first gate
 	// check. Per-hop timeouts would multiply: five slow hops each inside their own
 	// budget hold the model's turn for five times as long as the caller allowed.
-	// Extraction sits outside it and is bounded by input size instead.
+	// Extraction sits outside it, under its own deadline in the worker.
 	const deadline = Date.now() + (deps.timeoutMs ?? DEFAULT_TIMEOUT_MS)
 	let current = rawUrl
 	// Every URL already requested. A chain that returns to one of them cannot
@@ -635,7 +629,7 @@ export async function fetchPage(rawUrl: string, deps: FetchPageDeps = {}): Promi
 				"unsupported",
 			)
 		}
-		const page = extractBounded(text, contentType, maxChars, current)
+		const page = await extractBounded(text, contentType, maxChars, current)
 		if (page.text.trim().length === 0) {
 			// A model handed an empty string does not report an empty page; it fills
 			// the gap with what the URL suggested the page said. Failing here makes

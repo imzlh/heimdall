@@ -5,11 +5,14 @@ import {
 	deleteChannelIfCurrent,
 	getChannel,
 	getChannelEntry,
+	getHealth,
 	listChannels,
+	setHealth,
 	upsertChannel,
 } from "../../store/channels.ts"
 import { listCapabilities } from "../../store/capabilities.ts"
 import { SECRET_MASK } from "./serialize.ts"
+import type { ChannelHealth } from "../../types/stats.ts"
 
 function mockProbeFetch(input: RequestInfo | URL): Promise<Response> {
 	const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url
@@ -18,6 +21,126 @@ function mockProbeFetch(input: RequestInfo | URL): Promise<Response> {
 	}
 	return Promise.resolve(new Response("invalid body", { status: 400 }))
 }
+
+Deno.test({
+	name: "channel redemption clears aggregate and protocol cooldowns without probing upstream",
+	permissions: { env: true, read: true, write: true },
+	fn: async () => {
+		const kv = await Deno.openKv(":memory:")
+		setKvForTesting(kv)
+		const channel = {
+			id: "redeem-me",
+			name: "redeem me",
+			enabled: true,
+			priority: 1,
+			apiKey: "key",
+			compat: {
+				openai: { baseUrl: "https://openai.example.com", models: ["m"] },
+				anthropic: { baseUrl: "https://anthropic.example.com", models: ["m"] },
+			},
+			createdAt: "2026-01-01T00:00:00.000Z",
+			updatedAt: "2026-01-01T00:00:00.000Z",
+		}
+		await upsertChannel(channel)
+		const cooling = {
+			channelId: channel.id,
+			status: "cooldown" as const,
+			consecutiveFailures: 3,
+			cooldownUntil: Date.now() + 60_000,
+			lastError: "HTTP 429",
+			lastSuccessAt: 1_700_000_000_000,
+			lastProbeAt: 1_700_000_100_000,
+			rateLimit: { provider: "openai" as const, observedAt: 1_700_000_200_000 },
+		}
+		await setHealth(cooling)
+		await kv.set(KV_KEYS.protocolHealth(channel.id, "openai"), cooling)
+		await kv.set(KV_KEYS.protocolHealth(channel.id, "anthropic"), {
+			...cooling,
+			status: "dead",
+			consecutiveFailures: 8,
+			lastSuccessAt: 1_600_000_000_000,
+		})
+		let upstreamCalls = 0
+		const originalFetch = globalThis.fetch
+		globalThis.fetch = (() => {
+			upstreamCalls++
+			return Promise.reject(new Error("redemption must not probe"))
+		}) as typeof fetch
+
+		try {
+			const response = await createChannelsApp().request(`/${channel.id}/redeem`, {
+				method: "POST",
+			})
+			assertEquals(response.status, 200)
+			assertEquals((await response.json()).channel.health.status, "available")
+			assertEquals((await getHealth(channel.id))?.status, "available")
+			const openai = (await kv.get<ChannelHealth>(
+				KV_KEYS.protocolHealth(channel.id, "openai"),
+			)).value
+			const anthropic = (await kv.get<ChannelHealth>(
+				KV_KEYS.protocolHealth(channel.id, "anthropic"),
+			)).value
+			assertEquals(openai?.status, "available")
+			assertEquals(anthropic?.status, "available")
+			assertEquals(openai?.lastSuccessAt, 1_700_000_000_000)
+			assertEquals(openai?.lastProbeAt, 1_700_000_100_000)
+			assertEquals(openai?.rateLimit, cooling.rateLimit)
+			assertEquals(anthropic?.lastSuccessAt, 1_600_000_000_000)
+			assertEquals(upstreamCalls, 0)
+		} finally {
+			globalThis.fetch = originalFetch
+			closeKv()
+		}
+	},
+})
+
+Deno.test({
+	name: "changing cooldown to zero automatically redeems old health",
+	permissions: { env: true, read: true, write: true },
+	fn: async () => {
+		const kv = await Deno.openKv(":memory:")
+		setKvForTesting(kv)
+		const channel = {
+			id: "enable-unlimited-retry",
+			name: "enable unlimited retry",
+			enabled: true,
+			priority: 1,
+			apiKey: "key",
+			cooldownMs: 60_000,
+			compat: { openai: { baseUrl: "https://example.com", models: ["m"] } },
+			createdAt: "2026-01-01T00:00:00.000Z",
+			updatedAt: "2026-01-01T00:00:00.000Z",
+		}
+		try {
+			await upsertChannel(channel)
+			const dead: ChannelHealth = {
+				channelId: channel.id,
+				status: "dead",
+				consecutiveFailures: 8,
+				lastSuccessAt: 123,
+				lastError: "HTTP 429",
+			}
+			await setHealth(dead)
+			await kv.set(KV_KEYS.protocolHealth(channel.id, "openai"), dead)
+			const version = (await getChannelEntry(channel.id)).versionstamp
+
+			const response = await createChannelsApp().request(`/${channel.id}`, {
+				method: "PUT",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ version, cooldownMs: 0 }),
+			})
+			assertEquals(response.status, 200)
+			assertEquals((await response.json()).channel.health.status, "available")
+			assertEquals((await getChannel(channel.id))?.cooldownMs, 0)
+			const redeemed = await getHealth(channel.id)
+			assertEquals(redeemed?.status, "available")
+			assertEquals(redeemed?.lastSuccessAt, 123)
+			assertEquals(redeemed?.lastError, undefined)
+		} finally {
+			closeKv()
+		}
+	},
+})
 
 Deno.test({
 	name: "channel probe previews models without persisting a channel",

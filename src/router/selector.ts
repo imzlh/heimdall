@@ -3,7 +3,12 @@ import type { ChannelCapabilities } from "../types/capability.ts"
 import type { ChannelHealth } from "../types/stats.ts"
 import { ENDPOINT_PROTOCOL, type EndpointKind } from "../types/protocol.ts"
 import { ROUTE_SELECTION_TIMEOUT_MS } from "../config/constants.ts"
-import { otherProtocol, protocolSupportsEndpoint, resolveRoute } from "../core/compat.ts"
+import {
+	explainRoute,
+	otherProtocol,
+	protocolSupportsEndpoint,
+	type RouteRefusal,
+} from "../core/compat.ts"
 import {
 	getOrInitHealth,
 	listChannels,
@@ -27,6 +32,43 @@ export interface Candidate {
 	health: ChannelHealth
 }
 
+/**
+ * Why `selectCandidates` returned nothing — or returned only a benched route —
+ * for a model the gateway knows something about.
+ *
+ * Empty only when no channel is configured at all. Otherwise every channel that
+ * could have served the request and did not says why: `dead` routes were
+ * withheld, a `cooldown` route handed back as a last resort says so, and a
+ * `RouteRefusal` names what routing objected to. Surfaced on the gateway 503, so
+ * the reader sees "this channel is benched", "the only route was cooling and
+ * still failed", or "this channel serves the model but exposes no endpoint that
+ * can carry a conversation" rather than one message covering all of them.
+ */
+export interface SelectionExclusion {
+	channelId: string
+	protocol: "openai" | "anthropic"
+	/**
+	 * `dead` — withheld from selection entirely.
+	 * `cooldown` — benched, but returned anyway because nothing else could serve
+	 * the request. It is in `candidates`, so a failure is attributable to a channel
+	 * that was already known to be struggling rather than to an exhausted pool.
+	 *
+	 * Anything else is a `RouteRefusal`: the channel never became a candidate
+	 * because routing declined it. Health never saw these, which is why they used
+	 * to leave `exclusions` empty and reduce the 503 to "no available upstream"
+	 * with nothing tried and nothing excluded — the least informative answer for
+	 * the case that needs explaining most, since no upstream was contacted and so
+	 * there is no upstream message to relay in its place.
+	 */
+	status: "dead" | "cooldown" | RouteRefusal
+}
+
+export interface SelectionResult {
+	candidates: Candidate[]
+	/** Matching routes that were not returned, when the candidate list is empty. */
+	exclusions: SelectionExclusion[]
+}
+
 function freshHealth(id: string): ChannelHealth {
 	return { channelId: id, status: "available", consecutiveFailures: 0 }
 }
@@ -45,6 +87,25 @@ function healthForRoute(
 	return protocols.length <= 1
 		? healthMap.get(channel.id) ?? freshHealth(channel.id)
 		: freshHealth(channel.id)
+}
+
+/** Apply channel policy to persisted health without mutating the store. */
+function applyChannelHealthPolicy(channel: Channel, health: ChannelHealth): ChannelHealth {
+	if (channel.cooldownMs !== 0) return health
+	if (health.status === "dead") {
+		// Zero cooldown still permits a fresh persistent auth verdict. Only revive a
+		// dead row that predates the config write (or has no usable timestamp),
+		// which is the stale state left when an older non-zero policy benched it.
+		const configuredAt = Date.parse(channel.updatedAt)
+		if (
+			health.lastFailureAt !== undefined && Number.isFinite(health.lastFailureAt) &&
+			Number.isFinite(configuredAt) && health.lastFailureAt > configuredAt
+		) return health
+	} else if (health.status !== "cooldown") return health
+	// A zero cooldown is an explicit "always retry" policy. Project stale
+	// bench rows left by the former policy back into the selectable pool
+	// immediately; the admin save path also cleans them up persistently.
+	return { ...health, status: "uncertain", cooldownUntil: undefined }
 }
 
 export interface RouteSnapshot {
@@ -192,14 +253,25 @@ function balanceSorted(sorted: Candidate[], cursor: number): Candidate[] {
  *
  * If nothing is selectable but a channel is only cooling, returns that single
  * channel (soonest deadline first) as a last resort — a certain 503 is never
- * better than trying the one upstream available. Returns `[]` only when no
- * channel can serve the request at all.
+ * better than trying the one upstream available. Returns an empty candidate
+ * list only when no channel can serve the request at all (or every match is
+ * `dead`); `exclusions` then names the dead matches so the gateway 503 can say
+ * so instead of looking like a missing-model problem.
  */
 export async function selectCandidates(
 	inbound: EndpointKind,
 	model: string,
 	options: { imageOperation?: "generations" | "edits" } = {},
 ): Promise<Candidate[]> {
+	return (await selectCandidatesDetailed(inbound, model, options)).candidates
+}
+
+/** Same as {@linkcode selectCandidates}, with exclusion diagnostics. */
+export async function selectCandidatesDetailed(
+	inbound: EndpointKind,
+	model: string,
+	options: { imageOperation?: "generations" | "edits" } = {},
+): Promise<SelectionResult> {
 	const { channels, capabilities: capsMap, health: healthMap } = await readRouteSnapshot()
 	const now = Date.now()
 	const preferredProtocol = ENDPOINT_PROTOCOL[inbound]
@@ -208,9 +280,18 @@ export async function selectCandidates(
 	const candidates: Candidate[] = []
 	// Cooling channels, kept aside in case nothing else can serve the request.
 	const cooling: Candidate[] = []
+	const dead: SelectionExclusion[] = []
+	// Channels routing declined, kept for the same reason `dead` is: they are the
+	// only account of an empty pool the gateway can give, since it refused before
+	// contacting anything.
+	const refused: SelectionExclusion[] = []
 	for (const channel of channels) {
 		const caps = capsMap.get(channel.id)
 		const seenProtocols = new Set<string>()
+		// One entry per channel: with two protocols in `protocolOrder` and the
+		// fall-through filter below, the same refusal would otherwise be recorded
+		// twice for a single-protocol channel.
+		const notedRefusals = new Set<RouteRefusal>()
 		for (const protocol of protocolOrder) {
 			// Generation and editing share the public `openai.images` endpoint kind,
 			// but they are different upstream endpoints, and a channel may serve
@@ -221,29 +302,57 @@ export async function selectCandidates(
 			// upstream has no endpoint for.
 			if (inbound === "openai.images") {
 				const needed = options.imageOperation === "edits" ? "imageEdits" : "images"
-				if (!protocolSupportsEndpoint(channel, protocol, needed, caps)) continue
+				if (!protocolSupportsEndpoint(channel, protocol, needed, caps)) {
+					if (!notedRefusals.has("no_endpoint")) {
+						notedRefusals.add("no_endpoint")
+						refused.push({ channelId: channel.id, protocol, status: "no_endpoint" })
+					}
+					continue
+				}
 			}
 			// `resolveRoute` may fall through to the sibling when the preferred
 			// protocol cannot serve this endpoint. Filter that result here so the
 			// two passes produce at most one candidate for each actual protocol.
-			const route = resolveRoute(
+			const { route, rejections } = explainRoute(
 				channel,
 				inbound,
 				model,
 				caps,
 				protocol,
 			)
-			if (
-				!route || route.upstreamProtocol !== protocol || seenProtocols.has(route.upstreamProtocol)
-			) {
+			if (!route) {
+				// Attributed to the protocol that declined it, which is not necessarily
+				// the one this pass preferred: `explainRoute` tries the sibling too.
+				for (const rejection of rejections) {
+					if (notedRefusals.has(rejection.reason)) continue
+					notedRefusals.add(rejection.reason)
+					refused.push({
+						channelId: channel.id,
+						protocol: rejection.protocol,
+						status: rejection.reason,
+					})
+				}
+				continue
+			}
+			if (route.upstreamProtocol !== protocol || seenProtocols.has(route.upstreamProtocol)) {
 				continue
 			}
 			seenProtocols.add(route.upstreamProtocol)
-			const health = promoteExpired(healthForRoute(channel, route.upstreamProtocol, healthMap), now)
+			const health = applyChannelHealthPolicy(
+				channel,
+				promoteExpired(healthForRoute(channel, route.upstreamProtocol, healthMap), now),
+			)
 			if (isSelectable(health, now)) candidates.push({ route, health })
 			// `dead` is a persistent verdict (a bad key), so it stays excluded. A
 			// cooldown is a timing hint, and is worth revisiting below.
 			else if (health.status === "cooldown") cooling.push({ route, health })
+			else if (health.status === "dead") {
+				dead.push({
+					channelId: channel.id,
+					protocol: route.upstreamProtocol,
+					status: "dead",
+				})
+			}
 		}
 	}
 
@@ -260,7 +369,28 @@ export async function selectCandidates(
 	// identical if it does not answer.
 	if (candidates.length === 0 && cooling.length > 0) {
 		cooling.sort((a, b) => (a.health.cooldownUntil ?? 0) - (b.health.cooldownUntil ?? 0))
-		return [cooling[0]]
+		const attempt = cooling[0]
+		// Reported alongside the candidate, not instead of it. If this attempt fails,
+		// the 503 would otherwise read "all upstreams failed" — true, but it omits
+		// that the only upstream tried was one the gateway had already benched. That
+		// is the difference between "capacity existed and the upstream broke" and
+		// "there was no healthy capacity to begin with", and it is the first thing an
+		// operator needs in order to decide whether to wait or to look at the channel.
+		return {
+			candidates: [attempt],
+			exclusions: [{
+				channelId: attempt.route.channel.id,
+				protocol: attempt.route.upstreamProtocol,
+				status: "cooldown",
+			}],
+		}
+	}
+
+	if (candidates.length === 0) {
+		// `dead` first: a benched channel that does serve the model is more
+		// actionable than one that never matched, and the caller reads the head of
+		// this list when choosing a message.
+		return { candidates: [], exclusions: [...dead, ...refused] }
 	}
 
 	candidates.sort(rankCandidates)
@@ -268,7 +398,7 @@ export async function selectCandidates(
 	// Advance the cursor once per selection so successive requests start from a
 	// different channel within each tied pool.
 	rotationCursor = (rotationCursor + 1) % 1_000_000
-	return balanced
+	return { candidates: balanced, exclusions: [] }
 }
 
 /** Convenience: the single best candidate, or null. */
@@ -276,7 +406,7 @@ export async function selectBest(
 	inbound: EndpointKind,
 	model: string,
 ): Promise<Candidate | null> {
-	return (await selectCandidates(inbound, model))[0] ?? null
+	return (await selectCandidatesDetailed(inbound, model)).candidates[0] ?? null
 }
 
 /** Health snapshot for a channel (fresh `available` default when unseen). */

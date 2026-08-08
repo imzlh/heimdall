@@ -479,6 +479,13 @@ Deno.test({
 						prompt: "a lighthouse",
 						status: "generating",
 					},
+					{
+						type: "tool_activity",
+						callId: "call_search",
+						name: "web_search",
+						status: "running",
+						detail: "latest release",
+					},
 				],
 			})
 			const fresh = addChatMessage({
@@ -504,6 +511,14 @@ Deno.test({
 					prompt: "a lighthouse",
 					status: "failed",
 					message: "生成已中断",
+				},
+				{
+					type: "tool_activity",
+					callId: "call_search",
+					name: "web_search",
+					status: "error",
+					detail: "latest release",
+					message: "执行已中断",
 				},
 			])
 			assertEquals(getChatMessage(fresh.id)?.status, "complete")
@@ -610,11 +625,27 @@ Deno.test({
 				userModel: "m",
 				assistantModel: "m",
 			})
+			const { updateChatMessage } = await import("./chat.ts")
+			updateChatMessage(turn.assistant.id, {
+				content: [{
+					type: "tool_activity",
+					callId: "call_clock",
+					name: "current_time",
+					status: "running",
+				}],
+			})
 			assertEquals(hasActiveChatRun(conv.id), true)
 			resetChatStoreForTesting()
 			await initChatStore(options)
 			assertEquals(hasActiveChatRun(conv.id), false)
 			assertEquals(getChatMessage(turn.assistant.id)?.status, "complete")
+			assertEquals(getChatMessage(turn.assistant.id)?.content, [{
+				type: "tool_activity",
+				callId: "call_clock",
+				name: "current_time",
+				status: "error",
+				message: "执行已中断",
+			}])
 		} finally {
 			resetChatStoreForTesting()
 			await Deno.remove(dir, { recursive: true })
@@ -1362,6 +1393,101 @@ async function exists(path: string): Promise<boolean> {
 		return false
 	}
 }
+
+Deno.test({
+	name: "chat store: branch paging restores each sibling's active subtree",
+	permissions: { env: true, ffi: true, read: true, write: true },
+	fn: async () => {
+		const {
+			addChatMessage,
+			createChatConversation,
+			getChatConversationDetail,
+			resetChatStoreForTesting,
+			switchChatBranch,
+		} = await import("./chat.ts")
+		const dir = await freshStore()
+		try {
+			const conv = createChatConversation({ model: "m" })
+			const user = addChatMessage({
+				conversationId: conv.id,
+				role: "user",
+				content: [{ type: "text", text: "question" }],
+			})
+			const first = addChatMessage({
+				conversationId: conv.id,
+				role: "assistant",
+				content: [{ type: "text", text: "first answer" }],
+			})
+			const firstFollowUp = addChatMessage({
+				conversationId: conv.id,
+				role: "user",
+				content: [{ type: "text", text: "first follow-up" }],
+			})
+			const firstTail = addChatMessage({
+				conversationId: conv.id,
+				role: "assistant",
+				content: [{ type: "text", text: "first tail" }],
+			})
+
+			const second = addChatMessage({
+				conversationId: conv.id,
+				role: "assistant",
+				content: [{ type: "text", text: "second answer" }],
+				parentId: user.id,
+			})
+			const secondFollowUp = addChatMessage({
+				conversationId: conv.id,
+				role: "user",
+				content: [{ type: "text", text: "second follow-up" }],
+			})
+			const secondTail = addChatMessage({
+				conversationId: conv.id,
+				role: "assistant",
+				content: [{ type: "text", text: "second tail" }],
+			})
+
+			const current = getChatConversationDetail(conv.id)
+			assertExists(current)
+			assertEquals(current.messages.map((message) => message.id), [
+				user.id,
+				second.id,
+				secondFollowUp.id,
+				secondTail.id,
+			])
+			assertEquals(
+				current.messages.find((message) => message.id === second.id)?.branchIndex,
+				2,
+			)
+			assertEquals(
+				current.messages.find((message) => message.id === second.id)?.branchCount,
+				2,
+			)
+
+			const previous = switchChatBranch(conv.id, second.id, "prev")
+			if (!previous || previous === "no_sibling") throw new Error("previous branch missing")
+			assertEquals(previous.messages.map((message) => message.id), [
+				user.id,
+				first.id,
+				firstFollowUp.id,
+				firstTail.id,
+			])
+			assertEquals(previous.messages[1].branchIndex, 1)
+			assertEquals(previous.messages[1].branchCount, 2)
+
+			const next = switchChatBranch(conv.id, first.id, "next")
+			if (!next || next === "no_sibling") throw new Error("next branch missing")
+			assertEquals(next.messages.map((message) => message.id), [
+				user.id,
+				second.id,
+				secondFollowUp.id,
+				secondTail.id,
+			])
+		} finally {
+			resetChatStoreForTesting()
+			await Deno.remove(dir, { recursive: true })
+		}
+	},
+})
 
 Deno.test({
 	name: "chat store: an asset is refused once the store is full",

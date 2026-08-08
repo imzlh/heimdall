@@ -91,6 +91,28 @@ export function validateChatWsClientEvent(payload: unknown): ChatWsClientEvent {
 			conversationId: optionalString(record, "conversationId"),
 		}
 	}
+	if (record.type === "regenerate") {
+		const model = normalizeModelId(record.model)
+		if (!model) {
+			throw new Error("model is required and must be at most 512 characters")
+		}
+		const conversationId = optionalString(record, "conversationId")?.trim()
+		if (!conversationId) throw new Error("conversationId is required")
+		const messageId = optionalString(record, "messageId")?.trim()
+		if (!messageId) throw new Error("messageId is required")
+		const effort = optionalString(record, "reasoningEffort")
+		if (effort !== undefined && !["low", "medium", "high"].includes(effort)) {
+			throw new Error("reasoningEffort must be low, medium, or high")
+		}
+		return {
+			type: "regenerate",
+			conversationId,
+			messageId,
+			model,
+			systemPrompt: optionalString(record, "systemPrompt"),
+			reasoningEffort: effort as "low" | "medium" | "high" | undefined,
+		}
+	}
 	if (record.type !== "send") throw new Error("unsupported websocket event")
 	const model = normalizeModelId(record.model)
 	if (!model) {
@@ -109,6 +131,10 @@ export function validateChatWsClientEvent(payload: unknown): ChatWsClientEvent {
 	if (reasoningEffort !== undefined && !["low", "medium", "high"].includes(reasoningEffort)) {
 		throw new Error("reasoningEffort must be low, medium, or high")
 	}
+	const editMessageId = optionalString(record, "editMessageId")?.trim()
+	if (editMessageId !== undefined && (!editMessageId || editMessageId.length > 200)) {
+		throw new Error("editMessageId is invalid")
+	}
 	return {
 		type: "send",
 		model,
@@ -118,6 +144,7 @@ export function validateChatWsClientEvent(payload: unknown): ChatWsClientEvent {
 		text: optionalString(record, "text"),
 		assetIds: assetIds as string[] | undefined,
 		askResponse: optionalAskResponse(record),
+		...(editMessageId ? { editMessageId } : {}),
 		// `mode` and `imageModel` belonged to the removed direct-image UI. Ignore
 		// them even when an old cached page still sends them: every web-chat turn
 		// is a text-model turn, and image generation is reached only when that
@@ -140,19 +167,13 @@ export class ChatWsSession {
 	#send: ChatWsSendFn
 	#emit: ChatWsEmitFn
 	/**
-	 * Conversations this socket has actually sent to.
-	 *
-	 * `activeConversationRuns` is process-wide and keyed only by conversation id,
-	 * so aborting straight from it let any connected client cancel any other
-	 * client's generation just by naming a conversation — and ids are handed out
-	 * in plaintext by `GET /api/chat/conversations`. A `stop` may only reach a
-	 * conversation this socket itself started.
-	 */
-	#owned = new Set<string>()
-	/**
 	 * Registry entries for runs this socket started that have not settled yet,
 	 * including one whose conversation id is still unknown. `close()` needs to
 	 * hand exactly these to the detached-run budget.
+	 *
+	 * A run adopted via `#mayControl` joins this set too: adoption transfers
+	 * responsibility for the run, and that includes handing it to the budget if
+	 * this socket also goes away.
 	 */
 	#live = new Set<ActiveConversationRun>()
 	#closed = false
@@ -188,7 +209,7 @@ export class ChatWsSession {
 		if (payload.type === "stop") {
 			// Immediate abort; do not queue behind the in-flight send.
 			const target = payload.conversationId?.trim()
-			if (target && this.#mayStop(target)) {
+			if (target && this.#mayControl(target)) {
 				activeConversationRuns.get(target)?.controller.abort()
 			}
 			this.#active?.abort()
@@ -200,21 +221,52 @@ export class ChatWsSession {
 			this.#emit({ type: "error", message: "websocket session is closed" })
 			return Promise.resolve()
 		}
-		// Supersede any in-flight run immediately, then enqueue the new send so
-		// it only starts after the prior run (and its abort finalize) finishes.
-		// The conversation registry extends that ordering across a reconnected
-		// WebSocket, while allowing a detached run to finish in the background.
-		this.#active?.abort()
 		const conversationId = payload.conversationId?.trim() || undefined
 		// Hand the orchestrator the same normalized id the registry is keyed on.
 		// An id with surrounding whitespace used to key the registry trimmed while
 		// the orchestrator looked up the raw string, found nothing, and silently
 		// created a second conversation — forking the history and bypassing the
 		// single-run-per-conversation ordering the registry exists to provide.
-		payload = { ...payload, conversationId }
+		//
+		// `regenerate` becomes an ordinary run input carrying the message to answer
+		// again, so branch creation inherits the whole ownership, superseding and
+		// detached-run protocol below rather than needing a second copy of it.
+		const input: SendChatInput = payload.type === "regenerate"
+			? {
+				conversationId,
+				model: payload.model,
+				systemPrompt: payload.systemPrompt,
+				reasoningEffort: payload.reasoningEffort,
+				regenerateMessageId: payload.messageId,
+			}
+			: { ...payload, conversationId }
 		const priorConversationRun = conversationId
 			? activeConversationRuns.get(conversationId)
 			: undefined
+		// A send to a conversation whose run belongs to another live socket is
+		// refused outright, before anything observable happens.
+		//
+		// Superseding is a cancellation, so it needs the same ownership test `stop`
+		// uses: aborting straight from the registry let any connected client kill
+		// another client's generation just by naming a conversation id, and ids are
+		// public. Declining only the abort is not enough — the new run would still
+		// register itself under that id and evict the victim's entry, leaving that
+		// generation unreachable by its own socket's `stop` and by shutdown drain,
+		// and it would still append a message to a conversation the sender does not
+		// own. Refusing is also the honest answer to the client: one conversation
+		// carries one run at a time, so there is nothing to queue for.
+		if (conversationId && priorConversationRun && !this.#mayControl(conversationId)) {
+			this.#emit({
+				type: "error",
+				message: "this conversation already has a run in progress",
+			})
+			return Promise.resolve()
+		}
+		// Supersede any in-flight run immediately, then enqueue the new send so
+		// it only starts after the prior run (and its abort finalize) finishes.
+		// The conversation registry extends that ordering across a reconnected
+		// WebSocket, while allowing a detached run to finish in the background.
+		this.#active?.abort()
 		priorConversationRun?.controller.abort()
 		const controller = new AbortController()
 		this.#active = controller
@@ -226,12 +278,12 @@ export class ChatWsSession {
 			settled: Promise.resolve(),
 			owner: this,
 			detached: false,
+			finished: false,
 		}
 		this.#live.add(entry)
 		const keys = new Set<string>()
 		const register = (id: string) => {
 			keys.add(id)
-			this.#owned.add(id)
 			activeConversationRuns.set(id, entry)
 		}
 		const predecessors = [this.#chain]
@@ -245,7 +297,7 @@ export class ChatWsSession {
 				// dead controller pinned in the process-wide registry.
 				try {
 					if (controller.signal.aborted) return
-					await this.#send(payload, this.#emitFor(register), { signal: controller.signal })
+					await this.#send(input, this.#emitFor(register), { signal: controller.signal })
 				} catch (err) {
 					this.#emit({
 						type: "error",
@@ -253,7 +305,18 @@ export class ChatWsSession {
 					})
 				} finally {
 					if (this.#active === controller) this.#active = null
+					entry.finished = true
+					// Release from whoever owns the entry *now*, not just from the
+					// session that started it. Adoption (`#mayControl`) moves the entry
+					// into the adopter's `#live`, so deleting only from `this` left a
+					// settled run pinned in the adopter's set; that socket's `close()`
+					// then charged the detached budget for a run whose release had
+					// already run, leaking a slot permanently. Both deletes are kept:
+					// ownership may have moved, and a `Set.delete` of an absent member
+					// is a no-op.
 					this.#live.delete(entry)
+					const owner = entry.owner
+					if (owner) owner.#live.delete(entry)
 					if (entry.detached) {
 						entry.detached = false
 						detachedChatRuns--
@@ -287,12 +350,20 @@ export class ChatWsSession {
 	}
 
 	/**
-	 * A `stop` may abort a run this socket started, or one whose socket has since
-	 * gone away. The second case is what lets a reconnected browser cancel the
-	 * generation it detached from; adopting it also transfers responsibility, so
-	 * the run stops counting against the detached budget.
+	 * May this socket cancel the run on `conversationId`?
+	 *
+	 * True for a run this socket started, or one whose socket has since gone away.
+	 * The second case is what lets a reconnected browser cancel the generation it
+	 * detached from; adopting it also transfers responsibility, so the run stops
+	 * counting against the detached budget.
+	 *
+	 * Both cancellation paths — `stop` and a superseding `send` — must go through
+	 * here. `activeConversationRuns` is process-wide and keyed only by conversation
+	 * id, and ids are handed out in plaintext by `GET /api/chat/conversations`, so
+	 * aborting straight from it lets any connected client cancel any other client's
+	 * generation just by naming a conversation.
 	 */
-	#mayStop(conversationId: string): boolean {
+	#mayControl(conversationId: string): boolean {
 		const entry = activeConversationRuns.get(conversationId)
 		if (!entry) return false
 		if (entry.owner === this) return true
@@ -302,7 +373,6 @@ export class ChatWsSession {
 			entry.detached = false
 			detachedChatRuns--
 		}
-		this.#owned.add(conversationId)
 		this.#live.add(entry)
 		return true
 	}
@@ -320,6 +390,10 @@ export class ChatWsSession {
 		// Explicit `stop` remains the cancellation path.
 		this.#closed = true
 		for (const entry of this.#live) {
+			// A run that already settled has nothing left to detach, and its release
+			// has already run: counting it would hand the budget a slot that can
+			// never come back. Adopted-then-finished entries are exactly this case.
+			if (entry.finished) continue
 			entry.owner = null
 			if (detachedChatRuns >= MAX_DETACHED_CHAT_RUNS) {
 				entry.controller.abort()
@@ -352,6 +426,15 @@ interface ActiveConversationRun {
 	owner: ChatWsSession | null
 	/** True while this run is counted against `MAX_DETACHED_CHAT_RUNS`. */
 	detached: boolean
+	/**
+	 * True once the run settled and released itself.
+	 *
+	 * `close()` needs this because an entry can still be sitting in a session's
+	 * `#live` after it finished: a socket that adopted a run keeps the entry, and
+	 * the release already ran. Charging such an entry to the detached budget would
+	 * add a slot nothing can ever give back.
+	 */
+	finished: boolean
 }
 
 const activeConversationRuns = new Map<string, ActiveConversationRun>()

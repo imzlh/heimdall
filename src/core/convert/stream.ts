@@ -93,6 +93,7 @@ class OpenAIToAnthropic implements StreamConverter {
 	/** Buffered OpenAI usage (often arrives on a late choices:[] chunk). */
 	private promptTokens = 0
 	private completionTokens = 0
+	private cachedPromptTokens = 0
 	private stopReason: string | null = null
 	private pendingStop = false
 
@@ -103,6 +104,32 @@ class OpenAIToAnthropic implements StreamConverter {
 			tokenCount(usage.input_tokens) ?? this.promptTokens
 		this.completionTokens = tokenCount(usage.completion_tokens) ??
 			tokenCount(usage.output_tokens) ?? this.completionTokens
+		// The two protocols disagree on whether cached input is already counted, so
+		// the cached figure has to be carried separately rather than folded in. See
+		// `anthropicUsageFromOpenAI`, which the non-streaming path uses for this.
+		const details = usage.prompt_tokens_details as Record<string, unknown> | undefined
+		this.cachedPromptTokens = tokenCount(details?.cached_tokens) ??
+			tokenCount(usage.cache_read_input_tokens) ?? this.cachedPromptTokens
+	}
+
+	/**
+	 * Anthropic usage for the terminal frame.
+	 *
+	 * OpenAI's `prompt_tokens` **includes** cached input; Anthropic's
+	 * `input_tokens` **excludes** it and is summed with the cache fields to get
+	 * billed input. Emitting `prompt_tokens` unchanged kept the total right by
+	 * accident while destroying the breakdown, so a client applying Anthropic's
+	 * cache-read discount priced every cached token at the full rate. Mirrors the
+	 * non-streaming `anthropicUsageFromOpenAI`, including the clamp for an upstream
+	 * that reports more cached tokens than it has input.
+	 */
+	private anthropicUsage(): Record<string, number> {
+		const cached = Math.min(this.cachedPromptTokens, this.promptTokens)
+		return {
+			input_tokens: Math.max(0, this.promptTokens - cached),
+			output_tokens: this.completionTokens,
+			...(cached > 0 ? { cache_read_input_tokens: cached } : {}),
+		}
 	}
 
 	private ensureStart(chunk: Record<string, unknown>): string[] {
@@ -123,7 +150,7 @@ class OpenAIToAnthropic implements StreamConverter {
 				stop_sequence: null,
 				// Prompt tokens may still arrive on a later usage-only chunk; emit
 				// what we have and refresh via message_delta when finish/usage lands.
-				usage: { input_tokens: this.promptTokens, output_tokens: this.completionTokens },
+				usage: this.anthropicUsage(),
 			},
 		})]
 	}
@@ -168,10 +195,7 @@ class OpenAIToAnthropic implements StreamConverter {
 				stop_reason: this.stopReason ?? "end_turn",
 				stop_sequence: null,
 			},
-			usage: {
-				input_tokens: this.promptTokens,
-				output_tokens: this.completionTokens,
-			},
+			usage: this.anthropicUsage(),
 		}))
 		out.push(encodeSseEvent("message_stop", { type: "message_stop" }))
 		return out

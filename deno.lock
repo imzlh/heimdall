@@ -1,13 +1,19 @@
 {
   "version": "5",
   "specifiers": {
+    "jsr:@b-fuze/deno-dom@0.1.56": "0.1.56",
     "jsr:@hono/hono@4.12.16": "4.12.16",
+    "jsr:@std/assert@*": "1.0.19",
     "jsr:@std/assert@1.0.19": "1.0.19",
     "jsr:@std/internal@^1.0.12": "1.0.14",
+    "npm:@mozilla/readability@0.6.0": "0.6.0",
     "npm:nodemailer@^6.9.0": "6.10.1",
     "npm:selfsigned@2.4.1": "2.4.1"
   },
   "jsr": {
+    "@b-fuze/deno-dom@0.1.56": {
+      "integrity": "8030e2dc1d8750f1682b53462ab893d9c3470f2287feecbe22f44a88c54ab148"
+    },
     "@hono/hono@4.12.16": {
       "integrity": "d3a3ca0d713852c91881541e74d5ffac0b4af38b8c1285e8ed5ee47b68c58f94"
     },
@@ -22,6 +28,10 @@
     }
   },
   "npm": {
+    "@mozilla/readability@0.6.0": {
+      "integrity": "sha512-juG5VWh4qAivzTAeMzvY9xs9HY5rAcr2E4I7tiSSCokRFi7XIZCAu92ZkSTsIj1OPceCifL3cpfteP3pDT9/QQ==",
+      "tarball": "https://registry.npmmirror.com/@mozilla/readability/-/readability-0.6.0.tgz"
+    },
     "@types/node-forge@1.3.14": {
       "integrity": "sha512-mhVF2BnD4BO+jtOp7z1CdzaK4mbuK0LLQYAvdOLqHTavxFNq4zA1EmYkpnFjP8HOUzedfQkRnp0E2ulSAYSzAw==",
       "dependencies": [
@@ -59,8 +69,10 @@
   },
   "workspace": {
     "dependencies": [
+      "jsr:@b-fuze/deno-dom@0.1.56",
       "jsr:@hono/hono@4.12.16",
       "jsr:@std/assert@1.0.19",
+      "npm:@mozilla/readability@0.6.0",
       "npm:nodemailer@^6.9.0",
       "npm:selfsigned@2.4.1"
     ]

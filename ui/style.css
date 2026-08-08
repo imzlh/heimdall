@@ -110,6 +110,132 @@ body {
 	bottom: 7px;
 }
 
+/* Long-term memory is operational data, not another settings card. Keep it as
+   a quiet ruled list inside the chat-tools section so the content stays primary. */
+.memory-manager {
+	width: 100%;
+	margin-top: 4px;
+	padding-top: 18px;
+	border-top: 1px solid var(--border);
+}
+
+.memory-manager-head,
+.memory-manager-head > div,
+.memory-manager-actions {
+	display: flex;
+	align-items: center;
+}
+
+.memory-manager-head {
+	justify-content: space-between;
+	gap: 16px;
+	margin-bottom: 10px;
+}
+
+.memory-manager-head > div {
+	gap: 9px;
+	min-width: 0;
+}
+
+.memory-manager-head h3 {
+	margin: 0;
+	font-size: 14px;
+}
+
+.memory-manager-head span,
+.memory-list time {
+	color: var(--text-muted);
+	font-size: 12px;
+	font-variant-numeric: tabular-nums;
+}
+
+.memory-manager-head .memory-stale {
+	color: var(--warn);
+}
+
+.memory-manager-actions {
+	flex: none;
+	gap: 8px;
+}
+
+.memory-manager-actions .btn {
+	min-height: 34px;
+	padding: 6px 10px;
+}
+
+.memory-list {
+	margin: 0;
+	padding: 0;
+	list-style: none;
+}
+
+.memory-list li {
+	display: flex;
+	align-items: flex-start;
+	gap: 14px;
+	padding: 13px 2px;
+	border-top: 1px solid color-mix(in srgb, var(--border) 72%, transparent);
+}
+
+.memory-copy {
+	min-width: 0;
+	flex: 1;
+}
+
+.memory-copy p {
+	margin: 0 0 3px;
+	color: var(--text);
+	line-height: 1.55;
+	overflow-wrap: anywhere;
+}
+
+.memory-empty {
+	margin: 0;
+	padding: 18px 2px 4px;
+	color: var(--text-muted);
+	font-size: 13px;
+}
+
+.memory-skeleton {
+	display: grid;
+	gap: 1px;
+}
+
+.memory-skeleton span {
+	height: 51px;
+	border-top: 1px solid var(--border);
+	background: linear-gradient(90deg, transparent, color-mix(in srgb, var(--text) 5%, transparent), transparent);
+	background-size: 200% 100%;
+	animation: memory-loading 1.2s ease-in-out infinite;
+}
+
+@keyframes memory-loading {
+	to {
+		background-position: -200% 0;
+	}
+}
+
+@media (max-width: 640px) {
+	.memory-manager-head {
+		align-items: flex-start;
+		flex-direction: column;
+	}
+
+	.memory-manager-actions {
+		width: 100%;
+	}
+
+	.memory-manager-actions .btn {
+		flex: 1;
+	}
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.memory-skeleton span {
+		animation: none;
+	}
+}
+
 .main {
 	max-width: 1200px;
 	margin: 0 auto;
@@ -531,6 +657,7 @@ a.nav-btn {
 	overflow: hidden;
 }
 .rank-bar-fill {
+	height: 100%;
 	background: linear-gradient(90deg, rgba(59, 130, 246, 0.8), var(--ok));
 }
 .rank-meta {

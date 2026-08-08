@@ -94,6 +94,17 @@ export interface ChatTool {
 const UNKNOWN_TOOL_RESULT = JSON.stringify({ ok: false, error: "unknown tool" })
 
 /**
+ * Longest edit distance at which one name is treated as a misspelling of another.
+ *
+ * Two covers the mistakes models actually make — a missing or added prefix word
+ * is caught by the substring test below, and this catches `curent_time`,
+ * `fetch_urls`, `web_serch`. Going wider starts matching genuinely different
+ * tools: `remember` and `forget` are both real, and telling a model it misspelt
+ * one when it meant the other would send it to the wrong tool with confidence.
+ */
+const MAX_TOOL_NAME_DISTANCE = 2
+
+/**
  * One round's offer: the schemas sent upstream, and the dispatch that matches it.
  *
  * Deliberately a snapshot. Which tools are available is decided once, before the
@@ -118,8 +129,64 @@ export interface OfferedTools {
 	 * run that had stopped offering something could still be talked into doing it.
 	 */
 	dispatch(call: ToolCall): Promise<ToolOutcome>
+	/**
+	 * Is this name a near miss for a tool that was offered this round?
+	 *
+	 * Exists so the caller can tell two failures apart. A model that writes
+	 * `get_current_time` for `current_time` has made a spelling mistake and will
+	 * fix it if told; a model that calls a tool this round deliberately withheld —
+	 * because its budget is spent — must not be told anything, or it will call it
+	 * again and the withdrawal achieves nothing.
+	 *
+	 * False for a name that was offered: there is nothing to correct.
+	 */
+	isMisspeltTool(name: string): boolean
 }
 
+/**
+ * Edit distance between two names, bounded so a long pair costs little.
+ *
+ * Iterative single-row Levenshtein: O(a·b) time, O(b) space, on strings that are
+ * tool names rather than page content. Returns early once every cell in a row
+ * exceeds `limit`, because a caller only ever asks "is this within two?".
+ */
+function editDistance(a: string, b: string, limit: number): number {
+	if (a === b) return 0
+	if (Math.abs(a.length - b.length) > limit) return limit + 1
+	let previous = Array.from({ length: b.length + 1 }, (_, i) => i)
+	for (let i = 1; i <= a.length; i++) {
+		const current = [i]
+		let best = i
+		for (let j = 1; j <= b.length; j++) {
+			const cost = a.charCodeAt(i - 1) === b.charCodeAt(j - 1) ? 0 : 1
+			const value = Math.min(previous[j] + 1, current[j - 1] + 1, previous[j - 1] + cost)
+			current.push(value)
+			if (value < best) best = value
+		}
+		if (best > limit) return limit + 1
+		previous = current
+	}
+	return previous[b.length]
+}
+
+/**
+ * Is `called` plausibly a misspelling of `real`?
+ *
+ * Two shapes, because models produce two kinds of mistake. One is an extra or
+ * missing word — `get_current_time` for `current_time` — which is a containment
+ * relation and can be arbitrarily long, so distance alone would miss it. The
+ * other is a genuine typo, which distance catches.
+ *
+ * The containment test requires the shorter name to be at least half the longer,
+ * so `time` is not read as a misspelling of `current_time`: a model that calls a
+ * bare `time` has invented a tool rather than mistyped one, and answering it as a
+ * typo would invite it to keep guessing.
+ */
+function looksMisspelt(called: string, real: string): boolean {
+	const [shorter, longer] = called.length <= real.length ? [called, real] : [real, called]
+	if (longer.includes(shorter) && shorter.length * 2 >= longer.length) return true
+	return editDistance(called, real, MAX_TOOL_NAME_DISTANCE) <= MAX_TOOL_NAME_DISTANCE
+}
 /**
  * Ask every tool what it offers this round and freeze the answer.
  *
@@ -149,6 +216,16 @@ export function offerTools(tools: readonly ChatTool[]): OfferedTools {
 			const tool = byName.get(call.name)
 			if (!tool) return { kind: "result", result: UNKNOWN_TOOL_RESULT }
 			return await tool.execute(call)
+		},
+		// Compared against the names offered *this round*, not every name the run
+		// knows. A tool withheld this round is not something to suggest, and a name
+		// close to it is far more likely a typo of one still on offer.
+		isMisspeltTool: (name) => {
+			if (!name || byName.has(name)) return false
+			for (const offered of byName.keys()) {
+				if (looksMisspelt(name, offered)) return true
+			}
+			return false
 		},
 	}
 }

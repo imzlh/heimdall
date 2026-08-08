@@ -29,6 +29,39 @@ body {
 	transition: background 0.3s ease, color 0.3s ease;
 }
 
+::view-transition-old(root),
+::view-transition-new(root) {
+	animation-duration: 260ms;
+	animation-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+::view-transition-old(root) {
+	animation-name: theme-view-out;
+}
+
+::view-transition-new(root) {
+	animation-name: theme-view-in;
+}
+
+@keyframes theme-view-out {
+	to {
+		opacity: 0;
+	}
+}
+
+@keyframes theme-view-in {
+	from {
+		opacity: 0;
+	}
+}
+
+@media (prefers-reduced-motion: reduce) {
+	::view-transition-old(root),
+	::view-transition-new(root) {
+		animation-duration: 0.01ms;
+	}
+}
+
 body {
 	display: flex;
 	width: 100%;
@@ -60,6 +93,21 @@ body {
 	z-index: 1000;
 	color: var(--text-secondary);
 	font-size: 14px;
+}
+
+.loading-overlay-enter,
+.loading-overlay-leave {
+	transition: opacity 220ms ease;
+}
+
+.loading-overlay-enter-start,
+.loading-overlay-leave-end {
+	opacity: 0;
+}
+
+.loading-overlay-enter-end,
+.loading-overlay-leave-start {
+	opacity: 1;
 }
 
 .loading-spinner {
@@ -492,12 +540,12 @@ body[x-data="chat()"] .sidebar.collapsed {
 	overscroll-behavior: contain;
 	/* 预留滚动条槽位，消息流出现/消失滚动条时不再左右抖动 */
 	scrollbar-gutter: stable;
-	transition: opacity 150ms ease, transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
+	transition: opacity 180ms ease, transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .messages.is-conversation-loading {
-	opacity: 0.52;
-	transform: translateY(3px);
+	opacity: 0;
+	transform: translateY(4px);
 }
 
 .empty-state {
@@ -545,6 +593,19 @@ body[x-data="chat()"] .sidebar.collapsed {
 .empty-sub {
 	font-size: 15px;
 	color: var(--text-muted);
+}
+
+.empty-sub-slot {
+	position: relative;
+	display: grid;
+	width: min(520px, 100%);
+	min-height: 44px;
+	place-items: start center;
+}
+
+.empty-sub-slot > .empty-sub {
+	grid-area: 1 / 1;
+	margin: 0;
 }
 
 /* .empty-shortcuts 由 refresh.css 设为 display:none，故此处不再重复排版，
@@ -672,6 +733,51 @@ body[x-data="chat()"] .sidebar.collapsed {
 
 .msg-row.assistant .msg-content {
 	max-width: min(760px, 100%);
+}
+
+.msg-content {
+	position: relative;
+}
+
+.msg-content.is-message-resizing {
+	overflow: clip;
+	transition: height 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.message-content-outgoing {
+	position: absolute;
+	top: 0;
+	left: 0;
+	width: 100%;
+	pointer-events: none;
+	animation: message-content-out 160ms ease both;
+}
+
+.msg-content.is-message-state-entering > :not(.message-content-outgoing) {
+	animation: message-content-in 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@keyframes message-content-out {
+	to {
+		opacity: 0;
+		transform: translateY(-3px);
+	}
+}
+
+@keyframes message-content-in {
+	from {
+		opacity: 0;
+		transform: translateY(5px);
+	}
+	to {
+		opacity: 1;
+		transform: translateY(0);
+	}
+}
+
+.ui-removal-ghost {
+	pointer-events: none !important;
+	transform-origin: center;
 }
 
 /* ── Markdown Content ──────────────────────────────────────────────────────── */
@@ -896,6 +1002,55 @@ body[x-data="chat()"] .sidebar.collapsed {
 	background: var(--surface);
 }
 
+.asset-preview-trigger {
+	position: relative;
+	display: block;
+	max-width: min(400px, 100%);
+	padding: 0;
+	overflow: hidden;
+	border: 0;
+	border-radius: var(--radius);
+	background: transparent;
+	cursor: zoom-in;
+}
+
+.asset-preview-trigger img {
+	max-width: 100%;
+	transition: transform 180ms ease, filter 180ms ease;
+}
+
+.asset-preview-trigger:hover img {
+	filter: brightness(0.9);
+	transform: scale(1.012);
+}
+
+.asset-preview-trigger:focus-visible {
+	outline: 2px solid var(--accent);
+	outline-offset: 3px;
+}
+
+.asset-preview-hint {
+	position: absolute;
+	right: 10px;
+	bottom: 10px;
+	padding: 4px 8px;
+	border-radius: 999px;
+	background: rgba(8, 12, 20, 0.72);
+	color: #fff;
+	font-size: 11px;
+	line-height: 1.4;
+	opacity: 0;
+	transform: translateY(3px);
+	transition: opacity 160ms ease, transform 160ms ease;
+	pointer-events: none;
+}
+
+.asset-preview-trigger:hover .asset-preview-hint,
+.asset-preview-trigger:focus-visible .asset-preview-hint {
+	opacity: 1;
+	transform: translateY(0);
+}
+
 /* A caption from the pre-toolbar renderer carried a filename and a reference
    button, neither of which belongs under the picture. The current renderer emits
    a caption only to mark an edited image, so that one is shown and everything
@@ -1011,6 +1166,166 @@ body[x-data="chat()"] .sidebar.collapsed {
 	overflow-wrap: anywhere;
 }
 
+.tool-activity {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+	max-width: 100%;
+	margin: 8px 0;
+	color: var(--text-muted);
+	font-size: 12px;
+	line-height: 1.5;
+}
+
+.tool-status-line {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+	width: fit-content;
+	min-width: 0;
+	max-width: 100%;
+	margin: 7px 0;
+	color: var(--text-muted);
+	font-size: 12px;
+	line-height: 1.5;
+}
+
+.tool-status-icon,
+.tool-activity-icon {
+	flex: 0 0 auto;
+	width: 14px;
+	height: 14px;
+	background: currentColor;
+	-webkit-mask: var(--tool-activity-icon) center / contain no-repeat;
+	mask: var(--tool-activity-icon) center / contain no-repeat;
+}
+
+.tool-status-icon.is-web-search,
+.tool-activity-icon.is-web-search {
+	--tool-activity-icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='11' cy='11' r='8'/%3E%3Cpath d='m21 21-4.35-4.35M3 11h16M11 3a13 13 0 0 1 0 16M11 3a13 13 0 0 0 0 16'/%3E%3C/svg%3E");
+}
+
+.tool-status-icon.is-fetch-url,
+.tool-activity-icon.is-fetch-url {
+	--tool-activity-icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71'/%3E%3C/svg%3E");
+}
+
+.tool-status-icon.is-remember,
+.tool-activity-icon.is-remember {
+	--tool-activity-icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6 3h12a1 1 0 0 1 1 1v17l-7-4-7 4V4a1 1 0 0 1 1-1M12 7v6M9 10h6'/%3E%3C/svg%3E");
+}
+
+.tool-status-icon.is-forget,
+.tool-activity-icon.is-forget {
+	--tool-activity-icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6 3h12a1 1 0 0 1 1 1v17l-7-4-7 4V4a1 1 0 0 1 1-1M9 10h6'/%3E%3C/svg%3E");
+}
+
+.tool-status-icon.is-current-time,
+.tool-activity-icon.is-current-time {
+	--tool-activity-icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='12' cy='12' r='9'/%3E%3Cpath d='M12 7v5l3 2'/%3E%3C/svg%3E");
+}
+
+.tool-status-icon.is-generic,
+.tool-activity-icon.is-generic {
+	--tool-activity-icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M14.7 6.3a4 4 0 0 0-5-5L7.4 3.6l3 3L12.7 4.3a4 4 0 0 0 2 2M5 11l8 8M3 21l3-3'/%3E%3C/svg%3E");
+}
+
+.tool-status-line.is-running .tool-status-icon,
+.tool-activity.is-running .tool-activity-icon {
+	color: var(--accent);
+	animation: tool-activity-spin 800ms linear infinite;
+}
+
+.tool-status-line.is-success .tool-status-icon,
+.tool-activity.is-success .tool-activity-icon {
+	color: var(--success, #2f9e6f);
+}
+
+.tool-status-line.is-error .tool-status-icon,
+.tool-activity.is-error .tool-activity-icon {
+	color: var(--danger);
+}
+
+.tool-status-label {
+	flex: 0 0 auto;
+	font-weight: 500;
+}
+
+.tool-status-separator {
+	flex: 0 0 auto;
+	opacity: 0.42;
+}
+
+.tool-status-detail {
+	min-width: 0;
+	max-width: min(52ch, 56vw);
+	overflow: hidden;
+	color: var(--text-secondary);
+	font-weight: 400;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+@media (max-width: 560px) {
+	.tool-status-detail {
+		max-width: 48vw;
+	}
+}
+
+.tool-activity.is-error {
+	color: var(--text-secondary);
+}
+
+.tool-activity-label {
+	flex: 0 0 auto;
+	font-weight: 500;
+}
+
+/* A tab that already rendered the pre-compact activity markup can keep those
+   nodes until the next message update. Collapse that legacy shape too, so a
+   CSS refresh never leaves the old card visible beside the new single-line UI. */
+.tool-activity-mark {
+	position: relative;
+	flex: 0 0 auto;
+	width: 11px;
+	height: 11px;
+	border: 1.5px solid currentColor;
+	border-radius: 50%;
+}
+
+.tool-activity-mark::after {
+	position: absolute;
+	right: -4px;
+	bottom: -2px;
+	width: 5px;
+	height: 1.5px;
+	border-radius: 999px;
+	background: currentColor;
+	content: "";
+	transform: rotate(45deg);
+	transform-origin: left center;
+}
+
+.tool-activity-copy {
+	display: contents;
+}
+
+.tool-activity-copy strong {
+	font-size: inherit;
+	font-weight: 500;
+}
+
+.tool-activity-detail,
+.tool-activity-error {
+	display: none;
+}
+
+@keyframes tool-activity-spin {
+	to {
+		transform: rotate(360deg);
+	}
+}
+
 @keyframes image-generation-shimmer {
 	to {
 		transform: translateX(100%);
@@ -1027,6 +1342,15 @@ body[x-data="chat()"] .sidebar.collapsed {
 @media (prefers-reduced-motion: reduce) {
 	.image-generation-card.is-generating .image-generation-preview::after,
 	.image-generation-spinner {
+		animation: none;
+	}
+
+	.tool-status-line.is-running .tool-status-icon,
+	.tool-activity.is-running .tool-activity-icon {
+		animation: none;
+	}
+
+	.tool-activity.is-running .tool-activity-mark {
 		animation: none;
 	}
 }
@@ -1510,15 +1834,39 @@ body[x-data="chat()"] .sidebar.collapsed {
 	background: color-mix(in srgb, var(--surface) 70%, transparent);
 	color: var(--text-muted);
 	font-size: 12px;
+	animation: ask-user-answered-in 240ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
-.ask-user-answered > svg {
+@keyframes ask-user-answered-in {
+	from {
+		opacity: 0;
+		transform: translateY(5px);
+	}
+	to {
+		opacity: 1;
+		transform: translateY(0);
+	}
+}
+
+.ask-user-answered-mark {
 	width: 13px;
 	height: 13px;
 	flex: 0 0 auto;
-	/* Optical alignment: baseline on a flex item puts the glyph too low. */
+	position: relative;
 	transform: translateY(2px);
 	color: var(--accent);
+}
+
+.ask-user-answered-mark::after {
+	content: "";
+	position: absolute;
+	left: 2px;
+	top: 1px;
+	width: 7px;
+	height: 4px;
+	border-left: 2px solid currentColor;
+	border-bottom: 2px solid currentColor;
+	transform: rotate(-45deg);
 }
 
 .ask-user-answered-item {
@@ -1585,37 +1933,18 @@ body[x-data="chat()"] .sidebar.collapsed {
 	}
 }
 
-/* Pending questions are not a card placed above the composer. The composer is
-   the island: its base stays anchored while this reveal grows from that base. */
-
 /**
- * The composer and the question above it are one surface.
+ * The pending question and the composer are one continuous surface.
  *
- * Laid out as a grid whose first row is the dock, because a
- * `grid-template-rows: 0fr → 1fr` transition animates to the content's *real*
- * height. Answering a question swaps a full question block for a one-line recap,
- * so that height changes a lot at exactly the moment the interaction most needs
- * motion — previously it jumped instantly, since `max-height` cannot animate to
- * an unknown height without a hardcoded guess that clips tall questions.
- */
-/**
- * The island is one continuous surface, not a card that appears above another.
- *
- * Everything that moves when a question opens or closes shares one duration and
- * one curve, declared here as custom properties so the dock and the composer
- * cannot drift apart. Earlier revisions ran the dock's entrance as a keyframe
- * animation while the height ran as a transition: two independent timelines, so
- * the panel grew as an empty box and its contents arrived a beat later.
- *
- * The curve is a soft overshoot-free ease-out — the height is the thing being
- * read, and a spring on height reads as a wobble rather than as weight.
+ * The dock slot grows from 0fr to 1fr above a stable input row, so the question
+ * appears to unfold upward from the field the user was already using instead of
+ * arriving as a separate card in the transcript.
  */
 .composer-island {
 	--island-duration: 0.42s;
 	--island-ease: cubic-bezier(0.32, 0.72, 0, 1);
-	display: grid;
+	display: block;
 	width: min(860px, 100%);
-	grid-template-rows: 0fr auto;
 	margin: 0 auto;
 	/* Deliberately NOT `overflow: hidden`. The dock's own slot already clips the
 	   animated row, so clipping here bought nothing and broke the reasoning-effort
@@ -1627,8 +1956,7 @@ body[x-data="chat()"] .sidebar.collapsed {
 	box-shadow: 0 12px 38px rgba(0, 0, 0, 0.18);
 	transform-origin: bottom center;
 	isolation: isolate;
-	transition: grid-template-rows var(--island-duration) var(--island-ease),
-		border-radius var(--island-duration) var(--island-ease),
+	transition: border-radius var(--island-duration) var(--island-ease),
 		box-shadow var(--island-duration) var(--island-ease),
 		border-color 0.22s ease,
 		background 0.22s ease;
@@ -1646,7 +1974,6 @@ body[x-data="chat()"] .sidebar.collapsed {
 }
 
 .composer-island.is-asking {
-	grid-template-rows: 1fr auto;
 	border-color: color-mix(in srgb, var(--accent) 20%, var(--border));
 	border-radius: 26px;
 	background: color-mix(in srgb, var(--chat-raised, var(--input-bg)) 96%, var(--accent) 4%);
@@ -1658,28 +1985,13 @@ body[x-data="chat()"] .sidebar.collapsed {
 	box-shadow: 0 18px 48px rgba(0, 0, 0, 0.2);
 }
 
-/**
- * The dock has no entrance animation of its own.
- *
- * Its height comes from the island's grid row and its fade rides the same
- * timeline, so there is exactly one thing moving. `max-height` is deliberately
- * absent: it would cap the row at a fixed value, so a short question animated as
- * though it were 640px tall and the growth stopped matching the content. The
- * scroll ceiling lives on the slot instead, which is not the animated box.
- */
-/**
- * The dock has no entrance animation of its own.
- *
- * Its height comes from the island's grid row and its fade rides the same
- * timeline, so there is exactly one thing moving. Scrolling lives here rather
- * than on the animated row above: `overflow-y: auto` on that row would make it a
- * scroll container, giving it a definite block size — and a definite size is
- * exactly what prevents a `0fr → 1fr` row from interpolating at all.
- */
+/* The dock scrolls only when a question is taller than the visible viewport.
+   The surrounding grid row owns the reveal so size and content travel together. */
 .ask-user-dock {
 	position: relative;
 	z-index: 1;
 	width: 100%;
+	min-height: 0;
 	max-height: min(60dvh, 640px);
 	margin: 0;
 	overflow-x: hidden;
@@ -1696,29 +2008,64 @@ body[x-data="chat()"] .sidebar.collapsed {
 		transform var(--island-duration) var(--island-ease);
 }
 
-/* Closed state: the slot's row is collapsing, so the contents travel with it
-   instead of vanishing at the moment the height starts to change. */
+/* Closed content remains mounted during the leave phase, fading as the grid row
+   folds back into the input. */
 .composer-island:not(.is-asking) .ask-user-dock {
 	opacity: 0;
 	transform: translateY(8px);
 }
 
-/**
- * The animated row clips, but must NOT scroll.
- *
- * `overflow-y: auto` here made this a scroll container, which gives the box a
- * definite block size — and a definite size is precisely what stops a `0fr → 1fr`
- * row from interpolating, so the height jumped straight to its final value. That
- * is why the expansion never animated no matter how the transition was declared.
- * `clip` gives the clipping the collapse needs without establishing a scrollport.
- */
+/* Clip the animated row without turning it into a scroll container. A scrollport
+   gives the row a definite height and prevents 0fr/1fr interpolation. */
 .composer-island > .ask-user-dock-slot {
+	position: relative;
+	display: grid;
 	min-height: 0;
-	/* Rounds the top corners, which the island itself used to do before its
-	   `overflow: hidden` was removed for the reasoning menu. Only the top: the
-	   bottom of this slot meets the composer, not the island's edge. */
+	grid-template-rows: 0fr;
 	border-radius: 24px 24px 0 0;
 	overflow: clip;
+	transition: grid-template-rows var(--island-duration) var(--island-ease);
+}
+
+.composer-island.is-asking > .ask-user-dock-slot {
+	grid-template-rows: 1fr;
+}
+
+.ask-user-swap-outgoing {
+	position: absolute !important;
+	inset: 0;
+	z-index: 4;
+	width: 100%;
+	pointer-events: none;
+	animation: ask-user-swap-out 180ms ease both;
+}
+
+.ask-user-dock-slot.is-swapping > .ask-user-dock {
+	animation: ask-user-swap-in 240ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@keyframes ask-user-swap-out {
+	to {
+		opacity: 0;
+		transform: translateY(-4px);
+	}
+}
+
+@keyframes ask-user-swap-in {
+	from {
+		opacity: 0;
+		transform: translateY(5px);
+	}
+	to {
+		opacity: 1;
+		transform: translateY(0);
+	}
+}
+
+/* The outer grid handles opening and closing. During question-to-question swaps
+   it remains at 1fr, so JS briefly supplies pixel heights for this transition. */
+.ask-user-dock-slot.is-resizing {
+	transition: height var(--island-duration) var(--island-ease);
 }
 
 /* Scrolling belongs to the dock, one level inside the animated row. */
@@ -1746,6 +2093,18 @@ body[x-data="chat()"] .sidebar.collapsed {
 	border-bottom: 0;
 	background: color-mix(in srgb, var(--chat-raised, var(--input-bg)) 94%, transparent);
 	backdrop-filter: blur(20px);
+}
+
+.ask-user-dock .ask-user-heading-mark {
+	display: inline-grid;
+	width: 24px;
+	height: 24px;
+	place-items: center;
+	border-radius: 50%;
+	background: color-mix(in srgb, var(--accent) 12%, transparent);
+	color: var(--accent);
+	font-size: 13px;
+	font-weight: 750;
 }
 
 .ask-user-status-dot {
@@ -2088,9 +2447,27 @@ body[x-data="chat()"] .sidebar.collapsed {
 	display: flex;
 	gap: 6px;
 	margin-top: 12px;
-	opacity: 0;
-	transition: opacity 0.2s ease;
+	opacity: 0.42;
+	transform: translateY(0);
+	transition: opacity 180ms ease, transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
 	flex-wrap: wrap;
+}
+
+.msg-actions.message-actions-enter,
+.msg-actions.message-actions-leave {
+	transition: opacity 180ms ease, transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.msg-actions.message-actions-enter-start,
+.msg-actions.message-actions-leave-end {
+	opacity: 0;
+	transform: translateY(4px);
+}
+
+.msg-actions.message-actions-enter-end,
+.msg-actions.message-actions-leave-start {
+	opacity: 0.42;
+	transform: translateY(0);
 }
 
 /* 键盘可达性：操作条原先只在 :hover 显形，纯键盘用户 Tab 进去时是隐形的
@@ -2124,6 +2501,37 @@ body[x-data="chat()"] .sidebar.collapsed {
 	background: var(--surface-hover);
 	color: var(--text);
 	border-color: var(--text-muted);
+}
+
+/* ── 分支翻页 `‹ 1/3 ›` ────────────────────────────────────────────────────────
+   计数器不是按钮：refresh.css 把 .msg-actions button 压成 32×32 的纯图标方块，
+   文本计数在那个宽度里会被裁掉，所以它用自己的类，宽度按内容走。
+   tabular-nums 让 1/3 → 2/3 不发生字宽跳动。 */
+.msg-branch-counter {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	min-width: 34px;
+	min-height: 28px;
+	padding: 0 2px;
+	color: var(--text-muted);
+	font-size: 11.5px;
+	font-weight: 600;
+	font-variant-numeric: tabular-nums;
+	/* 计数只是状态读数，不可点也不该被选中打断翻页连点 */
+	user-select: none;
+	transition: color 150ms ease;
+}
+
+.msg-row:hover .msg-branch-counter,
+.msg-actions:focus-within .msg-branch-counter {
+	color: var(--text);
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.msg-branch-counter {
+		transition: none;
+	}
 }
 
 .conv-item.disabled {
@@ -2226,12 +2634,35 @@ body[x-data="chat()"] .sidebar.collapsed {
 	flex-wrap: wrap;
 }
 
+.input-area > .asset-strip.ui-collapse > .asset-chip {
+	animation: composer-asset-in 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.reference-strip-slot {
+	position: relative;
+	height: 0;
+	margin-bottom: 0;
+	overflow: clip;
+	transition: height 240ms cubic-bezier(0.4, 0, 0.2, 1),
+		margin-bottom 240ms cubic-bezier(0.4, 0, 0.2, 1);
+}
+
+.reference-strip-slot.is-open {
+	margin-bottom: 8px;
+}
+
+.reference-strip-slot > .reference-strip {
+	position: relative;
+}
+
 .reference-strip {
 	max-width: 880px;
-	margin: 0 auto 8px;
+	min-height: 0;
+	margin: 0 auto;
 	padding: 0 4px;
 	border: 0;
 	background: transparent;
+	overflow: clip;
 }
 
 .reference-strip-enter,
@@ -2379,6 +2810,42 @@ body[x-data="chat()"] .sidebar.collapsed {
 	color: var(--text);
 }
 
+.attach-icon-slot {
+	position: relative;
+	display: grid;
+	width: 16px;
+	height: 16px;
+	place-items: center;
+}
+
+.attach-state-icon {
+	position: absolute;
+	grid-area: 1 / 1;
+	width: 16px;
+	height: 16px;
+}
+
+.attach-icon-enter,
+.attach-icon-leave {
+	transition: opacity 130ms ease, transform 190ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.attach-icon-enter-start,
+.attach-icon-leave-end {
+	opacity: 0;
+	transform: scale(0.72) rotate(-12deg);
+}
+
+.attach-icon-enter-end,
+.attach-icon-leave-start {
+	opacity: 1;
+	transform: scale(1) rotate(0);
+}
+
+.attach-upload-spinner {
+	animation: spin 800ms linear infinite;
+}
+
 .reasoning-control {
 	position: relative;
 	flex: 0 0 auto;
@@ -2448,6 +2915,24 @@ body[x-data="chat()"] .sidebar.collapsed {
 	border-radius: 14px;
 	background: var(--surface);
 	box-shadow: 0 14px 40px rgba(0, 0, 0, 0.24);
+}
+
+.reasoning-menu-enter,
+.reasoning-menu-leave {
+	transform-origin: bottom left;
+	transition: opacity 150ms ease, transform 210ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.reasoning-menu-enter-start,
+.reasoning-menu-leave-end {
+	opacity: 0;
+	transform: translateY(5px) scale(0.96);
+}
+
+.reasoning-menu-enter-end,
+.reasoning-menu-leave-start {
+	opacity: 1;
+	transform: translateY(0) scale(1);
 }
 
 .reasoning-menu button {
@@ -2559,6 +3044,161 @@ body[x-data="chat()"] .sidebar.collapsed {
 	z-index: 300;
 }
 
+html.image-preview-open {
+	overflow: hidden;
+}
+
+.image-preview-backdrop {
+	position: fixed;
+	inset: 0;
+	z-index: 1000;
+	display: grid;
+	grid-template-columns: minmax(48px, 8vw) minmax(0, 1fr) minmax(48px, 8vw);
+	grid-template-rows: auto minmax(0, 1fr);
+	align-items: center;
+	padding: max(16px, env(safe-area-inset-top)) max(12px, env(safe-area-inset-right))
+		max(16px, env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left));
+	background: rgba(3, 7, 14, 0.92);
+	backdrop-filter: blur(14px);
+}
+
+.image-preview-toolbar {
+	grid-column: 1 / -1;
+	display: flex;
+	align-items: center;
+	justify-content: flex-end;
+	gap: 10px;
+	min-height: 44px;
+	color: rgba(255, 255, 255, 0.72);
+	font-size: 12px;
+}
+
+.image-preview-toolbar a,
+.image-preview-toolbar button,
+.image-preview-nav {
+	display: inline-grid;
+	min-width: 42px;
+	min-height: 42px;
+	place-items: center;
+	border: 1px solid rgba(255, 255, 255, 0.14);
+	border-radius: 999px;
+	background: rgba(255, 255, 255, 0.08);
+	color: #fff;
+	text-decoration: none;
+	cursor: pointer;
+}
+
+.image-preview-toolbar a {
+	padding: 0 14px;
+}
+
+.image-preview-toolbar button {
+	font-size: 26px;
+	font-weight: 300;
+	line-height: 1;
+}
+
+.image-preview-toolbar a:hover,
+.image-preview-toolbar button:hover,
+.image-preview-nav:hover {
+	border-color: rgba(255, 255, 255, 0.28);
+	background: rgba(255, 255, 255, 0.14);
+}
+
+.image-preview-stage {
+	grid-column: 2;
+	grid-row: 2;
+	display: grid;
+	min-width: 0;
+	min-height: 0;
+	place-items: center;
+	margin: 0;
+}
+
+.image-preview-stage img {
+	display: block;
+	max-width: 100%;
+	max-height: calc(100dvh - 132px);
+	object-fit: contain;
+	border-radius: 4px;
+	box-shadow: 0 24px 80px rgba(0, 0, 0, 0.42);
+}
+
+.image-preview-stage figcaption {
+	max-width: min(680px, 90vw);
+	margin-top: 10px;
+	overflow: hidden;
+	color: rgba(255, 255, 255, 0.64);
+	font-size: 12px;
+	text-align: center;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.image-preview-nav {
+	grid-row: 2;
+	align-self: center;
+	justify-self: center;
+	font-size: 34px;
+	font-weight: 200;
+	line-height: 1;
+}
+
+.image-preview-nav.is-prev {
+	grid-column: 1;
+}
+
+.image-preview-nav.is-next {
+	grid-column: 3;
+}
+
+@media (max-width: 640px) {
+	.image-preview-backdrop {
+		grid-template-columns: 48px minmax(0, 1fr) 48px;
+		padding-left: 4px;
+		padding-right: 4px;
+	}
+
+	.image-preview-stage {
+		grid-column: 1 / -1;
+	}
+
+	.image-preview-nav {
+		z-index: 1;
+		background: rgba(3, 7, 14, 0.62);
+	}
+
+	.image-preview-stage img {
+		max-height: calc(100dvh - 116px);
+	}
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.asset-preview-trigger img,
+	.asset-preview-hint {
+		transition: none;
+	}
+
+	.asset-preview-trigger:hover img {
+		transform: none;
+	}
+}
+
+.editor-backdrop-enter,
+.editor-backdrop-leave {
+	transition: opacity 180ms ease;
+}
+
+.editor-backdrop-enter-start,
+.editor-backdrop-leave-end {
+	opacity: 0;
+}
+
+.editor-backdrop-enter-end,
+.editor-backdrop-leave-start {
+	opacity: 1;
+}
+
 .editor-modal {
 	width: min(720px, 100%);
 	display: flex;
@@ -2575,6 +3215,50 @@ body[x-data="chat()"] .sidebar.collapsed {
 	),
 		var(--surface);
 	box-shadow: var(--shadow-lg);
+}
+
+.editor-modal-enter,
+.editor-modal-leave {
+	transition: opacity 180ms ease, transform 260ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.editor-modal-enter-start,
+.editor-modal-leave-end {
+	opacity: 0;
+	transform: translateY(10px) scale(0.985);
+}
+
+.editor-modal-enter-end,
+.editor-modal-leave-start {
+	opacity: 1;
+	transform: translateY(0) scale(1);
+}
+
+.composer-status-slot {
+	display: inline-grid;
+	vertical-align: baseline;
+}
+
+.composer-status-slot > span {
+	grid-area: 1 / 1;
+	white-space: nowrap;
+}
+
+.status-text-enter,
+.status-text-leave {
+	transition: opacity 150ms ease, transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.status-text-enter-start,
+.status-text-leave-end {
+	opacity: 0;
+	transform: translateY(3px);
+}
+
+.status-text-enter-end,
+.status-text-leave-start {
+	opacity: 1;
+	transform: translateY(0);
 }
 
 .editor-modal-head {
@@ -2986,6 +3670,9 @@ textarea:focus-visible,
 	text-overflow: ellipsis;
 	white-space: nowrap;
 	vertical-align: baseline;
+	margin-left: 8px;
+	opacity: 0.6;
+	font-size: 0.85em;
 }
 
 /* ── 缺口补齐 2/2：.starter-icon.idea ──────────────────────────────────────────
@@ -3133,6 +3820,12 @@ button:disabled {
 		height: 16px;
 	}
 
+	/* 计数器只对齐加高后的箭头，宽度仍按内容走（它不是可点目标） */
+	.msg-body .msg-actions .msg-branch-counter {
+		height: 40px;
+		min-height: 40px;
+	}
+
 	.input-box .attach-btn,
 	.input-box .reasoning-btn,
 	.input-box .send-btn {
@@ -3254,20 +3947,7 @@ button:disabled {
 	}
 }
 
-/* `refresh.css` owns the composer's width at every step, including this one — it
-   loads later at equal specificity, so a width here would simply be dead. Keep
-   only what it does not set. */
-.input-area .composer-island.is-asking {
-	border-radius: 29px;
-}
-
 /* The composer stays fully usable while a question is pending — it is the only
    place an answer is ever typed. Earlier revisions hid every child here and
    swapped in a dedicated submit bar, which is what made the feature read as a
    modal with its own second input rather than as a tool. */
-
-@media (max-width: 560px) {
-	.input-area .composer-island.is-asking {
-		width: 100%;
-	}
-}

@@ -6,6 +6,7 @@ import {
 	classifyFailure,
 	DEAD_ESCALATION_THRESHOLD,
 	healthAfterFailure,
+	healthAfterRedemption,
 	healthAfterSuccess,
 	isProbeEligible,
 	isSelectable,
@@ -14,6 +15,7 @@ import {
 	promoteExpired,
 	recordFailure,
 	recordSuccess,
+	redeemHealth,
 	selectionTier,
 } from "./health.ts"
 import {
@@ -21,7 +23,6 @@ import {
 	MAX_BACKOFF_MS,
 	PROBE_INTERVAL_MS,
 	RATE_LIMIT_COOLDOWN_MS,
-	SERVICE_UNAVAILABLE_MS,
 } from "../config/constants.ts"
 import { setKvForTesting } from "../store/kv.ts"
 import {
@@ -113,31 +114,22 @@ const cooldownChannel = (over: Partial<Channel> = {}): Channel =>
 		...over,
 	}) as Channel
 
-Deno.test("healthAfterFailure: cooldownMs=0 does not produce an already-expired cooldown", () => {
+Deno.test("healthAfterFailure: cooldownMs=0 keeps a failed channel selectable", () => {
 	const now = 1_000_000
 	const health = healthAfterFailure(
 		cooldownChannel({ cooldownMs: 0 }),
 		null,
-		{ status: 503 },
+		{ status: 429, retryAfterMs: 60_000 },
 		{},
 		now,
 		() => 0.5,
 	)
-	assertEquals(health.status, "cooldown")
-	// Previously: fixed=0 => cooldownUntil === now, which promoteExpired
-	// immediately turned back into `uncertain` — a failed channel returned to
-	// rotation instantly and could hammer a broken upstream.
-	assert((health.cooldownUntil ?? 0) > now, "cooldown must extend beyond now")
-	assert(
-		(health.cooldownUntil ?? 0) >= now + MIN_COOLDOWN_MS,
-		"cooldown respects the minimum floor",
-	)
-	// A zero override means "unset", so the computed backoff applies (rng=0.5 =>
-	// no net jitter, so exactly the 503 base).
-	assertEquals(health.cooldownUntil, now + SERVICE_UNAVAILABLE_MS)
-	// And it is genuinely not selectable at `now`.
-	assertEquals(promoteExpired(health, now).status, "cooldown")
-	assert(!isSelectable(health, now))
+	assertEquals(health.status, "uncertain")
+	assertEquals(health.cooldownUntil, undefined)
+	assertEquals(health.consecutiveFailures, 1)
+	// The channel remains routable immediately even when the upstream supplied a
+	// Retry-After. A healthy sibling still outranks `uncertain` during selection.
+	assert(isSelectable(health, now))
 })
 
 Deno.test("healthAfterFailure: a positive fixed cooldown stays exact for any magnitude", () => {
@@ -182,16 +174,24 @@ Deno.test("healthAfterFailure: Retry-After=0 also falls back to computed backoff
 	assertEquals(honored.cooldownUntil, now + 7_000)
 })
 
-Deno.test("healthAfterFailure: repeated cooldownMs=0 failures still escalate to dead", () => {
+Deno.test("healthAfterFailure: cooldownMs=0 never escalates to dead", () => {
 	const now = 3_000_000
 	const channel = cooldownChannel({ cooldownMs: 0 })
 	let health: ChannelHealth | null = null
+	// Past the ordinary transient-failure threshold: the operator opted out of
+	// timed benches, so rate limits and availability failures stay selectable.
 	for (let i = 0; i < 8; i++) {
 		health = healthAfterFailure(channel, health, { status: 503 }, {}, now, () => 0.5)
 	}
 	assertEquals(health?.consecutiveFailures, 8)
-	assertEquals(health?.status, "dead")
+	assertEquals(health?.status, "uncertain")
 	assertEquals(health?.cooldownUntil, undefined)
+	assert(isSelectable(health!, now))
+	const auth = healthAfterFailure(channel, health, { status: 401 }, {}, now, () => 0.5)
+	// A persistent auth verdict is separate from a timed cooldown: endlessly
+	// replaying a known-bad key would only waste traffic.
+	assertEquals(auth.status, "dead")
+	assert(!isSelectable(auth, now))
 })
 
 Deno.test("promoteExpired: expired cooldown -> uncertain", () => {
@@ -231,6 +231,38 @@ Deno.test("selectionTier ordering", () => {
 	assert(selectionTier("available") < selectionTier("uncertain"))
 	assert(selectionTier("uncertain") < selectionTier("cooldown"))
 	assert(selectionTier("cooldown") < selectionTier("dead"))
+})
+
+Deno.test("healthAfterRedemption clears the bench without fabricating observations", () => {
+	const rateLimit = {
+		provider: "openai" as const,
+		observedAt: 8_000,
+		requests: { remaining: 0, resetAt: 20_000 },
+	}
+	const redeemed = healthAfterRedemption(
+		"c1",
+		h({
+			status: "dead",
+			consecutiveFailures: 8,
+			cooldownUntil: 30_000,
+			lastSuccessAt: 1_000,
+			lastFailureAt: 9_000,
+			lastProbeAt: 7_000,
+			lastError: "HTTP 429",
+			rateLimit,
+		}),
+	)
+	assertEquals(redeemed, {
+		channelId: "c1",
+		status: "available",
+		consecutiveFailures: 0,
+		cooldownUntil: undefined,
+		lastSuccessAt: 1_000,
+		lastFailureAt: 9_000,
+		lastProbeAt: 7_000,
+		lastError: undefined,
+		rateLimit,
+	})
 })
 
 Deno.test("promoteExpired: a benched dead channel decays back to uncertain", () => {
@@ -455,6 +487,56 @@ const splitChannel = (id: string): Channel => ({
 	},
 	createdAt: "",
 	updatedAt: "",
+})
+
+Deno.test({
+	name: "redeemHealth atomically unlocks both origins and preserves real observations",
+	permissions: { env: true, read: true, write: true },
+	fn: async () => {
+		const kv = await Deno.openKv(":memory:")
+		setKvForTesting(kv)
+		const channel = splitChannel("split-redemption")
+		const openai: ChannelHealth = {
+			channelId: channel.id,
+			status: "dead",
+			consecutiveFailures: 8,
+			lastSuccessAt: 101,
+			lastFailureAt: 303,
+			lastProbeAt: 202,
+			lastError: "HTTP 429",
+			rateLimit: { provider: "openai", observedAt: 404, requests: { remaining: 0 } },
+		}
+		const anthropic: ChannelHealth = {
+			channelId: channel.id,
+			status: "cooldown",
+			consecutiveFailures: 3,
+			cooldownUntil: Date.now() + 60_000,
+			lastSuccessAt: 505,
+			lastProbeAt: 606,
+			lastError: "HTTP 503",
+		}
+		try {
+			await upsertChannel(channel)
+			await setHealth(openai)
+			await kv.set(["health", channel.id, "openai"], openai)
+			await kv.set(["health", channel.id, "anthropic"], anthropic)
+
+			const aggregate = await redeemHealth(channel)
+			const rows = await listRoutingHealth()
+			const redeemedOpenAI = rows.get(routingHealthKey(channel.id, "openai"))
+			const redeemedAnthropic = rows.get(routingHealthKey(channel.id, "anthropic"))
+			assertEquals(aggregate.status, "available")
+			assertEquals(redeemedOpenAI?.status, "available")
+			assertEquals(redeemedAnthropic?.status, "available")
+			assertEquals(redeemedOpenAI?.lastSuccessAt, 101)
+			assertEquals(redeemedOpenAI?.lastProbeAt, 202)
+			assertEquals(redeemedOpenAI?.rateLimit, openai.rateLimit)
+			assertEquals(redeemedAnthropic?.lastSuccessAt, 505)
+			assertEquals(redeemedAnthropic?.lastProbeAt, 606)
+		} finally {
+			kv.close()
+		}
+	},
 })
 
 Deno.test({

@@ -796,6 +796,271 @@ Deno.test({
 })
 
 Deno.test({
+	name: "a model-dispatching relay's chat endpoint is confirmed by naming a model",
+	permissions: { env: true, read: true },
+	fn: async () => {
+		const originalFetch = globalThis.fetch
+		// The shape that took a live gateway down. A relay dispatching by model
+		// answers the absent `model` field before it looks at the route, so the
+		// model-less probe hears "unknown provider for model" — a complaint about the
+		// body, not a verdict on the endpoint. Recorded as `chat: false` it made
+		// `resolveRoute` refuse every conversation on the channel, and because no
+		// upstream is contacted for an unroutable model the reader got a 503 in a
+		// millisecond with nothing tried and nothing excluded. The image endpoints
+		// were rescued from the identical ambiguity by their own retry while chat sat
+		// unconfirmed beside them.
+		const chatBodies: string[] = []
+		globalThis.fetch = ((input: string | URL | Request, init?: RequestInit) => {
+			const url = String(input instanceof Request ? input.url : input)
+			if (url.includes("/models")) {
+				return Promise.resolve(Response.json({ object: "list", data: [{ id: "grok-4.5" }] }))
+			}
+			if (url.includes("/chat/completions")) {
+				const body = String(init?.body ?? "")
+				chatBodies.push(body)
+				if (!body.includes("grok-4.5")) {
+					return Promise.resolve(
+						Response.json({ error: { message: "unknown provider for model" } }, { status: 500 }),
+					)
+				}
+				return Promise.resolve(
+					Response.json({
+						error: { message: "Invalid request: messages is required", param: "messages" },
+					}, { status: 400 }),
+				)
+			}
+			return Promise.resolve(new Response("not found", { status: 404 }))
+		}) as typeof fetch
+		try {
+			const caps = await probeChannel(testChannel())
+			assertEquals(caps.openai?.endpoints.chat, true)
+			// The cheap model-less probe runs first; the named one is the fallback.
+			assertEquals(chatBodies.length, 2)
+			assertEquals(chatBodies[0], "{}")
+			assertEquals(chatBodies[1], '{"model":"grok-4.5"}')
+			// Naming a model must not smuggle in messages: that would be billable.
+			const sent = JSON.parse(chatBodies[1]) as Record<string, unknown>
+			assertEquals(Object.keys(sent), ["model"])
+		} finally {
+			globalThis.fetch = originalFetch
+		}
+	},
+})
+
+Deno.test({
+	name: "a model the upstream says belongs to the image endpoints does not veto chat",
+	permissions: { env: true, read: true },
+	fn: async () => {
+		const originalFetch = globalThis.fetch
+		// The live failure this walk exists for. A relay serving grok listed
+		// `grok-imagine-image`, which the id hints do not catch — `imagine` is not
+		// `imagen` — so it read as a chat candidate and spent the single retry being
+		// told it "is only supported on /v1/images/generations and /v1/images/edits".
+		// That left `chat: false` with `models` and both image endpoints true, which is
+		// `reachable`: every grok model entered the catalogue and every request for one
+		// was refused by `resolveRoute` before an upstream was contacted, so the reader
+		// chose a listed model and got a 503 in a millisecond.
+		//
+		// The upstream named the problem exactly. Believing it and trying the next
+		// model is what recovers the channel, and it is why the fix is not another
+		// substring in the hint list — the next vendor would need one too.
+		const chatBodies: string[] = []
+		globalThis.fetch = ((input: string | URL | Request, init?: RequestInit) => {
+			const url = String(input instanceof Request ? input.url : input)
+			if (url.includes("/models")) {
+				return Promise.resolve(Response.json({
+					data: [{ id: "grok-imagine-image" }, { id: "grok-4.5" }],
+				}))
+			}
+			if (url.includes("/chat/completions")) {
+				const body = String(init?.body ?? "")
+				chatBodies.push(body)
+				if (body.includes("grok-imagine-image")) {
+					return Promise.resolve(Response.json({
+						error: {
+							message:
+								"model grok-imagine-image is only supported on /v1/images/generations and /v1/images/edits",
+						},
+					}, { status: 500 }))
+				}
+				if (body.includes("grok-4.5")) {
+					return Promise.resolve(Response.json({
+						error: { message: "Invalid request: messages is required", param: "messages" },
+					}, { status: 400 }))
+				}
+				return Promise.resolve(
+					Response.json({ error: { message: "unknown provider for model" } }, { status: 500 }),
+				)
+			}
+			return Promise.resolve(new Response("not found", { status: 404 }))
+		}) as typeof fetch
+		try {
+			const caps = await probeChannel(testChannel())
+			assertEquals(caps.openai?.endpoints.chat, true)
+			// `grok-imagine-image` is tried first, because the hints do not catch it —
+			// that is the bug, reproduced. Recovery comes from the walk, not the hints:
+			// the refusal names the model, so the next candidate is asked, and its
+			// complaint about the missing `messages` array proves the endpoint exists.
+			assertEquals(chatBodies, ["{}", '{"model":"grok-imagine-image"}', '{"model":"grok-4.5"}'])
+		} finally {
+			globalThis.fetch = originalFetch
+		}
+	},
+})
+
+Deno.test({
+	name: "the named chat walk stops at the first rejection that is not about the model",
+	permissions: { env: true, read: true },
+	fn: async () => {
+		const originalFetch = globalThis.fetch
+		// The bound that keeps the walk cheap. A rejection about the credential, the
+		// route, or the body is a verdict every candidate shares, so asking a second
+		// model repeats a question already answered — one extra request, not three.
+		const chatBodies: string[] = []
+		globalThis.fetch = ((input: string | URL | Request, init?: RequestInit) => {
+			const url = String(input instanceof Request ? input.url : input)
+			if (url.includes("/models")) {
+				return Promise.resolve(Response.json({
+					data: [{ id: "talker-a" }, { id: "talker-b" }, { id: "talker-c" }],
+				}))
+			}
+			if (url.includes("/chat/completions")) {
+				const body = String(init?.body ?? "")
+				chatBodies.push(body)
+				if (body === "{}") {
+					return Promise.resolve(
+						Response.json({ error: { message: "unknown provider for model" } }, { status: 500 }),
+					)
+				}
+				return Promise.resolve(
+					Response.json({ error: { message: "upstream is having a bad day" } }, { status: 502 }),
+				)
+			}
+			return Promise.resolve(new Response("not found", { status: 404 }))
+		}) as typeof fetch
+		try {
+			const caps = await probeChannel(testChannel())
+			assertEquals(caps.openai?.endpoints.chat, false)
+			assertEquals(chatBodies, ["{}", '{"model":"talker-a"}'])
+		} finally {
+			globalThis.fetch = originalFetch
+		}
+	},
+})
+
+Deno.test({
+	name: "the named chat walk is bounded when every model is rejected in turn",
+	permissions: { env: true, read: true },
+	fn: async () => {
+		const originalFetch = globalThis.fetch
+		// A listing is untrusted input and can be long. Every candidate answering
+		// "wrong model" must not turn one probe into a scan of the catalogue.
+		const chatBodies: string[] = []
+		globalThis.fetch = ((input: string | URL | Request, init?: RequestInit) => {
+			const url = String(input instanceof Request ? input.url : input)
+			if (url.includes("/models")) {
+				return Promise.resolve(Response.json({
+					data: Array.from({ length: 12 }, (_, i) => ({ id: `talker-${i}` })),
+				}))
+			}
+			if (url.includes("/chat/completions")) {
+				chatBodies.push(String(init?.body ?? ""))
+				return Promise.resolve(
+					Response.json({ error: { message: "unknown provider for model" } }, { status: 500 }),
+				)
+			}
+			return Promise.resolve(new Response("not found", { status: 404 }))
+		}) as typeof fetch
+		try {
+			const caps = await probeChannel(testChannel())
+			assertEquals(caps.openai?.endpoints.chat, false)
+			// The model-less probe, then at most MAX_NAMED_PROBE_MODELS named ones.
+			assertEquals(chatBodies.length, 4)
+		} finally {
+			globalThis.fetch = originalFetch
+		}
+	},
+})
+
+Deno.test({
+	name: "the chat retry tries a chat model before the listing's image generator",
+	permissions: { env: true, read: true },
+	fn: async () => {
+		const originalFetch = globalThis.fetch
+		// A generator named here would be dispatched to a model that cannot chat, and
+		// its refusal ("this model does not support chat") describes the model rather
+		// than the route — the same category error the retry exists to escape. So the
+		// candidates are ordered, not filtered: the generator is still reachable last,
+		// because on a channel whose every listed id looks like one, naming it is the
+		// only way to name a model at all.
+		const chatBodies: string[] = []
+		globalThis.fetch = ((input: string | URL | Request, init?: RequestInit) => {
+			const url = String(input instanceof Request ? input.url : input)
+			if (url.includes("/models")) {
+				return Promise.resolve(
+					// Generator first, so picking the head of the list is not enough.
+					Response.json({ data: [{ id: "gpt-image-2" }, { id: "talker" }] }),
+				)
+			}
+			if (url.includes("/chat/completions")) {
+				const body = String(init?.body ?? "")
+				chatBodies.push(body)
+				return Promise.resolve(
+					Response.json({ error: { message: "unknown provider for model" } }, { status: 500 }),
+				)
+			}
+			return Promise.resolve(new Response("not found", { status: 404 }))
+		}) as typeof fetch
+		try {
+			await probeChannel(testChannel())
+			assertEquals(chatBodies, ["{}", '{"model":"talker"}', '{"model":"gpt-image-2"}'])
+		} finally {
+			globalThis.fetch = originalFetch
+		}
+	},
+})
+
+Deno.test({
+	name: "a chat endpoint that is genuinely absent is not revived by the retry",
+	permissions: { env: true, read: true },
+	fn: async () => {
+		const originalFetch = globalThis.fetch
+		// The counterpart, and the reason the retry is safe to add. A 404 is a
+		// statement about the route that naming a model cannot change, so an
+		// embeddings-only source must not be enrolled as a conversational one.
+		let chatProbes = 0
+		globalThis.fetch = ((input: string | URL | Request) => {
+			const url = String(input instanceof Request ? input.url : input)
+			if (url.includes("/models")) {
+				return Promise.resolve(Response.json({ data: [{ id: "embed-1" }] }))
+			}
+			if (url.includes("/chat/completions")) {
+				chatProbes++
+				return Promise.resolve(new Response("not found", { status: 404 }))
+			}
+			if (url.includes("/embeddings")) {
+				return Promise.resolve(
+					Response.json({ error: { message: "input is required", param: "input" } }, {
+						status: 400,
+					}),
+				)
+			}
+			return Promise.resolve(new Response("not found", { status: 404 }))
+		}) as typeof fetch
+		try {
+			const caps = await probeChannel(testChannel())
+			assertEquals(caps.openai?.endpoints.chat, false)
+			assertEquals(caps.openai?.endpoints.embeddings, true)
+			assertEquals(caps.openai?.reachable, true)
+			// `missing` is settled evidence, so the retry is not spent on it.
+			assertEquals(chatProbes, 1)
+		} finally {
+			globalThis.fetch = originalFetch
+		}
+	},
+})
+
+Deno.test({
 	name: "a non-ok error envelope without a faulted parameter is not proof of existence",
 	permissions: { env: true, read: true },
 	fn: async () => {

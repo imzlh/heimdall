@@ -2,6 +2,10 @@ import { assertEquals } from "@std/assert"
 
 interface AdminUiAdapters {
 	adaptChannel(channel: Record<string, unknown>): Record<string, unknown>
+	adaptHealth(
+		health: Record<string, unknown> | undefined,
+		cooldownMs?: number,
+	): Record<string, unknown>
 	adaptCheckinResult(response: Record<string, unknown>): { success: boolean; message: string }
 	formatBalanceInfo(balance: Record<string, unknown>): string
 	channelDataRequiresApiKey(channel: Record<string, unknown>): boolean
@@ -19,13 +23,14 @@ interface AdminUiAdapters {
 async function loadAdapters(): Promise<AdminUiAdapters> {
 	const source = await Deno.readTextFile(new URL("../../../ui/app.js", import.meta.url))
 	const load = new Function(`
-		const formatCooldownDuration = () => ""
+		const formatCooldownDuration = (value) => Number(value) === 0 ? "0" : ""
 		const mappingRowsToObject = (rows) => Object.fromEntries(
 			rows.filter((row) => row.source && row.target).map((row) => [row.source, row.target]),
 		)
 		${source}
 			return {
 				adaptChannel,
+				adaptHealth,
 				adaptCheckinResult,
 					formatBalanceInfo,
 					channelDataRequiresApiKey,
@@ -69,6 +74,51 @@ Deno.test("admin UI preserves masked channel keys and sends trimmed notes", asyn
 	assertEquals(cleared.cooldownMs, null)
 	assertEquals(cleared.pluginId, "")
 	assertEquals(cleared.pluginExtra, {})
+})
+
+Deno.test("admin UI preserves a zero cooldown and exposes the redemption action", async () => {
+	const { adaptChannel, adaptHealth, buildChannelBody } = await loadAdapters()
+	const channel = adaptChannel({
+		id: "zero-cooldown",
+		name: "Zero cooldown",
+		enabled: true,
+		priority: 1,
+		cooldownMs: 0,
+		compat: { openai: { baseUrl: "https://example.com", models: ["m"] } },
+	})
+	assertEquals(channel.cooldownDuration, "0")
+	assertEquals(buildChannelBody(channel, []).cooldownMs, 0)
+	assertEquals(
+		adaptHealth({
+			status: "cooldown",
+			consecutiveFailures: 8,
+			cooldownUntil: 123,
+		}, 0),
+		{
+			status: "available",
+			rawStatus: "cooldown",
+			statusLabel: "可用 · 无限重试",
+			cooldownUntil: 0,
+			lastCheckinAt: null,
+			rateLimit: undefined,
+		},
+	)
+	assertEquals(
+		adaptHealth({ status: "dead", consecutiveFailures: 2 }, 0),
+		{
+			status: "dead",
+			rawStatus: "dead",
+			statusLabel: "凭据异常 · 可赎回",
+			cooldownUntil: 0,
+			lastCheckinAt: null,
+			rateLimit: undefined,
+		},
+	)
+
+	const source = await Deno.readTextFile(new URL("../../../ui/index.html", import.meta.url))
+	assertEquals(source.includes("赎回冷却账号"), true)
+	assertEquals(source.includes("redeemChannel(ch.id)"), true)
+	assertEquals(source.match(/redeemChannel\(ch\.id\)/g)?.length, 3)
 })
 
 Deno.test("admin UI preserves hidden protocol transport configuration", async () => {
@@ -242,6 +292,67 @@ Deno.test("admin UI round-trips scheduler/runtime settings and can disable email
 	})
 	assertEquals(disabled.email, { enabled: false })
 	assertEquals(disabled.checkinSchedulerEnabled, false)
+})
+
+Deno.test("admin UI exposes and round-trips every optional chat tool switch", async () => {
+	const { flattenSettings, buildSettingsBody } = await loadAdapters()
+	const automatic = flattenSettings({
+		webSearchEffective: true,
+		webSearchAutomatic: true,
+		fetchUrlEnabled: true,
+		memoryEnabled: false,
+	})
+	assertEquals(automatic.webSearchEnabled, true)
+	assertEquals(automatic.webSearchAutomatic, true)
+	assertEquals(automatic.fetchUrlEnabled, true)
+	assertEquals(automatic.memoryEnabled, false)
+	// An untouched automatic search setting must stay absent; absent tells the
+	// server to enable it only when TAVILY_API_KEY is configured.
+	assertEquals(Object.hasOwn(buildSettingsBody(automatic), "webSearchEnabled"), false)
+
+	const enabled = buildSettingsBody({
+		...automatic,
+		webSearchEnabled: true,
+		webSearchAutomatic: false,
+		fetchUrlEnabled: false,
+		memoryEnabled: true,
+	})
+	assertEquals(enabled.webSearchEnabled, true)
+	assertEquals(enabled.fetchUrlEnabled, false)
+	assertEquals(enabled.memoryEnabled, true)
+
+	const html = await Deno.readTextFile(new URL("../../../ui/index.html", import.meta.url))
+	for (
+		const id of [
+			"settings-web-search-enabled",
+			"settings-fetch-url-enabled",
+			"settings-memory-enabled",
+		]
+	) {
+		assertEquals(html.includes(`id="${id}"`), true)
+	}
+})
+
+Deno.test("admin UI lists and manages durable memory with complete states", async () => {
+	const [html, js, css] = await Promise.all([
+		Deno.readTextFile(new URL("../../../ui/index.html", import.meta.url)),
+		Deno.readTextFile(new URL("../../../ui/app.js", import.meta.url)),
+		Deno.readTextFile(new URL("../../../ui/style.css", import.meta.url)),
+	])
+	assertEquals(html.includes('aria-labelledby="memory-list-title"'), true)
+	assertEquals(html.includes('x-for="note in memoryNotes"'), true)
+	assertEquals(html.includes("memoryLoading && memoryNotes.length === 0"), true)
+	assertEquals(html.includes("!hasLoadError('memory') && memoryNotes.length === 0"), true)
+	assertEquals(html.includes('@click="deleteMemory(note)"'), true)
+	assertEquals(html.includes('@click="clearMemory()"'), true)
+	assertEquals(js.includes('api("/memory")'), true)
+	assertEquals(js.includes("encodeURIComponent(note.id)"), true)
+	assertEquals(js.includes('method: "DELETE"'), true)
+	assertEquals(js.includes('setLoadError("memory"'), true)
+	assertEquals(js.includes("memoryTimestamp(note)"), true)
+	assertEquals(css.includes(".memory-list li"), true)
+	assertEquals(css.includes("@keyframes memory-loading"), true)
+	assertEquals(css.includes("@media (prefers-reduced-motion: reduce)"), true)
 })
 
 Deno.test("admin UI owns image generation while chat exposes only conversational models", async () => {

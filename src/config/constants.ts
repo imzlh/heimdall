@@ -79,6 +79,17 @@ export const MAX_UPSTREAM_ATTEMPTS = 3
 export const SAME_CHANNEL_5XX_RETRIES = 2
 /** Absolute ceiling on total attempts (safety valve against loops). */
 export const MAX_TOTAL_ATTEMPTS = 20
+/**
+ * Longest a rate-limited request will be held waiting for a `Retry-After`.
+ *
+ * Only ever paid when there is no other channel to try: with somewhere to fail
+ * over to, switching is strictly better than waiting. Alone, the choice is
+ * between waiting out a delay the provider itself named and returning a failure
+ * for a channel that is merely busy — but the client is blocked meanwhile, and
+ * a provider may name minutes. Past this the honest answer is the 429, with the
+ * delay in `Retry-After` for the caller to schedule.
+ */
+export const MAX_RATE_LIMIT_WAIT_MS = 10_000
 
 // ---------------------------------------------------------------------------
 // Timeouts

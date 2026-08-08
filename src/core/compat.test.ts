@@ -1,9 +1,10 @@
-import { assertEquals } from "@std/assert"
+import { assert, assertEquals } from "@std/assert"
 import type { Channel } from "../types/channel.ts"
 import type { ChannelCapabilities, ProbedProtocol } from "../types/capability.ts"
 import {
 	canServeModel,
 	effectiveModels,
+	explainRoute,
 	isEnumerable,
 	isProtocolReachable,
 	modelOutputModalitySupport,
@@ -244,6 +245,99 @@ Deno.test("resolveRoute rejects disabled channel", () => {
 		compat: { openai: { baseUrl: "https://o", models: ["m"] } },
 	})
 	assertEquals(resolveRoute(ch, "openai.chat", "m", undefined), null)
+})
+
+Deno.test("explainRoute names why a refusal happened, per protocol", () => {
+	// The refusal is all the client gets — nothing upstream is contacted, so there
+	// is no provider error to relay in its place. Each of these sends the reader
+	// somewhere different, and a single "no available upstream" sends them nowhere.
+	const openaiOnly = { openai: { baseUrl: "https://o", models: ["m"] } }
+
+	// The grok shape: reachable, serves the model, but no endpoint can carry chat.
+	// Every earlier check passes and the request is still refused, which is exactly
+	// the case that used to report nothing at all. The unconfigured Anthropic
+	// sibling is dropped — it is the normal shape of a single-protocol channel, not
+	// a finding, and a diagnostic with a line to skip in it stops being read.
+	assertEquals(
+		explainRoute(
+			channel({ compat: openaiOnly }),
+			"openai.chat",
+			"m",
+			caps({ openai: probed({ endpoints: { models: true, images: true } }) }),
+		).rejections,
+		[{ protocol: "openai", reason: "no_endpoint" }],
+	)
+
+	assertEquals(
+		explainRoute(
+			channel({ compat: openaiOnly }),
+			"openai.chat",
+			"m",
+			caps({ openai: probed({ reachable: false, endpoints: { chat: true } }) }),
+		).rejections,
+		[{ protocol: "openai", reason: "unreachable" }],
+	)
+
+	assertEquals(
+		explainRoute(
+			channel({ compat: openaiOnly }),
+			"openai.chat",
+			"other-model",
+			caps({ openai: probed({ endpoints: { chat: true } }) }),
+		).rejections,
+		[{ protocol: "openai", reason: "model_not_served" }],
+	)
+
+	// Kept when it is the whole story: with nothing configured for either protocol,
+	// the absent configuration really is the answer.
+	assertEquals(
+		explainRoute(channel({ compat: {} }), "openai.chat", "m", undefined).rejections,
+		[
+			{ protocol: "openai", reason: "unconfigured" },
+			{ protocol: "anthropic", reason: "unconfigured" },
+		],
+	)
+
+	// Disabled is a property of the channel, so it is reported for both protocols
+	// rather than shadowed by whatever each one would have objected to.
+	assertEquals(
+		explainRoute(
+			channel({ enabled: false, compat: openaiOnly }),
+			"openai.chat",
+			"m",
+			undefined,
+		).rejections,
+		[
+			{ protocol: "openai", reason: "disabled" },
+			{ protocol: "anthropic", reason: "disabled" },
+		],
+	)
+})
+
+Deno.test("explainRoute and resolveRoute cannot disagree", () => {
+	// `resolveRoute` is implemented through `explainRoute`, and this pins that. A
+	// diagnostic that contradicts the routing it describes is worse than none: it
+	// sends the reader after a problem that is not there.
+	const ch = channel({ compat: { openai: { baseUrl: "https://o", models: ["m"] } } })
+	const live = caps({ openai: probed({ endpoints: { chat: true } }) })
+
+	const ok = explainRoute(ch, "openai.chat", "m", live)
+	assertEquals(ok.route?.channel.id, "c1")
+	assertEquals(ok.rejections, undefined)
+	assertEquals(resolveRoute(ch, "openai.chat", "m", live)?.channel.id, "c1")
+
+	// `models: true` alone is not enough: no inference key is present, so the
+	// optimistic defaults still apply and the route resolves. It takes an explicit
+	// inference verdict to refuse — which is the grok shape.
+	const noChat = caps({
+		openai: probed({ endpoints: { models: true, chat: false, images: true } }),
+	})
+	const refused = explainRoute(ch, "openai.chat", "m", noChat)
+	assert(refused.route === null)
+	assertEquals(resolveRoute(ch, "openai.chat", "m", noChat), null)
+	// A refusal always says something. Silence here is what produced the 503 with
+	// nothing tried and nothing excluded.
+	assertEquals(refused.rejections.length > 0, true)
 })
 
 // --- shared reachability / endpoint predicates ------------------------------

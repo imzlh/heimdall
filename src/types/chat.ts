@@ -64,6 +64,19 @@ export interface ChatImageGenerationPart {
 	editing?: boolean
 }
 
+/** Durable, user-visible progress for a non-interrupting server tool call. */
+export interface ChatToolActivityPart {
+	type: "tool_activity"
+	callId: string
+	/** Stable server tool name; the UI maps it to a localized label and icon. */
+	name: "web_search" | "fetch_url" | "remember" | "forget" | "current_time"
+	status: "running" | "success" | "error"
+	/** A bounded, safe-to-display description such as a query, URL, or note. */
+	detail?: string
+	/** Present only for a failed call; never contains credentials or raw response bodies. */
+	message?: string
+}
+
 export interface ChatAskUserOption {
 	label: string
 	description: string
@@ -125,6 +138,7 @@ export type ChatContentPart =
 	| ChatAssetPart
 	| ChatErrorPart
 	| ChatImageGenerationPart
+	| ChatToolActivityPart
 	| ChatAskUserPart
 
 export interface ChatConversation {
@@ -160,6 +174,18 @@ export interface ChatMessage {
 	status: "complete" | "streaming" | "error"
 	model?: string
 	metadata?: Record<string, unknown>
+	/**
+	 * The message this one replies to, or null when it opens the conversation.
+	 *
+	 * A conversation is a tree: editing a message or regenerating an answer adds a
+	 * sibling under the same parent rather than replacing anything, and the reader
+	 * pages between them. Only one path through the tree is returned at a time.
+	 */
+	parentId?: string | null
+	/** 1-based position of this message among its siblings, for the `< 1/3 >` control. */
+	branchIndex?: number
+	/** How many variants share this message's parent. 1 means there is nothing to page. */
+	branchCount?: number
 	createdAt: number
 	updatedAt: number
 }
@@ -194,6 +220,25 @@ export type ChatWsClientEvent =
 		mode?: "text" | "image"
 		imageModel?: string
 		askResponse?: { requestId: string; answers: ChatAskUserAnswer[] }
+		/**
+		 * Rewrite this user message instead of appending a new one. The turn is
+		 * stored as its sibling, so the wording it replaces stays available behind
+		 * the branch control rather than being overwritten or copied into a
+		 * separate conversation.
+		 */
+		editMessageId?: string
+	}
+	| {
+		/**
+		 * Answer a question again. A new empty assistant sibling is created beside
+		 * `messageId` and streamed into, leaving the previous answer in place.
+		 */
+		type: "regenerate"
+		conversationId: string
+		messageId: string
+		model: string
+		systemPrompt?: string
+		reasoningEffort?: "low" | "medium" | "high"
 	}
 	| { type: "stop"; runId?: string; conversationId?: string }
 

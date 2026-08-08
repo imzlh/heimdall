@@ -19,13 +19,36 @@ function adaptChannel(ch) {
 		anthropicTransport: storedAnthropic?.transport,
 		modelMap: ch.modelMap ?? {},
 		pluginExtra: ch.pluginExtra ?? {},
-		cooldownDuration: ch.cooldownMs ? formatCooldownDuration(ch.cooldownMs) : "",
+		cooldownDuration: formatCooldownDuration(ch.cooldownMs),
 	}
 }
-function adaptHealth(h) {
+function adaptHealth(h, cooldownMs) {
 	// The backend tracks tokens per day and per model, but NOT per channel, so
 	// per-channel usage is deliberately left undefined ("no data") rather than a
 	// misleading hard 0. See src/store/stats.ts / src/types/stats.ts.
+	if (cooldownMs === 0) {
+		// Zero removes transient backoff (429/5xx/network), but a fresh `dead`
+		// verdict is reserved for repeated 401/403 credential failures. Keep that
+		// visible and redeemable instead of presenting a known-bad key as healthy.
+		if (h?.status === "dead") {
+			return {
+				status: "dead",
+				rawStatus: "dead",
+				statusLabel: "凭据异常 · 可赎回",
+				cooldownUntil: 0,
+				lastCheckinAt: h.lastCheckinAt ?? null,
+				rateLimit: h.rateLimit,
+			}
+		}
+		return {
+			status: "available",
+			rawStatus: h?.status ?? "available",
+			statusLabel: "可用 · 无限重试",
+			cooldownUntil: 0,
+			lastCheckinAt: h?.lastCheckinAt ?? null,
+			rateLimit: h?.rateLimit,
+		}
+	}
 	if (!h) return { status: "available", statusLabel: "可用", cooldownUntil: 0 }
 	const labels = { available: "可用", cooldown: "冷却中", dead: "死源", uncertain: "不确定" }
 	return {
@@ -57,7 +80,7 @@ function adaptStats(data, range, channels, channelStates) {
 			},
 		},
 		history: series.map((s) => ({
-			hour: (s.date ?? "") + " 00:00",
+			date: s.date ?? "",
 			inputTokens: s.counters?.promptTokens ?? 0,
 			outputTokens: s.counters?.completionTokens ?? 0,
 		})),
@@ -124,6 +147,16 @@ function flattenSettings(s) {
 		proxyApiKey: s.proxyApiKey ?? "",
 		imageGenerationModel: s.imageGenerationModel ?? "",
 		imageGenerationEnabled: s.imageGenerationEnabled !== false,
+		// Search is the only tri-state tool setting on the server. Its effective
+		// value may come from TAVILY_API_KEY while the persisted switch is absent.
+		webSearchEnabled: typeof s.webSearchEnabled === "boolean"
+			? s.webSearchEnabled
+			: s.webSearchEffective === true,
+		webSearchAutomatic: typeof s.webSearchAutomatic === "boolean"
+			? s.webSearchAutomatic
+			: s.webSearchEnabled === undefined,
+		fetchUrlEnabled: s.fetchUrlEnabled !== false,
+		memoryEnabled: s.memoryEnabled === true,
 		smtpHost: s.email?.host ? `${s.email.host}:${s.email.port ?? 587}` : "",
 		smtpUser: s.email?.user ?? "",
 		smtpPass: s.email?.pass ?? "",
@@ -140,9 +173,11 @@ function buildSettingsBody(settings) {
 	const cron = String(settings.checkinCron ?? "").trim(),
 		cronMatch = /^0\s+([01]?\d|2[0-3])\s+\*\s+\*\s+\*$/.exec(cron)
 	if (cron && !cronMatch) throw new Error("签到 Cron 仅支持每天整点格式，例如 0 8 * * *")
-	return {
+	const body = {
 		imageGenerationModel: String(settings.imageGenerationModel ?? "").trim(),
 		imageGenerationEnabled: settings.imageGenerationEnabled !== false,
+		fetchUrlEnabled: settings.fetchUrlEnabled !== false,
+		memoryEnabled: settings.memoryEnabled === true,
 		email: host && settings.smtpUser
 			? {
 				enabled: true,
@@ -160,6 +195,13 @@ function buildSettingsBody(settings) {
 		rateLimitPerMin: Number(settings.proxyRateLimit),
 		logMaxMb: Number(settings.logMaxMb),
 	}
+	// Preserve the backend's automatic search policy until the operator actually
+	// changes this control. JSON omission is meaningful here: with a Tavily key,
+	// an unset value enables search; without one, it remains disabled.
+	if (!settings.webSearchAutomatic && typeof settings.webSearchEnabled === "boolean") {
+		body.webSearchEnabled = settings.webSearchEnabled
+	}
+	return body
 }
 function buildChannelBody(data, mappingRows) {
 	const type = data.type ?? "openai"
@@ -305,6 +347,9 @@ function app() {
 		logs: [],
 		recentRequests: [],
 		settings: {},
+		memoryNotes: [],
+		memoryCount: 0,
+		memoryLimit: 0,
 		freshProxyKey: "",
 		saveMsg: "",
 		checkinLoading: {},
@@ -320,6 +365,9 @@ function app() {
 		channelSortDir: "asc",
 		refreshingStats: false,
 		settingsSaving: false,
+		memoryLoading: false,
+		memoryClearing: false,
+		memoryActionLoading: {},
 		proxyKeyRegenerating: false,
 		proxyKeyRevealing: false,
 		proxyKeyWasRegenerated: false,
@@ -347,7 +395,7 @@ function app() {
 
 		// Monotonic request generations: a response whose generation is stale is
 		// discarded, so a slow earlier reply cannot overwrite fresher data.
-		_gen: { channels: 0, stats: 0, logs: 0, recent: 0 },
+		_gen: { channels: 0, stats: 0, logs: 0, recent: 0, memory: 0 },
 		_toastTimer: 0,
 		_toastLast: { msg: "", at: 0 },
 		_statsTimer: 0,
@@ -405,6 +453,7 @@ function app() {
 			const failures = await runIndependentLoads([
 				{ label: "渠道", run: () => this.loadChannels() },
 				{ label: "设置", run: () => this.loadSettings() },
+				{ label: "长期记忆", run: () => this.loadMemory() },
 				{ label: "插件", run: () => this.loadPlugins() },
 				{ label: "最近请求", run: () => this.loadRecentRequests(false) },
 			])
@@ -570,7 +619,7 @@ function app() {
 				return
 			}
 			if (this.page === "settings") {
-				await this.loadSettings().catch((e) => this.reportError(e, "加载设置"))
+				await Promise.allSettled([this.loadSettings(), this.loadMemory()])
 				return
 			}
 			await this.refreshStats()
@@ -594,6 +643,7 @@ function app() {
 			if (key === "settings") {
 				return this.loadSettings().catch((e) => this.reportError(e, "加载设置"))
 			}
+			if (key === "memory") return this.loadMemory().catch(swallow)
 			return Promise.resolve(this.refreshCurrentPage()).catch(swallow)
 		},
 
@@ -685,7 +735,7 @@ function app() {
 				this.channels = raw.map(adaptChannel)
 				const states = {}
 				for (const ch of raw) {
-					const state = adaptHealth(ch.health)
+					const state = adaptHealth(ch.health, ch.cooldownMs)
 					state.lastCheckinAt = ch.lastCheckinAt ?? state.lastCheckinAt
 					states[ch.id] = state
 				}
@@ -717,7 +767,7 @@ function app() {
 				const ch = data.channel ?? data
 				const adapted = adaptChannel(ch)
 				this.channels = this.channels.map((c) => c.id === id ? adapted : c)
-				const state = adaptHealth(ch.health)
+				const state = adaptHealth(ch.health, ch.cooldownMs)
 				state.lastCheckinAt = ch.lastCheckinAt ?? state.lastCheckinAt
 				this.channelStates = { ...this.channelStates, [id]: state }
 			} catch { /* ignore */ }
@@ -726,6 +776,66 @@ function app() {
 		async loadSettings() {
 			const _sd = await api("/settings")
 			this.settings = flattenSettings(_sd.settings ?? _sd)
+		},
+
+		async loadMemory() {
+			const gen = ++this._gen.memory
+			this.memoryLoading = true
+			try {
+				const data = await api("/memory")
+				if (gen !== this._gen.memory) return
+				this.memoryNotes = Array.isArray(data.notes) ? data.notes : []
+				this.memoryCount = Number.isFinite(data.count) ? data.count : this.memoryNotes.length
+				this.memoryLimit = Number.isFinite(data.limit) ? data.limit : 0
+				this.clearLoadError("memory")
+				this.$nextTick(() => globalThis.lucide?.createIcons())
+			} catch (e) {
+				if (gen !== this._gen.memory) return
+				this.setLoadError("memory", e, "加载长期记忆")
+				this.reportError(e, "加载长期记忆")
+				throw e
+			} finally {
+				if (gen === this._gen.memory) this.memoryLoading = false
+			}
+		},
+
+		async deleteMemory(note) {
+			if (!note?.id || this.memoryActionLoading[note.id] || this.memoryClearing) return
+			if (!confirm(`确认删除这条长期记忆？\n\n${note.content}`)) return
+			this.memoryActionLoading = { ...this.memoryActionLoading, [note.id]: true }
+			try {
+				await api(`/memory/${encodeURIComponent(note.id)}`, { method: "DELETE" })
+				this.memoryNotes = this.memoryNotes.filter((item) => item.id !== note.id)
+				this.memoryCount = this.memoryNotes.length
+				this.showToast("长期记忆已删除", "ok")
+			} catch (e) {
+				this.reportError(e, "删除长期记忆")
+			} finally {
+				this.memoryActionLoading = { ...this.memoryActionLoading, [note.id]: false }
+			}
+		},
+
+		async clearMemory() {
+			if (this.memoryClearing || this.memoryLoading || this.memoryNotes.length === 0) return
+			if (!confirm(`确认清空全部 ${this.memoryNotes.length} 条长期记忆？此操作不可撤销。`)) return
+			this.memoryClearing = true
+			try {
+				const result = await api("/memory", { method: "DELETE" })
+				this.memoryNotes = []
+				this.memoryCount = 0
+				this.showToast(`已清空 ${result.deleted ?? 0} 条长期记忆`, "ok")
+			} catch (e) {
+				this.reportError(e, "清空长期记忆")
+			} finally {
+				this.memoryClearing = false
+			}
+		},
+
+		memoryTimestamp(note) {
+			const value = window.toFiniteNumber(note?.createdAt)
+			if (value === null) return ""
+			const date = new Date(value)
+			return Number.isNaN(date.getTime()) ? "" : date.toISOString()
 		},
 		async loadPlugins() {
 			const _pd = await api("/plugins")
@@ -737,7 +847,7 @@ function app() {
 			try {
 				const [_st, _rg] = await Promise.all([
 					api("/stats"),
-					api("/stats/range?days=1").catch(() => ({ series: [] })),
+					api("/stats/range?days=7").catch(() => ({ series: [] })),
 				])
 				if (gen !== this._gen.stats) return
 				this.stats = adaptStats(_st, _rg, this.channels, this.channelStates)
@@ -766,7 +876,7 @@ function app() {
 			try {
 				const [_st, _rg, _rq] = await Promise.all([
 					api("/stats"),
-					api("/stats/range?days=1").catch(() => ({ series: [] })),
+					api("/stats/range?days=7").catch(() => ({ series: [] })),
 					api("/logs/requests?limit=12").catch(() => ({})),
 				])
 				// Discard a response that a newer refresh has already superseded.
@@ -1522,39 +1632,20 @@ function app() {
 			}
 		},
 
-		async resetCooldown(id) {
-			if (this.channelActionLoading[id]) return
-			this.channelActionLoading = { ...this.channelActionLoading, [id]: true }
-			try {
-				const _r = await api(`/channels/${id}/probe`, { method: "POST" })
-				const _ch = _r.channel ?? _r
-				const _st = _ch.health ? adaptHealth(_ch.health) : null
-				if (_st) this.channelStates = { ...this.channelStates, [id]: _st }
-				this.showToast(
-					_st ? `探测完成 · 当前${_st.statusLabel}` : "探测完成",
-					_st && _st.status !== "available" ? "info" : "ok",
-				)
-			} catch (e) {
-				this.reportError(e, "探测渠道")
-			} finally {
-				this.channelActionLoading = { ...this.channelActionLoading, [id]: false }
-			}
-		},
-
 		async redeemChannel(id) {
 			if (this.channelActionLoading[id]) return
 			this.channelActionLoading = { ...this.channelActionLoading, [id]: true }
 			try {
-				const _r = await api(`/channels/${id}/probe`, { method: "POST" })
+				const _r = await api(`/channels/${id}/redeem`, { method: "POST" })
 				const _ch = _r.channel ?? _r
-				const _st = _ch.health ? adaptHealth(_ch.health) : {}
-				if (_ch.health) this.channelStates = { ...this.channelStates, [id]: _st }
+				const _st = _ch.health ? adaptHealth(_ch.health, _ch.cooldownMs) : null
+				if (_st) this.channelStates = { ...this.channelStates, [id]: _st }
 				this.showToast(
-					_st.statusLabel ? `探测完成 · 当前${_st.statusLabel}` : "探测完成",
-					_st.status === "available" ? "ok" : "info",
+					_st ? `赎回完成 · 当前${_st.statusLabel}` : "赎回完成",
+					_st && _st.status !== "available" ? "info" : "ok",
 				)
 			} catch (e) {
-				this.reportError(e, "探测渠道")
+				this.reportError(e, "赎回冷却账号")
 			} finally {
 				this.channelActionLoading = { ...this.channelActionLoading, [id]: false }
 			}
@@ -1939,11 +2030,13 @@ function app() {
 			}
 			if (history.length === 0) return
 
-			const labels = history.map((item) => this.shortHour(item.hour))
+			const labels = history.map((item) => this.shortDate(item.date))
 			const commonDataset = {
 				tension: 0.36,
 				cubicInterpolationMode: "monotone",
-				pointRadius: 0,
+				// Points keep sparse and single-day series legible. With radius 0, one
+				// bucket has neither a segment nor a marker and the chart looks empty.
+				pointRadius: history.length === 1 ? 4 : 2,
 				pointHoverRadius: 4,
 				pointHitRadius: 18,
 				borderWidth: 2.5,
@@ -2103,8 +2196,8 @@ function app() {
 		rankedModels() {
 			const models = Array.isArray(this.stats?.models) ? this.stats.models : []
 			return [...models].sort((a, b) =>
-				this.modelTotalTokens(b) - this.modelTotalTokens(a) ||
 				(b?.requestCount ?? 0) - (a?.requestCount ?? 0) ||
+				this.modelTotalTokens(b) - this.modelTotalTokens(a) ||
 				(b?.outputTokens ?? 0) - (a?.outputTokens ?? 0) ||
 				String(a?.model ?? "").localeCompare(String(b?.model ?? ""))
 			)

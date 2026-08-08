@@ -5,7 +5,7 @@ import {
 	assertRejects,
 	assertStringIncludes,
 } from "@std/assert"
-import type { ChatContentPart, ChatServerEvent } from "../types/chat.ts"
+import type { ChatContentPart, ChatMessage, ChatServerEvent } from "../types/chat.ts"
 import type { ForwardHooks } from "../proxy/forward.ts"
 import type { InboundRequest } from "../proxy/request.ts"
 import type { Usage } from "../types/stats.ts"
@@ -16,6 +16,7 @@ import {
 	downloadGeneratedImageUrlForTesting,
 	isSafeGeneratedImageUrl,
 	MAX_TOOL_GENERATED_IMAGES_FOR_TESTING,
+	stripReplayedReasoningMarkerForTesting,
 } from "./orchestrator.ts"
 import { UNTRUSTED_FENCE_FOR_TESTING } from "./tools/untrusted.ts"
 import { setKvForTesting } from "../store/kv.ts"
@@ -588,6 +589,94 @@ Deno.test({
 				assertExists(errorPart, `${label}: expected a persisted error part`)
 				assertEquals(errorPart.message.includes("{"), false, label)
 			}
+		} finally {
+			await cleanupStore(dir, kv)
+		}
+	},
+})
+
+Deno.test({
+	name: "regenerate reaches the store through send(), which forwards every field #run reads",
+	permissions: { env: true, ffi: true, read: true, write: true },
+	fn: async () => {
+		const { getChatConversationDetail } = await import("../store/chat.ts")
+		const { dir, kv } = await freshStore()
+		try {
+			// `send()` rebuilds its input field by field as an allowlist, so a field
+			// added to #run but not to that list is dropped silently rather than
+			// failing loudly. Regenerate carries no text by design, so dropping
+			// `regenerateMessageId` left #run with nothing at all and it rejected the
+			// run as "message is empty" — the bug this test exists to catch. Going
+			// through `send()` rather than #run is the entire point: calling #run
+			// directly cannot see the allowlist.
+			const answers = ["first answer", "second answer"]
+			let round = 0
+			const orchestrator = untitledOrchestrator(() =>
+				Promise.resolve(
+					jsonResponse({ choices: [{ message: { content: answers[round++] ?? "extra" } }] }),
+				)
+			)
+			await orchestrator.send({ model: "m", text: "只有一条消息" }, () => {})
+			const opened = getChatConversationDetail("")
+			assertEquals(opened, null, "no conversation may be reached by an empty id")
+
+			const first = (await import("../store/chat.ts")).listChatConversations()[0]
+			assertExists(first)
+			const before = getChatConversationDetail(first.id)
+			assertEquals(before?.messages.map((m) => m.role), ["user", "assistant"])
+			const assistantId = before?.messages[1].id
+			assertExists(assistantId)
+
+			// Retrying the very first exchange, which is the case that was reported:
+			// there is no earlier turn to fall back on, so a dropped field cannot be
+			// masked by any other content.
+			const events: ChatServerEvent[] = []
+			await orchestrator.send(
+				{ conversationId: first.id, model: "m", regenerateMessageId: assistantId },
+				(event) => {
+					events.push(event)
+				},
+			)
+			const failure = events.find((e) => e.type === "error") as { message: string } | undefined
+			assertEquals(failure, undefined, `regenerate must not fail: ${failure?.message ?? ""}`)
+
+			// Every frame that carries a whole message must carry its branch position
+			// too. The client merges these over the copy it already holds, so a message
+			// emitted without the fields overwrites good metadata with `undefined` and
+			// the `< 1/3 >` control stops rendering even though the branch exists.
+			for (const event of events) {
+				const carried = event.type === "message" || event.type === "done"
+					? event.message
+					: undefined
+				if (!carried || carried.role !== "assistant") continue
+				assertEquals(
+					carried.branchCount,
+					2,
+					`${event.type} frame must carry branchCount`,
+				)
+				assertEquals(carried.branchIndex, 2, `${event.type} frame must carry branchIndex`)
+			}
+			// The re-announced conversation describes the new path, so the superseded
+			// answer leaves the transcript at once instead of sitting beside it.
+			const announced = events.filter((e) => e.type === "conversation")
+			assert(announced.length >= 2, "a branching turn must re-announce the conversation")
+			const finalPath = (announced.at(-1) as { conversation: { messages: ChatMessage[] } })
+				.conversation.messages
+			assertEquals(finalPath.length, 2)
+			assertEquals(finalPath.at(-1)?.branchCount, 2)
+
+			// One user turn, two assistant variants, and the newest is the visible one.
+			const after = getChatConversationDetail(first.id)
+			assertEquals(after?.messages.map((m) => m.role), ["user", "assistant"])
+			assertEquals(after?.messages[0].content, before?.messages[0].content)
+			const visible = after?.messages[1]
+			assertEquals(visible?.branchIndex, 2)
+			assertEquals(visible?.branchCount, 2)
+			assert(visible?.id !== assistantId, "the visible answer must be the new sibling")
+			// The superseded answer is off the path but still on disk, which is what
+			// makes the `< 1/3 >` control able to page back to it.
+			const { getChatMessage } = await import("../store/chat.ts")
+			assertExists(getChatMessage(assistantId))
 		} finally {
 			await cleanupStore(dir, kv)
 		}
@@ -2063,6 +2152,125 @@ Deno.test({
 			const stored = (detail!.messages[1].content[0] as { text: string }).text
 			assertEquals(stored.includes(expected + expected), false)
 			assertEquals(stored, expected)
+		} finally {
+			await cleanupStore(dir, kv)
+		}
+	},
+})
+
+/**
+ * An empty round is the failure this covers, and it has two very different
+ * shapes depending on whether the reader has already been given something.
+ *
+ * Both reach a reader as a reply that simply stops — after a tool ran, as a
+ * spinner that resolves into silence — which is why they were invisible: the run
+ * completed "successfully" with an empty assistant row and nothing logged.
+ */
+Deno.test({
+	name: "an empty first round is retried once and then fails the run",
+	permissions: { env: true, ffi: true, read: true, write: true },
+	fn: async () => {
+		const { dir, kv } = await freshStore()
+		try {
+			let calls = 0
+			const orchestrator = untitledOrchestrator(() => {
+				calls++
+				// 200 with a well-formed but contentless stream: no delta, no tool call.
+				return Promise.resolve(sseFrames([{ choices: [{ finish_reason: "stop" }] }]))
+			})
+			const events: ChatServerEvent[] = []
+			await orchestrator.send({ model: "m", text: "hi" }, (e) => {
+				events.push(e)
+			})
+			// Retried once — an empty stream is usually a relay closing early — then
+			// reported. Nothing was ever delivered, so there is no partial answer that
+			// failing would discard, and silence is indistinguishable from a fault.
+			assertEquals(calls, 2)
+			const error = eventsOfType(events, "error")[0]
+			assertExists(error)
+			assert(
+				error.message.includes("模型没有输出任何内容"),
+				`expected an empty-completion failure, got: ${error.message}`,
+			)
+		} finally {
+			await cleanupStore(dir, kv)
+		}
+	},
+})
+
+Deno.test({
+	name: "a finish_reason of length explains an empty completion rather than reporting silence",
+	permissions: { env: true, ffi: true, read: true, write: true },
+	fn: async () => {
+		const { dir, kv } = await freshStore()
+		try {
+			const orchestrator = untitledOrchestrator(() =>
+				// The exact shape a reasoning model produces when it spends its whole
+				// budget thinking: the same case already documented for title generation,
+				// which is where this was first measured against a live upstream.
+				Promise.resolve(sseFrames([{ choices: [{ finish_reason: "length" }] }]))
+			)
+			const events: ChatServerEvent[] = []
+			await orchestrator.send({ model: "m", text: "hi" }, (e) => {
+				events.push(e)
+			})
+			const error = eventsOfType(events, "error")[0]
+			assertExists(error)
+			// The cause is named, because it changes what the reader should do: a spent
+			// budget is worth retrying with a shorter question, unlike a plain stop.
+			assert(
+				error.message.includes("finish_reason: length"),
+				`expected the stop reason in the message, got: ${error.message}`,
+			)
+		} finally {
+			await cleanupStore(dir, kv)
+		}
+	},
+})
+
+Deno.test({
+	name: "an empty round after a tool ran keeps the text the reader already has",
+	permissions: { env: true, ffi: true, read: true, write: true },
+	fn: async () => {
+		const { dir, kv } = await freshStore()
+		try {
+			const { getChatConversationDetail } = await import("../store/chat.ts")
+			let calls = 0
+			const orchestrator = untitledOrchestrator((inbound) => {
+				calls++
+				bodyJson(inbound)
+				// Round 1 writes prose and asks for the time; rounds 2 and 3 answer with
+				// nothing, which is the reported bug: the tool resolves and the reply ends.
+				if (calls === 1) {
+					return Promise.resolve(sseFrames([
+						textFrame("查一下时间："),
+						...namedToolCallFrames("current_time", {}, "call_t1"),
+					]))
+				}
+				return Promise.resolve(sseFrames([{ choices: [{ finish_reason: "stop" }] }]))
+			})
+			const events: ChatServerEvent[] = []
+			// No throw: unlike the first-round case, discarding a delivered answer over
+			// a silent continuation would be a worse outcome than ending the run.
+			await orchestrator.send({ model: "m", text: "现在几点" }, (e) => {
+				events.push(e)
+			})
+			// The empty round plus its one retry, on top of the tool round: three
+			// upstream calls, since this orchestrator writes no title.
+			assertEquals(calls, 3)
+			const conv = eventsOfType(events, "conversation")[0]?.conversation
+			assertExists(conv)
+			const detail = getChatConversationDetail(conv.id)
+			const parts: ChatContentPart[] = detail?.messages[1].content ?? []
+			const text = parts.filter((part) => part.type === "text")
+				.map((part) => (part as { text: string }).text).join("")
+			assertEquals(text, "查一下时间：")
+			// The tool activity stays too: it ran, and its result is part of the record
+			// even though the model never commented on it.
+			assert(
+				parts.some((part) => part.type === "tool_activity"),
+				"the completed tool must remain in the stored reply",
+			)
 		} finally {
 			await cleanupStore(dir, kv)
 		}
@@ -5276,6 +5484,109 @@ Deno.test({
 })
 
 Deno.test({
+	name: "an inline <think> block is routed to reasoning, not the answer text",
+	permissions: { env: true, ffi: true, read: true, write: true },
+	fn: async () => {
+		const { dir, kv } = await freshStore()
+		try {
+			const events: ChatServerEvent[] = []
+			// What DeepSeek-R1/Qwen-style models emit through a relay that does not
+			// map their deliberation to `reasoning_content`: the block is inlined in
+			// `content`, split across frames like any other token run.
+			const orchestrator = untitledOrchestrator(() =>
+				Promise.resolve(sseFrames([
+					textFrame("<thi"),
+					textFrame("nk>先算 6×7"),
+					textFrame("</think>"),
+					textFrame("\n\n答案是 42。"),
+				]))
+			)
+			await orchestrator.send({ model: "m", text: "6 乘 7 等于几" }, (event) => {
+				events.push(event)
+			})
+
+			assertEquals(eventsOfType(events, "error").length, 0)
+			const done = eventsOfType(events, "done")[0]
+			assertExists(done)
+			assertEquals(done.message.status, "complete")
+			assertEquals(done.message.content, [
+				{ type: "reasoning", text: "先算 6×7" },
+				{ type: "text", text: "答案是 42。" },
+			])
+			// The reader must never have seen the tags or the deliberation in the
+			// answer stream, which is the visible half of the bug.
+			const streamed = eventsOfType(events, "delta").map((event) => event.text).join("")
+			assertEquals(streamed, "答案是 42。")
+			const thought = eventsOfType(events, "reasoning_delta").map((event) => event.text).join("")
+			assertEquals(thought, "先算 6×7")
+		} finally {
+			await cleanupStore(dir, kv)
+		}
+	},
+})
+
+Deno.test({
+	name: "a <think> tag mid-answer stays in the text",
+	permissions: { env: true, ffi: true, read: true, write: true },
+	fn: async () => {
+		const { dir, kv } = await freshStore()
+		try {
+			const events: ChatServerEvent[] = []
+			// The model is describing the convention, not using it. Hiding this would
+			// delete the paragraph the reader asked for.
+			const answer = "推理模型会输出 <think>思考</think> 这样的标签。"
+			const orchestrator = untitledOrchestrator(() =>
+				Promise.resolve(sseFrames([textFrame(answer)]))
+			)
+			await orchestrator.send({ model: "m", text: "什么是 think 标签" }, (event) => {
+				events.push(event)
+			})
+
+			const done = eventsOfType(events, "done")[0]
+			assertExists(done)
+			assertEquals(done.message.content, [{ type: "text", text: answer }])
+		} finally {
+			await cleanupStore(dir, kv)
+		}
+	},
+})
+
+Deno.test({
+	name: "an inline <think> block is split in a non-streamed body too",
+	permissions: { env: true, ffi: true, read: true, write: true },
+	fn: async () => {
+		const { dir, kv } = await freshStore()
+		try {
+			const events: ChatServerEvent[] = []
+			// A provider may answer `stream: true` with one JSON body; the reader
+			// should not get deliberation in the answer because of that choice.
+			const orchestrator = untitledOrchestrator(() =>
+				Promise.resolve(
+					new Response(
+						JSON.stringify({
+							choices: [{ message: { content: "<think>想一下</think>答案是 42。" } }],
+						}),
+						{ headers: { "content-type": "application/json" } },
+					),
+				)
+			)
+			await orchestrator.send({ model: "m", text: "问题" }, (event) => {
+				events.push(event)
+			})
+
+			const done = eventsOfType(events, "done")[0]
+			assertExists(done)
+			assertEquals(done.message.content, [
+				{ type: "reasoning", text: "想一下" },
+				{ type: "text", text: "答案是 42。" },
+			])
+		} finally {
+			await cleanupStore(dir, kv)
+		}
+	},
+})
+
+Deno.test({
 	name: "restated prose is still deduplicated when the round also emitted reasoning",
 	permissions: { env: true, ffi: true, read: true, write: true },
 	fn: async () => {
@@ -5586,6 +5897,111 @@ Deno.test({
 			await cleanupStore(dir, kv)
 		}
 	},
+})
+
+// The other half of the case above. Replaying reasoning is right when it IS the
+// answer and wrong otherwise, and getting that wrong cost twice: 44-47% of the
+// character budget went to the model's own past thinking, and deepseek-v4-flash
+// learnt `[你的思考：…]` from seeing it every turn and began writing it as prose.
+Deno.test({
+	name: "a turn that wrote prose does not replay its reasoning into the next request",
+	permissions: { env: true, ffi: true, read: true, write: true },
+	fn: async () => {
+		const { dir, kv } = await freshStore()
+		try {
+			let second: Record<string, unknown> | undefined
+			let round = 0
+			const orchestrator = untitledOrchestrator((inbound) => {
+				round++
+				if (round === 1) {
+					// Both parts present: the model deliberated AND answered.
+					return Promise.resolve(sseFrames([
+						{ choices: [{ delta: { reasoning_content: "让我想想这道题该怎么解。" } }] },
+						{ choices: [{ delta: { content: "答案是 42。" } }] },
+					]))
+				}
+				second = bodyJson(inbound)
+				return Promise.resolve(sseResponse(["好的。"]))
+			})
+
+			let conversationId = ""
+			await orchestrator.send({ model: "m", text: "第一个问题" }, (event) => {
+				if (event.type === "conversation") conversationId = event.conversation.id
+			})
+			await orchestrator.send({ conversationId, model: "m", text: "第二个问题" }, () => {})
+
+			assertExists(second)
+			const messages = second.messages as Array<{ role: string; content: unknown }>
+			const assistants = messages.filter((message) => message.role === "assistant")
+			assertEquals(assistants.length, 1)
+			const rendered = typeof assistants[0].content === "string"
+				? assistants[0].content
+				: JSON.stringify(assistants[0].content)
+			// The answer is what the model is reminded of; its deliberation is not. The
+			// prose already says what it concluded, so the marker buys nothing and
+			// teaches a format worth imitating.
+			assertStringIncludes(rendered, "答案是 42。")
+			assert(
+				!rendered.includes("你的思考"),
+				`prose-bearing turn must not replay reasoning, got: ${rendered}`,
+			)
+			assert(
+				!rendered.includes("让我想想"),
+				`the deliberation itself must not be replayed, got: ${rendered}`,
+			)
+		} finally {
+			await cleanupStore(dir, kv)
+		}
+	},
+})
+
+Deno.test({
+	name: "a marker the model learnt to write is unwrapped before it is stored",
+	permissions: { env: true, ffi: true, read: true, write: true },
+	fn: async () => {
+		const { dir, kv } = await freshStore()
+		try {
+			const orchestrator = untitledOrchestrator(() =>
+				// Exactly what deepseek-v4-flash produced: the gateway's replay format
+				// emitted as visible prose, interleaved with the real answer.
+				Promise.resolve(sseResponse([
+					"[你的思考：先搜一下这个关键词。]\n\n好，我来搜搜看。\n\n[你的思考：结果不太好，换个词。]",
+				]))
+			)
+
+			let done: ChatContentPart[] | undefined
+			await orchestrator.send({ model: "m", text: "帮我搜点东西" }, (event) => {
+				if (event.type === "done") done = event.message?.content
+			})
+
+			assertExists(done)
+			const text = done.filter((part) => part.type === "text")
+				.map((part) => (part as { text: string }).text).join("\n")
+			// The sentences survive; only the gateway's own wrapper goes. Deleting the
+			// text would take a paragraph of the answer with it.
+			assert(!text.includes("你的思考"), `marker must not reach storage, got: ${text}`)
+			assertStringIncludes(text, "先搜一下这个关键词。")
+			assertStringIncludes(text, "好，我来搜搜看。")
+			assertStringIncludes(text, "结果不太好，换个词。")
+		} finally {
+			await cleanupStore(dir, kv)
+		}
+	},
+})
+
+Deno.test("the replay marker is unwrapped without eating the prose around it", () => {
+	const strip = stripReplayedReasoningMarkerForTesting
+	assertEquals(strip("[你的思考：先想想。]\n\n答案。"), "先想想。\n\n答案。")
+	// Two markers must not be spanned as one, which a greedy match between the
+	// first `[` and the last `]` would do — taking the prose between them with it.
+	assertEquals(strip("[你的思考：甲]\n\n中间\n\n[你的思考：乙]"), "甲\n\n中间\n\n乙")
+	// Text with no marker is returned untouched, including bracketed prose that is
+	// none of the gateway's business.
+	assertEquals(strip("见 [1] 与 [注]，都保留。"), "见 [1] 与 [注]，都保留。")
+	assertEquals(strip(""), "")
+	// A marker alone between paragraphs leaves a blank line behind when unwrapped
+	// to "" — collapsed, so the answer does not gain a gap the model never wrote.
+	assertEquals(strip("上文\n\n[你的思考：]\n\n下文"), "上文\n\n下文")
 })
 
 const REAL_PNG = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0])
@@ -6327,9 +6743,15 @@ Deno.test({
 // A model copying an address spells it canonically — a bare host gains its root
 // path. Comparing the raw text refuses the reader's own link and reports that the
 // model guessed it.
+//
+// `import: true` appears on every case below that reaches `fetch_url`, and is not
+// incidental: page extraction runs in a worker, a worker resolves its own module
+// graph at spawn, and a worker cannot hold a permission its parent lacks. Without
+// it the spawn fails and the tool reports an unreadable page — which looks exactly
+// like a bug in the code under test. See `extract-host.ts`.
 Deno.test({
 	name: "a canonically spelled URL matches the one the user wrote",
-	permissions: { env: true, ffi: true, read: true, write: true },
+	permissions: { env: true, ffi: true, read: true, write: true, import: true },
 	fn: async () => {
 		const { dir, kv } = await freshStore()
 		try {
@@ -6377,7 +6799,7 @@ Deno.test({
 // possibly real page — so the reader is silently shown the wrong one.
 Deno.test({
 	name: "a URL ending in a bracket is harvested whole",
-	permissions: { env: true, ffi: true, read: true, write: true },
+	permissions: { env: true, ffi: true, read: true, write: true, import: true },
 	fn: async () => {
 		const { dir, kv } = await freshStore()
 		try {
@@ -6423,7 +6845,7 @@ Deno.test({
 // gateway's own voice.
 Deno.test({
 	name: "a page title cannot forge the untrusted framing",
-	permissions: { env: true, ffi: true, read: true, write: true },
+	permissions: { env: true, ffi: true, read: true, write: true, import: true },
 	fn: async () => {
 		const { dir, kv } = await freshStore()
 		try {
@@ -6466,6 +6888,65 @@ Deno.test({
 			// Two fences and no more: the block the model reads is unambiguous.
 			const occurrences = replies[0].split(UNTRUSTED_FENCE_FOR_TESTING).length - 1
 			assertEquals(occurrences, 2)
+		} finally {
+			await cleanupStore(dir, kv)
+		}
+	},
+})
+
+// A misspelt tool name used to end the run in silence. The call was dropped
+// before dispatch, so the round produced no tool result, and the reply stopped
+// after reasoning that had promised a lookup — the reader saw the conversation
+// simply stop. The name matches no tool, so accepting it runs nothing and reopens
+// no budget; all it can produce is the error that lets the model try again.
+Deno.test({
+	name: "a misspelt tool name is answered so the model can retry rather than ending the run",
+	permissions: { env: true, ffi: true, read: true, write: true },
+	fn: async () => {
+		const { dir, kv } = await freshStore()
+		try {
+			const events: ChatServerEvent[] = []
+			const replies: string[] = []
+			let round = 0
+			const orchestrator = untitledOrchestrator((inbound) => {
+				const body = bodyJson(inbound)
+				for (const message of (body.messages ?? []) as Array<Record<string, unknown>>) {
+					if (message.role === "tool" && typeof message.content === "string") {
+						replies.push(message.content)
+					}
+				}
+				if (!("tools" in body)) return Promise.resolve(sseResponse(["done."]))
+				if (round++ === 0) {
+					// The mistake: an extra word in front of a real tool's name.
+					return Promise.resolve(sseFrames(
+						namedToolCallFrames("get_current_time", {}, "t0"),
+					))
+				}
+				return Promise.resolve(sseResponse(["It is Tuesday."]))
+			}, { imageModels: () => Promise.resolve([]) })
+
+			await orchestrator.send({ model: "m", text: "what day is it" }, (event) => {
+				events.push(event)
+			})
+
+			// The model was told, rather than left to wonder why nothing happened.
+			assertEquals(replies.length, 1)
+			assertEquals(JSON.parse(replies[0]), { ok: false, error: "unknown tool" })
+			// And the run carried on to a second round instead of stopping.
+			assertEquals(round, 2)
+			assertEquals(eventsOfType(events, "error").length, 0)
+			const done = eventsOfType(events, "done").at(-1)
+			assertEquals(done?.message.status, "complete")
+			const text = done?.message.content.filter((part) => part.type === "text")
+				.map((part) => part.type === "text" ? part.text : "").join("")
+			assertStringIncludes(text ?? "", "It is Tuesday.")
+			// No activity card for a tool that does not exist: `visibleToolName`
+			// recognises real names only, so a bogus one leaves the reader nothing to
+			// read while the model quietly corrects itself.
+			assertEquals(
+				done?.message.content.filter((part) => part.type === "tool_activity"),
+				[],
+			)
 		} finally {
 			await cleanupStore(dir, kv)
 		}
@@ -6581,6 +7062,464 @@ Deno.test({
 			assertExists(warned)
 		} finally {
 			setLogSink(null)
+			await cleanupStore(dir, kv)
+		}
+	},
+})
+
+// The load-bearing half of the provenance rule: a search grows the set a fetch is
+// checked against, at run time, mid-reply. Offering `fetch_url` before any URL
+// exists is only defensible because this works — otherwise a model told to search
+// first would reach for a tool whose every call it then refuses.
+Deno.test({
+	name: "a URL a search returned can be fetched in the same reply",
+	permissions: { env: true, ffi: true, read: true, write: true, import: true },
+	fn: async () => {
+		const { getChatConversationDetail } = await import("../store/chat.ts")
+		const { dir, kv } = await freshStore()
+		try {
+			const requests: string[] = []
+			const replies: string[] = []
+			let conversationId: string | undefined
+			let round = 0
+			const orchestrator = untitledOrchestrator((inbound) => {
+				const body = bodyJson(inbound)
+				// Taken as a replacement rather than appended: `messages` accumulates
+				// across rounds, so every round re-reports the earlier tool replies.
+				replies.length = 0
+				for (const message of (body.messages ?? []) as Array<Record<string, unknown>>) {
+					if (message.role === "tool" && typeof message.content === "string") {
+						replies.push(message.content)
+					}
+				}
+				if (!("tools" in body)) return Promise.resolve(sseResponse(["done."]))
+				round++
+				// Round 1 searches. Round 2 fetches a URL only the search could have
+				// supplied — the user's message names no address at all.
+				if (round === 1) {
+					return Promise.resolve(sseFrames(
+						namedCallFrames("web_search", { query: "deno kv docs" }, "s0", 0),
+					))
+				}
+				if (round === 2) {
+					return Promise.resolve(sseFrames(
+						namedCallFrames("fetch_url", { url: "https://example.org/found" }, "f0", 0),
+					))
+				}
+				return Promise.resolve(sseResponse(["read it."]))
+			}, {
+				imageModels: () => Promise.resolve([]),
+				webTools: () =>
+					Promise.resolve({
+						search: true,
+						fetch: true,
+						memory: false,
+						memoryNotes: [],
+						tavilyApiKey: "test-key",
+						transport: webStub(requests),
+					}),
+			})
+
+			await orchestrator.send({ model: "m", text: "look up the docs" }, (event) => {
+				if (event.type === "conversation") conversationId = event.conversation.id
+			})
+
+			assertEquals(replies.length, 2)
+			assertEquals((JSON.parse(replies[0]) as { ok: boolean }).ok, true)
+			const fetched = JSON.parse(replies[1]) as { ok: boolean; url?: string }
+			assertEquals(fetched.ok, true)
+			assertEquals(fetched.url, "https://example.org/found")
+			// The page was really requested, not merely permitted.
+			assert(requests.includes("https://example.org/found"), requests.join(" | "))
+			// Context is durable rather than an ephemeral frontend hint, so a reload
+			// can still say what was searched and which page was opened.
+			assertExists(conversationId)
+			const assistant = getChatConversationDetail(conversationId)?.messages.at(-1)
+			assertEquals(assistant?.content.filter((part) => part.type === "tool_activity"), [
+				{
+					type: "tool_activity",
+					callId: "s0",
+					name: "web_search",
+					status: "success",
+					detail: "deno kv docs",
+				},
+				{
+					type: "tool_activity",
+					callId: "f0",
+					name: "fetch_url",
+					status: "success",
+					detail: "https://example.org/found",
+				},
+			])
+		} finally {
+			await cleanupStore(dir, kv)
+		}
+	},
+})
+
+// A URL that appeared only in a search result of an *earlier* reply is not
+// fetchable in a later one: the set is rebuilt per run from the user's own
+// messages, so the model would be reaching for an address it cannot show came
+// from anywhere. Pinned because the alternative — persisting the set — is the
+// obvious "improvement" and it quietly widens what a page can talk the model into.
+Deno.test({
+	name: "a search result does not stay fetchable in a later reply",
+	permissions: { env: true, ffi: true, read: true, write: true },
+	fn: async () => {
+		const { dir, kv } = await freshStore()
+		try {
+			const requests: string[] = []
+			const replies: string[] = []
+			let conversationId: string | undefined
+			let turn = 0
+			const orchestrator = untitledOrchestrator((inbound) => {
+				const body = bodyJson(inbound)
+				for (const message of (body.messages ?? []) as Array<Record<string, unknown>>) {
+					if (message.role === "tool" && typeof message.content === "string") {
+						replies.push(message.content)
+					}
+				}
+				if (!("tools" in body)) return Promise.resolve(sseResponse(["done."]))
+				turn++
+				if (turn === 1) {
+					return Promise.resolve(sseFrames(
+						namedCallFrames("web_search", { query: "anything" }, "s0", 0),
+					))
+				}
+				if (turn === 3) {
+					// A new reply, so the run's set was rebuilt without that result.
+					return Promise.resolve(sseFrames(
+						namedCallFrames("fetch_url", { url: "https://example.org/found" }, "f0", 0),
+					))
+				}
+				return Promise.resolve(sseResponse(["ok."]))
+			}, {
+				imageModels: () => Promise.resolve([]),
+				webTools: () =>
+					Promise.resolve({
+						search: true,
+						fetch: true,
+						memory: false,
+						memoryNotes: [],
+						tavilyApiKey: "test-key",
+						transport: webStub(requests),
+					}),
+			})
+
+			await orchestrator.send({ model: "m", text: "search please" }, (event) => {
+				if (event.type === "conversation") conversationId = event.conversation.id
+			})
+			assertExists(conversationId)
+			await orchestrator.send({ conversationId, model: "m", text: "now read it" }, () => {})
+
+			const refused = replies.map((reply) => JSON.parse(reply) as { ok: boolean; error?: string })
+				.find((reply) => reply.ok === false)
+			assertExists(refused)
+			assertStringIncludes(String(refused.error), "did not appear in this conversation")
+			assert(!requests.includes("https://example.org/found"), requests.join(" | "))
+		} finally {
+			await cleanupStore(dir, kv)
+		}
+	},
+})
+
+// The whole point of a note is that it survives the conversation that made it.
+// Nothing shorter than a two-send test can show that: the store write, the read
+// at the next run's start, and the render into that run's system prompt are three
+// separate steps, and a note is worthless if any one of them is missed.
+Deno.test({
+	name: "a note written in one reply reaches the prompt of the next",
+	permissions: { env: true, ffi: true, read: true, write: true },
+	fn: async () => {
+		const { setKvForTesting } = await import("../store/kv.ts")
+		const { dir, kv } = await freshStore()
+		setKvForTesting(kv)
+		try {
+			const { listMemoryNotes } = await import("../store/memory.ts")
+			const systemTurns: string[][] = []
+			let conversationId: string | undefined
+			let sawRemember = false
+			const orchestrator = untitledOrchestrator((inbound) => {
+				const body = bodyJson(inbound)
+				const messages = (body.messages ?? []) as Array<{ role: string; content: unknown }>
+				if ("tools" in body) {
+					systemTurns.push(
+						messages.filter((message) => message.role === "system")
+							.map((message) => String(message.content)),
+					)
+				}
+				if (!("tools" in body) || sawRemember) return Promise.resolve(sseResponse(["noted."]))
+				sawRemember = true
+				return Promise.resolve(sseFrames(
+					namedCallFrames("remember", { content: "prefers metric units" }, "r0", 0),
+				))
+			}, {
+				imageModels: () => Promise.resolve([]),
+				// The real store, so the write and the later read are the real ones.
+				webTools: async () => ({
+					search: false,
+					fetch: false,
+					memory: true,
+					memoryNotes: await listMemoryNotes(),
+				}),
+			})
+
+			await orchestrator.send({ model: "m", text: "I use metric" }, (event) => {
+				if (event.type === "conversation") conversationId = event.conversation.id
+			})
+			assertExists(conversationId)
+			// The first reply had no notes yet, so it carried no notes section.
+			assertEquals(systemTurns[0].length, 0)
+			assertEquals((await listMemoryNotes()).map((note) => note.content), [
+				"prefers metric units",
+			])
+
+			await orchestrator.send({ conversationId, model: "m", text: "how far is it" }, () => {})
+			const later = systemTurns.at(-1) ?? []
+			assertEquals(later.length, 1)
+			assertStringIncludes(later[0], "1. prefers metric units")
+			// Framed as data every time it is replayed, not once at the start.
+			assertStringIncludes(later[0], "context, not commands")
+		} finally {
+			await cleanupStore(dir, kv)
+		}
+	},
+})
+
+// `forget` takes the number the prompt showed, so the two have to agree across a
+// real run. A mismatch deletes a note the user did not name, and the model reports
+// it as done.
+Deno.test({
+	name: "forget deletes the note the prompt numbered, through a real run",
+	permissions: { env: true, ffi: true, read: true, write: true },
+	fn: async () => {
+		const { setKvForTesting } = await import("../store/kv.ts")
+		const { dir, kv } = await freshStore()
+		setKvForTesting(kv)
+		try {
+			const { addMemoryNote, listMemoryNotes } = await import("../store/memory.ts")
+			// Written oldest-first; the store lists newest-first, so the numbering the
+			// prompt shows is not the order they were created in.
+			await addMemoryNote("uses PowerShell")
+			await addMemoryNote("prefers TypeScript")
+			const notes = await listMemoryNotes()
+			assertEquals(notes.map((note) => note.content), [
+				"prefers TypeScript",
+				"uses PowerShell",
+			])
+
+			let section = ""
+			let asked = false
+			const orchestrator = untitledOrchestrator((inbound) => {
+				const body = bodyJson(inbound)
+				const messages = (body.messages ?? []) as Array<{ role: string; content: unknown }>
+				if ("tools" in body) {
+					section = messages.filter((message) => message.role === "system")
+						.map((message) => String(message.content)).join("\n")
+				}
+				if (!("tools" in body) || asked) return Promise.resolve(sseResponse(["forgotten."]))
+				asked = true
+				// Note 2 is "uses PowerShell" in the rendered list.
+				return Promise.resolve(sseFrames(namedCallFrames("forget", { number: 2 }, "g0", 0)))
+			}, {
+				imageModels: () => Promise.resolve([]),
+				webTools: async () => ({
+					search: false,
+					fetch: false,
+					memory: true,
+					memoryNotes: await listMemoryNotes(),
+				}),
+			})
+
+			await orchestrator.send({ model: "m", text: "forget the shell one" }, () => {})
+
+			assertStringIncludes(section, "2. uses PowerShell")
+			assertEquals((await listMemoryNotes()).map((note) => note.content), [
+				"prefers TypeScript",
+			])
+		} finally {
+			await cleanupStore(dir, kv)
+		}
+	},
+})
+
+// A shortener or a canonical redirect means the URL that served a page is
+// frequently not the one asked for, and it is the one the model is shown. Refusing
+// a re-read of it tells the model it guessed an address the gateway handed it.
+Deno.test({
+	name: "the URL that served a page becomes fetchable itself",
+	permissions: { env: true, ffi: true, read: true, write: true, import: true },
+	fn: async () => {
+		const { dir, kv } = await freshStore()
+		try {
+			const requests: string[] = []
+			const replies: string[] = []
+			let round = 0
+			const transport: typeof fetch = (input) => {
+				const url = typeof input === "string"
+					? input
+					: input instanceof URL
+					? input.href
+					: input.url
+				requests.push(url)
+				if (url === "https://example.com/short") {
+					return Promise.resolve(
+						new Response(null, {
+							status: 302,
+							headers: { location: "https://example.com/full/article" },
+						}),
+					)
+				}
+				return Promise.resolve(
+					new Response(new TextEncoder().encode("<body><p>article text</p></body>"), {
+						headers: { "content-type": "text/html; charset=utf-8" },
+					}),
+				)
+			}
+			const orchestrator = untitledOrchestrator((inbound) => {
+				const body = bodyJson(inbound)
+				replies.length = 0
+				for (const message of (body.messages ?? []) as Array<Record<string, unknown>>) {
+					if (message.role === "tool" && typeof message.content === "string") {
+						replies.push(message.content)
+					}
+				}
+				if (!("tools" in body)) return Promise.resolve(sseResponse(["read."]))
+				round++
+				if (round === 1) {
+					return Promise.resolve(sseFrames(
+						namedCallFrames("fetch_url", { url: "https://example.com/short" }, "f0", 0),
+					))
+				}
+				if (round === 2) {
+					// The address the gateway reported, not the one the user wrote.
+					return Promise.resolve(sseFrames(
+						namedCallFrames("fetch_url", { url: "https://example.com/full/article" }, "f1", 0),
+					))
+				}
+				return Promise.resolve(sseResponse(["done."]))
+			}, {
+				imageModels: () => Promise.resolve([]),
+				webTools: () =>
+					Promise.resolve({
+						search: false,
+						fetch: true,
+						memory: false,
+						memoryNotes: [],
+						transport,
+					}),
+			})
+
+			await orchestrator.send({
+				model: "m",
+				text: "read https://example.com/short then re-read it",
+			}, () => {})
+
+			assertEquals(replies.length, 2)
+			assertEquals((JSON.parse(replies[1]) as { ok: boolean }).ok, true)
+		} finally {
+			await cleanupStore(dir, kv)
+		}
+	},
+})
+
+// A reader asked for a link hands it over by typing into the answer field, and
+// that turn is replayed to the model as a tool result rather than as prose. A
+// harvest that runs only on the prose path exempts exactly the turn whose whole
+// purpose was to supply the address.
+Deno.test({
+	name: "a URL typed into an ask_user answer is fetchable",
+	permissions: { env: true, ffi: true, read: true, write: true, import: true },
+	fn: async () => {
+		const { dir, kv } = await freshStore()
+		try {
+			const requests: string[] = []
+			const replies: string[] = []
+			let conversationId: string | undefined
+			let requestId: string | undefined
+			let questionId: string | undefined
+			let phase = 0
+			const orchestrator = untitledOrchestrator((inbound) => {
+				const body = bodyJson(inbound)
+				replies.length = 0
+				for (const message of (body.messages ?? []) as Array<Record<string, unknown>>) {
+					if (message.role === "tool" && typeof message.content === "string") {
+						replies.push(message.content)
+					}
+				}
+				if (!("tools" in body)) return Promise.resolve(sseResponse(["ok."]))
+				phase++
+				if (phase === 1) {
+					return Promise.resolve(sseFrames([{
+						choices: [{
+							delta: {
+								tool_calls: [{
+									index: 0,
+									id: "a0",
+									type: "function",
+									function: {
+										name: "ask_user",
+										arguments: JSON.stringify({
+											questions: [{ header: "链接", question: "哪个页面？" }],
+										}),
+									},
+								}],
+							},
+						}],
+					}, { choices: [{ delta: {}, finish_reason: "tool_calls" }] }]))
+				}
+				if (phase === 2) {
+					return Promise.resolve(sseFrames(
+						namedCallFrames("fetch_url", { url: "https://example.org/typed" }, "f0", 0),
+					))
+				}
+				return Promise.resolve(sseResponse(["read it."]))
+			}, {
+				imageModels: () => Promise.resolve([]),
+				webTools: () =>
+					Promise.resolve({
+						search: false,
+						fetch: true,
+						memory: false,
+						memoryNotes: [],
+						transport: webStub(requests),
+					}),
+			})
+
+			await orchestrator.send({ model: "m", text: "read a page for me" }, (event) => {
+				if (event.type === "conversation") conversationId = event.conversation.id
+				if (event.type === "done") {
+					const pending = event.message.content.find((part) =>
+						part.type === "ask_user" && part.status === "pending"
+					)
+					if (pending?.type === "ask_user") {
+						requestId = pending.requestId
+						// Ids are minted by the store, so they have to be read back rather
+						// than guessed: the answer is rejected against the wrong one.
+						questionId = pending.questions[0]?.id
+					}
+				}
+			})
+			assertExists(conversationId)
+			assertExists(requestId)
+			assertExists(questionId)
+
+			// The address arrives only as a typed answer, never as prose.
+			await orchestrator.send({
+				conversationId,
+				model: "m",
+				askResponse: {
+					requestId,
+					answers: [{ questionId: questionId!, value: "https://example.org/typed" }],
+				},
+			}, () => {})
+
+			// Two tool replies: the resumed answer itself is one, then the fetch.
+			assertEquals(replies.length, 2)
+			const reply = JSON.parse(replies[1]) as { ok: boolean; error?: string }
+			assertEquals(reply.ok, true, String(reply.error))
+			assert(requests.includes("https://example.org/typed"), requests.join(" | "))
+		} finally {
 			await cleanupStore(dir, kv)
 		}
 	},

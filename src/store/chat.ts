@@ -49,6 +49,7 @@ interface ConversationRow {
 	title_auto?: number | null
 	mode?: "text" | "image" | null
 	image_model?: string | null
+	active_root_id?: string | null
 	created_at: number
 	updated_at: number
 	message_count?: number
@@ -63,8 +64,18 @@ interface MessageRow {
 	status: "complete" | "streaming" | "error"
 	model?: string | null
 	metadata_json?: string | null
+	parent_id?: string | null
+	active_child_id?: string | null
 	created_at: number
 	updated_at: number
+}
+
+/** The pointers alone, for walking the tree without parsing message content. */
+interface MessageTreeRow {
+	id: string
+	parent_id: string | null
+	active_child_id: string | null
+	created_at: number
 }
 
 interface AssetRow {
@@ -110,6 +121,14 @@ export async function initChatStore(opts: InitChatStoreOptions): Promise<void> {
 	db.exec("pragma journal_mode = WAL")
 	db.exec("pragma synchronous = normal")
 	db.exec("pragma foreign_keys = ON")
+	// The default busy timeout is 0: a writer that finds the write lock held fails
+	// instantly with SQLITE_BUSY. The server keeps one connection, so its own
+	// transactions serialize and never contend — but anything else that opens the
+	// file does contend, and a WAL database invites exactly that (a backup tool, an
+	// operator running sqlite3 against the live db). Losing that race would surface
+	// as a chat turn whose bookkeeping silently failed. Waiting a few seconds is
+	// safe here because every transaction is synchronous and holds no file IO.
+	db.exec("pragma busy_timeout = 5000")
 	db.exec(`
 		create table if not exists conversations (
 			id text primary key,
@@ -131,11 +150,17 @@ export async function initChatStore(opts: InitChatStoreOptions): Promise<void> {
 			status text not null check(status in ('complete','streaming','error')),
 			model text,
 			metadata_json text,
+			parent_id text references messages(id) on delete set null,
+			active_child_id text,
 			created_at integer not null,
 			updated_at integer not null
 		);
 		create index if not exists idx_messages_conversation_created
 			on messages(conversation_id, created_at);
+		-- The index on parent_id is created after ensureColumn instead of here:
+		-- "create table if not exists" leaves a pre-branch table as it found it, so
+		-- indexing the column before it has been added fails on every existing
+		-- database.
 		create table if not exists assets (
 			id text primary key,
 			kind text not null,
@@ -184,6 +209,21 @@ export async function initChatStore(opts: InitChatStoreOptions): Promise<void> {
 	// Nullable with no default: an asset stored before provenance was recorded has
 	// no prompt, and inventing one would misattribute an image to text nobody wrote.
 	ensureColumn("assets", "prompt", "text")
+	// Branch pointers. A conversation is a tree of messages: `parent_id` is the
+	// turn a message replies to, and `active_child_id` records which of several
+	// children the reader is currently looking at. `on delete set null` keeps a
+	// deleted message from taking its subtree with it (deleteChatMessage repairs
+	// the chain explicitly); adding the column to an existing table is only legal
+	// because its default is null.
+	ensureColumn("messages", "parent_id", "text references messages(id) on delete set null")
+	ensureColumn("messages", "active_child_id", "text")
+	ensureColumn("conversations", "active_root_id", "text")
+	// Sibling lookup walks children by parent on every read of a conversation, so
+	// without this the branch pointers would turn each read into a scan of every
+	// message the conversation owns. Created here because the column it indexes may
+	// have only just been added above.
+	db.exec("create index if not exists idx_messages_parent on messages(parent_id)")
+	chainLegacyFlatMessages()
 	ensureRunsCascadeOnConversationDelete()
 	recoverInterruptedChatState()
 	db.exec(`
@@ -211,8 +251,65 @@ export async function initChatStore(opts: InitChatStoreOptions): Promise<void> {
  * statement, since neither can be bound as a parameter.
  */
 const ALLOWED_COLUMNS: Record<string, ReadonlySet<string>> = {
-	conversations: new Set(["mode", "image_model", "title_auto", "reasoning_effort"]),
+	conversations: new Set([
+		"mode",
+		"image_model",
+		"title_auto",
+		"reasoning_effort",
+		"active_root_id",
+	]),
+	messages: new Set(["parent_id", "active_child_id"]),
 	assets: new Set(["prompt"]),
+}
+
+/**
+ * Link pre-branch conversations into the parent chain the tree model expects.
+ *
+ * Before branching, messages were a flat chronological list with no parent
+ * pointers, so a database written by an older build has `parent_id` null on
+ * every row. The active path is computed by walking those pointers, which would
+ * read such a conversation as a pile of roots and show only one message.
+ *
+ * A conversation is treated as legacy only when it has more than one message and
+ * *none* of them has a parent. That test cannot misfire on a branched
+ * conversation: branching always produces at least one child, and a child always
+ * has a parent. Conversations already linked are skipped, so this is idempotent
+ * and costs one indexed count per conversation on every start.
+ */
+function chainLegacyFlatMessages(): void {
+	const conversations = database().prepare(`
+		select c.id from conversations c
+		where (select count(*) from messages m where m.conversation_id = c.id) > 1
+			and not exists (
+				select 1 from messages m where m.conversation_id = c.id and m.parent_id is not null
+			)
+	`).all<{ id: string }>()
+	for (const { id } of conversations) {
+		withTransaction(() => {
+			const rows = database().prepare(`
+				select id from messages where conversation_id = ?
+				order by created_at asc, rowid asc
+			`).all<{ id: string }>(id)
+			for (let i = 1; i < rows.length; i++) {
+				database().prepare("update messages set parent_id = ? where id = ?")
+					.run(rows[i - 1].id, rows[i].id)
+				database().prepare("update messages set active_child_id = ? where id = ?")
+					.run(rows[i].id, rows[i - 1].id)
+			}
+			database().prepare("update conversations set active_root_id = ? where id = ?")
+				.run(rows[0].id, id)
+		})
+	}
+	// Single-message conversations need no chain but still need a root pointer, and
+	// so does any conversation the loop above just linked from an older build.
+	database().prepare(`
+		update conversations set active_root_id = (
+			select m.id from messages m
+			where m.conversation_id = conversations.id and m.parent_id is null
+			order by m.created_at asc, m.rowid asc limit 1
+		)
+		where active_root_id is null
+	`).run()
 }
 
 function ensureColumn(table: string, name: string, definition: string): void {
@@ -364,9 +461,24 @@ function recoverInterruptedChatState(): void {
 			set status = 'error', finished_at = ?, error = 'generation interrupted by restart'
 			where status = 'running'
 		`).run(now)
-		database().prepare(`
-			update messages set status = 'complete', updated_at = ? where status = 'streaming'
-		`).run(now)
+		const messages = database().prepare(
+			"select id, content_json from messages where status = 'streaming'",
+		).all<Pick<MessageRow, "id" | "content_json">>()
+		const update = database().prepare(
+			"update messages set status = 'complete', content_json = ?, updated_at = ? where id = ?",
+		)
+		for (const message of messages) {
+			const content = parseJson<ChatContentPart[]>(message.content_json, []).map((part) => {
+				if (part.type === "image_generation" && part.status === "generating") {
+					return { ...part, status: "failed" as const, message: "生成已中断" }
+				}
+				if (part.type === "tool_activity" && part.status === "running") {
+					return { ...part, status: "error" as const, message: "执行已中断" }
+				}
+				return part
+			})
+			update.run(JSON.stringify(content), now, message.id)
+		}
 	})
 }
 
@@ -387,6 +499,9 @@ function contentPreview(content: ChatContentPart[]): string {
 		}
 		if (part.type === "image_generation") {
 			return part.status === "generating" ? "[正在生成图片]" : "[图片生成失败]"
+		}
+		if (part.type === "tool_activity") {
+			return part.status === "running" ? "[正在使用工具]" : "[已使用工具]"
 		}
 		if (part.type === "ask_user") {
 			return part.status === "pending" ? "[等待你的回答]" : "[已回答]"
@@ -431,6 +546,7 @@ function messageFromRow(row: MessageRow): ChatMessage {
 		status: row.status,
 		model: row.model ?? undefined,
 		metadata: parseJson<Record<string, unknown>>(row.metadata_json, {}),
+		parentId: row.parent_id ?? null,
 		createdAt: row.created_at,
 		updatedAt: row.updated_at,
 	}
@@ -613,11 +729,15 @@ function presentStaleStreamingMessages(
 			? {
 				...message,
 				status: "complete",
-				content: message.content.map((part) =>
-					part.type === "image_generation" && part.status === "generating"
-						? { ...part, status: "failed" as const, message: "生成已中断" }
-						: part
-				),
+				content: message.content.map((part) => {
+					if (part.type === "image_generation" && part.status === "generating") {
+						return { ...part, status: "failed" as const, message: "生成已中断" }
+					}
+					if (part.type === "tool_activity" && part.status === "running") {
+						return { ...part, status: "error" as const, message: "执行已中断" }
+					}
+					return part
+				}),
 			}
 			: message
 	)
@@ -680,27 +800,173 @@ function deleteRunHistoryForConversation(conversationId: string): void {
 	database().prepare("delete from runs where conversation_id = ?").run(conversationId)
 }
 
+/**
+ * The pointer rows of one conversation, grouped for a tree walk.
+ *
+ * Loading ids and timestamps rather than whole rows is what keeps a bounded read
+ * bounded: the path has to be known before the window can be sliced, and parsing
+ * every message's JSON to find out which ones are on it would defeat the limit.
+ * Children are ordered oldest→newest so a sibling's position is stable — the
+ * `< 1/3 >` counter must not renumber itself when a new variant is added.
+ */
+function loadMessageTree(conversationId: string): {
+	children: Map<string | null, MessageTreeRow[]>
+	byId: Map<string, MessageTreeRow>
+} {
+	const rows = database().prepare(`
+		select id, parent_id, active_child_id, created_at from messages
+		where conversation_id = ?
+		order by created_at asc, rowid asc
+	`).all<MessageTreeRow>(conversationId)
+	const children = new Map<string | null, MessageTreeRow[]>()
+	const byId = new Map<string, MessageTreeRow>()
+	for (const row of rows) {
+		byId.set(row.id, row)
+		const key = row.parent_id ?? null
+		const bucket = children.get(key)
+		if (bucket) bucket.push(row)
+		else children.set(key, [row])
+	}
+	// A `parent_id` pointing at a message in another conversation, or at one that
+	// was deleted and had the pointer nulled unevenly, would strand its subtree
+	// off every path. Re-seat those as roots so no message is unreachable.
+	for (const row of rows) {
+		if (row.parent_id !== null && !byId.has(row.parent_id)) {
+			const orphans = children.get(row.parent_id)
+			if (!orphans) continue
+			children.delete(row.parent_id)
+			const roots = children.get(null)
+			if (roots) roots.push(...orphans)
+			else children.set(null, orphans)
+		}
+	}
+	const roots = children.get(null)
+	if (roots) roots.sort((a, b) => a.created_at - b.created_at)
+	return { children, byId }
+}
+
+/**
+ * The chain of messages the reader is currently looking at, oldest first.
+ *
+ * At each step the stored `active_child_id` wins when it still names a real
+ * child; otherwise the newest child does. Falling back to the newest is what
+ * makes an ordinary send land on the visible path without having to write a
+ * pointer for it, and what keeps a conversation readable if a pointer is ever
+ * left dangling by a delete.
+ */
+function activePathIds(conversationId: string, activeRootId: string | null): string[] {
+	const { children, byId } = loadMessageTree(conversationId)
+	const pick = (parentId: string | null, preferred: string | null): MessageTreeRow | undefined => {
+		const bucket = children.get(parentId)
+		if (!bucket || bucket.length === 0) return undefined
+		if (preferred) {
+			const chosen = bucket.find((row) => row.id === preferred)
+			if (chosen) return chosen
+		}
+		return bucket[bucket.length - 1]
+	}
+	const path: string[] = []
+	// Guards against a cycle written by a bug or a hand-edited database: a pointer
+	// loop would otherwise hang the read that renders the conversation.
+	const seen = new Set<string>()
+	let current = pick(null, activeRootId)
+	while (current && !seen.has(current.id)) {
+		seen.add(current.id)
+		path.push(current.id)
+		const next = pick(current.id, current.active_child_id ?? null)
+		current = next && byId.has(next.id) ? next : undefined
+	}
+	return path
+}
+
+/**
+ * How many variants a message shares its parent with, and which one it is.
+ *
+ * Both numbers are 1-based for the `< 1/3 >` control, and a message with no
+ * siblings reports `{ index: 1, count: 1 }` so the UI can hide the control by
+ * testing `count > 1` alone.
+ */
+function siblingInfoFor(
+	conversationId: string,
+	ids: readonly string[],
+): Map<string, { index: number; count: number }> {
+	const info = new Map<string, { index: number; count: number }>()
+	if (ids.length === 0) return info
+	const { children, byId } = loadMessageTree(conversationId)
+	for (const id of ids) {
+		const row = byId.get(id)
+		if (!row) continue
+		const bucket = children.get(row.parent_id ?? null) ?? []
+		const index = bucket.findIndex((candidate) => candidate.id === id)
+		info.set(id, { index: index < 0 ? 0 : index + 1, count: bucket.length })
+	}
+	return info
+}
+
+/**
+ * Attach one message's sibling position without walking the whole conversation.
+ *
+ * Every read that returns a single message goes through here, because the fields
+ * have to survive the trip to the client on their own: a `message` or `done`
+ * frame is merged over the copy the page already holds, so a message emitted
+ * without them overwrites good metadata with `undefined` and the `< 1/3 >`
+ * control silently stops rendering.
+ *
+ * Scoped to the sibling set rather than the tree — a handful of rows behind the
+ * `parent_id` index — because this runs on the streaming path, where a delta
+ * flush would otherwise pay for loading every message in the conversation.
+ */
+function withBranchInfo(message: ChatMessage): ChatMessage {
+	const parentId = message.parentId ?? null
+	const siblings = parentId === null
+		? database().prepare(`
+			select id from messages where conversation_id = ? and parent_id is null
+			order by created_at asc, rowid asc
+		`).all<{ id: string }>(message.conversationId)
+		: database().prepare(`
+			select id from messages where parent_id = ?
+			order by created_at asc, rowid asc
+		`).all<{ id: string }>(parentId)
+	const at = siblings.findIndex((row) => row.id === message.id)
+	return {
+		...message,
+		branchIndex: at < 0 ? 1 : at + 1,
+		branchCount: siblings.length === 0 ? 1 : siblings.length,
+	}
+}
+
 export function listChatMessages(
 	conversationId: string,
 	options: ChatPagination = {},
 ): ChatMessage[] {
 	const page = normalizePagination(options)
-	// Unbounded: full history oldest→newest. With limit: newest window
-	// (DESC + limit/offset), then reverse so callers always see ASC pages.
-	if (page.limit === undefined) {
-		const rows = database().prepare(`
-			select * from messages where conversation_id = ?
-			order by created_at asc, rowid asc
-		`).all<MessageRow>(conversationId)
-		return rows.map(messageFromRow)
-	}
+	const conv = database().prepare("select active_root_id from conversations where id = ?")
+		.get<{ active_root_id?: string | null }>(conversationId)
+	const path = activePathIds(conversationId, conv?.active_root_id ?? null)
+	// Unbounded: the whole active path, oldest→newest. With a limit: the newest
+	// window of that path, so callers keep the ascending page they always got.
+	const window = page.limit === undefined ? path : path.slice(
+		Math.max(0, path.length - page.limit - page.offset),
+		Math.max(0, path.length - page.offset),
+	)
+	if (window.length === 0) return []
+	const placeholders = window.map(() => "?").join(", ")
 	const rows = database().prepare(`
-		select * from messages where conversation_id = ?
-		order by created_at desc, rowid desc
-		limit ? offset ?
-	`).all<MessageRow>(conversationId, page.limit, page.offset)
-	rows.reverse()
-	return rows.map(messageFromRow)
+		select * from messages where id in (${placeholders})
+	`).all<MessageRow>(...window)
+	const byId = new Map(rows.map((row) => [row.id, row]))
+	const siblings = siblingInfoFor(conversationId, window)
+	// Ordered by the path rather than by the `in (...)` result, which is unordered.
+	return window.flatMap((id) => {
+		const row = byId.get(id)
+		if (!row) return []
+		const sibling = siblings.get(id) ?? { index: 1, count: 1 }
+		return [{
+			...messageFromRow(row),
+			branchIndex: sibling.index,
+			branchCount: sibling.count,
+		}]
+	})
 }
 
 /** Default grace period before a `streaming` row is treated as abandoned. */
@@ -737,11 +1003,15 @@ export function finalizeStaleStreamingMessages(
 		// Strict `>` so olderThanMs: 0 finalizes rows written in the same ms as now
 		// (Date.now() equality would otherwise leave them streaming forever under `>=`).
 		if (!force && row.updated_at > cutoff) continue
-		const content = parseJson<ChatContentPart[]>(row.content_json, []).map((part) =>
-			part.type === "image_generation" && part.status === "generating"
-				? { ...part, status: "failed" as const, message: "生成已中断" }
-				: part
-		)
+		const content = parseJson<ChatContentPart[]>(row.content_json, []).map((part) => {
+			if (part.type === "image_generation" && part.status === "generating") {
+				return { ...part, status: "failed" as const, message: "生成已中断" }
+			}
+			if (part.type === "tool_activity" && part.status === "running") {
+				return { ...part, status: "error" as const, message: "执行已中断" }
+			}
+			return part
+		})
 		const next = updateChatMessage(row.id, { status: "complete", content })
 		if (next) finalized.push(next)
 	}
@@ -750,9 +1020,51 @@ export function finalizeStaleStreamingMessages(
 
 export function getChatMessage(id: string): ChatMessage | null {
 	const row = database().prepare("select * from messages where id = ?").get<MessageRow>(id)
-	return row ? messageFromRow(row) : null
+	return row ? withBranchInfo(messageFromRow(row)) : null
 }
 
+/**
+ * The last message on the conversation's active path, or null when it is empty.
+ * This is the parent an ordinary new turn hangs from.
+ */
+function activeLeafId(conversationId: string): string | null {
+	const conv = database().prepare("select active_root_id from conversations where id = ?")
+		.get<{ active_root_id?: string | null }>(conversationId)
+	const path = activePathIds(conversationId, conv?.active_root_id ?? null)
+	return path.length > 0 ? path[path.length - 1] : null
+}
+
+/**
+ * Point the tree at `messageId`, making it the visible choice among its siblings.
+ *
+ * A root is selected on the conversation, a child on its parent, because those
+ * are the two places a set of siblings can live.
+ */
+function setActiveChoice(
+	conversationId: string,
+	parentId: string | null,
+	messageId: string,
+): void {
+	if (parentId === null) {
+		database().prepare("update conversations set active_root_id = ? where id = ?")
+			.run(messageId, conversationId)
+		return
+	}
+	database().prepare("update messages set active_child_id = ? where id = ?")
+		.run(messageId, parentId)
+}
+
+/**
+ * Insert a message.
+ *
+ * `parentId` is the turn it replies to. Omitted, it defaults to the end of the
+ * active path, which is what every ordinary send wants: the new message extends
+ * what the reader is looking at. Passing `null` explicitly makes a new root,
+ * which is how editing the very first message of a conversation branches it.
+ *
+ * The insert also claims the active slot among its siblings, so a freshly
+ * created variant is the one on screen.
+ */
 export function addChatMessage(input: {
 	conversationId: string
 	role: ChatRole
@@ -760,9 +1072,13 @@ export function addChatMessage(input: {
 	status?: ChatMessage["status"]
 	model?: string
 	metadata?: Record<string, unknown>
+	parentId?: string | null
 }): ChatMessage {
 	return withTransaction(() => {
 		const now = Date.now()
+		const parentId = input.parentId === undefined
+			? activeLeafId(input.conversationId)
+			: input.parentId
 		const msg: ChatMessage = {
 			id: newId("msg"),
 			conversationId: input.conversationId,
@@ -771,13 +1087,14 @@ export function addChatMessage(input: {
 			status: input.status ?? "complete",
 			model: input.model,
 			metadata: input.metadata ?? {},
+			parentId,
 			createdAt: now,
 			updatedAt: now,
 		}
 		database().prepare(`
 			insert into messages
-				(id, conversation_id, role, content_json, status, model, metadata_json, created_at, updated_at)
-			values (?, ?, ?, ?, ?, ?, ?, ?, ?)
+				(id, conversation_id, role, content_json, status, model, metadata_json, parent_id, created_at, updated_at)
+			values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		`).run(
 			msg.id,
 			msg.conversationId,
@@ -786,12 +1103,14 @@ export function addChatMessage(input: {
 			msg.status,
 			msg.model,
 			JSON.stringify(msg.metadata ?? {}),
+			parentId,
 			msg.createdAt,
 			msg.updatedAt,
 		)
+		setActiveChoice(msg.conversationId, parentId, msg.id)
 		linkMessageAssets(msg)
 		touchConversation(msg.conversationId)
-		return msg
+		return withBranchInfo(msg)
 	})
 }
 
@@ -804,9 +1123,13 @@ function addChatMessageWithTimestamps(input: {
 	metadata?: Record<string, unknown>
 	createdAt?: number
 	updatedAt?: number
+	parentId?: string | null
 }): ChatMessage {
 	return withTransaction(() => {
 		const now = Date.now()
+		const parentId = input.parentId === undefined
+			? activeLeafId(input.conversationId)
+			: input.parentId
 		const msg: ChatMessage = {
 			id: newId("msg"),
 			conversationId: input.conversationId,
@@ -815,13 +1138,14 @@ function addChatMessageWithTimestamps(input: {
 			status: input.status ?? "complete",
 			model: input.model,
 			metadata: input.metadata ?? {},
+			parentId,
 			createdAt: input.createdAt ?? now,
 			updatedAt: input.updatedAt ?? input.createdAt ?? now,
 		}
 		database().prepare(`
 			insert into messages
-				(id, conversation_id, role, content_json, status, model, metadata_json, created_at, updated_at)
-			values (?, ?, ?, ?, ?, ?, ?, ?, ?)
+				(id, conversation_id, role, content_json, status, model, metadata_json, parent_id, created_at, updated_at)
+			values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		`).run(
 			msg.id,
 			msg.conversationId,
@@ -830,12 +1154,14 @@ function addChatMessageWithTimestamps(input: {
 			msg.status,
 			msg.model,
 			JSON.stringify(msg.metadata ?? {}),
+			parentId,
 			msg.createdAt,
 			msg.updatedAt,
 		)
+		setActiveChoice(msg.conversationId, parentId, msg.id)
 		linkMessageAssets(msg)
 		touchConversation(msg.conversationId)
-		return msg
+		return withBranchInfo(msg)
 	})
 }
 
@@ -868,7 +1194,7 @@ export function updateChatMessage(
 		database().prepare("delete from message_assets where message_id = ?").run(id)
 		linkMessageAssets(next)
 		touchConversation(next.conversationId)
-		return next
+		return withBranchInfo(next)
 	})
 }
 
@@ -882,6 +1208,36 @@ export async function deleteChatMessage(
 	assertNoActiveChatRun(current.conversationId)
 	const unusedAssets = withTransaction(() => {
 		const assets = linkedAssetsForMessage(id)
+		// Splice the message out of the tree instead of letting its children fall
+		// out of every path. `on delete set null` would turn each child into a new
+		// root, so a reader who deleted one turn from the middle of a thread would
+		// see everything after it vanish. Adopting them to the deleted message's own
+		// parent preserves the reading order on either side of the gap.
+		const children = database().prepare(
+			"select id from messages where parent_id = ? order by created_at asc, rowid asc",
+		).all<{ id: string }>(id)
+		const parentId = current.parentId ?? null
+		for (const child of children) {
+			database().prepare("update messages set parent_id = ? where id = ?").run(parentId, child.id)
+		}
+		// The vacated active slot goes to the first adopted child, which is the one
+		// that was being read through the deleted message.
+		const heir = children.length > 0 ? children[0].id : null
+		if (parentId === null) {
+			const root = database().prepare("select active_root_id from conversations where id = ?")
+				.get<{ active_root_id?: string | null }>(current.conversationId)
+			if ((root?.active_root_id ?? null) === id) {
+				database().prepare("update conversations set active_root_id = ? where id = ?")
+					.run(heir, current.conversationId)
+			}
+		} else {
+			const parent = database().prepare("select active_child_id from messages where id = ?")
+				.get<{ active_child_id?: string | null }>(parentId)
+			if ((parent?.active_child_id ?? null) === id) {
+				database().prepare("update messages set active_child_id = ? where id = ?")
+					.run(heir, parentId)
+			}
+		}
 		database().prepare("delete from messages where id = ?").run(id)
 		touchConversation(current.conversationId)
 		const unused = filterUnusedAssets(assets)
@@ -890,6 +1246,68 @@ export async function deleteChatMessage(
 	})
 	await deleteAssetFiles(unusedAssets)
 	return getChatConversationDetail(current.conversationId)
+}
+
+/**
+ * Move the conversation to the previous or next variant of `messageId`.
+ *
+ * `messageId` is the variant currently on the path, and direction steps through
+ * its siblings in creation order — the same order the `< 1/3 >` counter numbers
+ * them, so "next" always means the higher number. Returns null when there is no
+ * sibling in that direction, which the caller reports as a 409 rather than a 404:
+ * the message exists, the move does not.
+ *
+ * Only a pointer is rewritten. Nothing is copied and nothing is deleted, so
+ * paging away from a variant and back returns to it unchanged, including the
+ * subtree that was being read underneath it — every message below remembers its
+ * own active child.
+ */
+export function switchChatBranch(
+	conversationId: string,
+	messageId: string,
+	direction: "prev" | "next",
+): ChatConversationDetail | null | "no_sibling" {
+	const target = getChatMessage(messageId)
+	if (!target || target.conversationId !== conversationId) return null
+	assertNoActiveChatRun(conversationId)
+	const { children } = loadMessageTree(conversationId)
+	const siblings = children.get(target.parentId ?? null) ?? []
+	const at = siblings.findIndex((row) => row.id === messageId)
+	if (at < 0) return null
+	const next = siblings[direction === "next" ? at + 1 : at - 1]
+	if (!next) return "no_sibling"
+	withTransaction(() => {
+		setActiveChoice(conversationId, target.parentId ?? null, next.id)
+		touchConversation(conversationId)
+	})
+	return getChatConversationDetail(conversationId)
+}
+
+/**
+ * Add a sibling of `messageId` holding `text`, and read the conversation through
+ * it. Used by an edit that needs no new generation — editing an assistant turn
+ * records the reader's wording as another variant of that turn.
+ */
+export function addChatMessageVariant(input: {
+	conversationId: string
+	messageId: string
+	text: string
+}): ChatConversationDetail | null {
+	const source = getChatMessage(input.messageId)
+	if (!source || source.conversationId !== input.conversationId) return null
+	assertNoActiveChatRun(input.conversationId)
+	withTransaction(() => {
+		addChatMessage({
+			conversationId: input.conversationId,
+			role: source.role,
+			content: replaceTextContent(source.content, input.text),
+			status: "complete",
+			model: source.model,
+			metadata: source.metadata,
+			parentId: source.parentId ?? null,
+		})
+	})
+	return getChatConversationDetail(input.conversationId)
 }
 
 export interface ForkChatConversationOptions {
@@ -1312,17 +1730,32 @@ export function startChatTurn(input: {
 	userContent: ChatContentPart[]
 	userModel: string
 	assistantModel: string
+	/**
+	 * Replace this user message rather than appending after it. The new turn is
+	 * inserted as its sibling, so the original stays on disk as another variant and
+	 * the `< 1/3 >` control can page back to it.
+	 */
+	editMessageId?: string
 }): { runId: string; user: ChatMessage; assistant: ChatMessage } {
 	return withTransaction(() => {
-		const latest = database().prepare(`
-			select * from messages where conversation_id = ?
-			order by created_at desc, rowid desc limit 1
-		`).get<MessageRow>(input.conversationId)
+		let parentId: string | null | undefined
+		if (input.editMessageId !== undefined) {
+			const edited = getChatMessage(input.editMessageId)
+			if (!edited || edited.conversationId !== input.conversationId) {
+				throw new Error("message to edit not found")
+			}
+			if (edited.role !== "user") throw new Error("only a user message can be edited into a turn")
+			// Explicitly the edited message's own parent, including `null` for the
+			// first message of the conversation, which branches at the root.
+			parentId = edited.parentId ?? null
+		}
+		const leafId = activeLeafId(input.conversationId)
+		const leaf = leafId ? getChatMessage(leafId) : null
+		// Only an append has to respect a pending question: an edit branches away
+		// from the turn that asked it, so nothing is left waiting for an answer.
 		if (
-			latest &&
-			messageFromRow(latest).content.some((part) =>
-				part.type === "ask_user" && part.status === "pending"
-			)
+			parentId === undefined && leaf &&
+			leaf.content.some((part) => part.type === "ask_user" && part.status === "pending")
 		) {
 			throw new Error("answer the pending question before sending another message")
 		}
@@ -1332,6 +1765,7 @@ export function startChatTurn(input: {
 			role: "user",
 			content: input.userContent,
 			model: input.userModel,
+			...(parentId === undefined ? {} : { parentId }),
 		})
 		const assistant = addChatMessage({
 			conversationId: input.conversationId,
@@ -1341,6 +1775,41 @@ export function startChatTurn(input: {
 			model: input.assistantModel,
 		})
 		return { runId, user, assistant }
+	})
+}
+
+/**
+ * Begin another answer to a turn that has already been answered.
+ *
+ * The replaced assistant message is not touched: a new empty `streaming` sibling
+ * is inserted beside it and made active, so the reader can page back to the
+ * previous answer while this one is still being written. No user message is
+ * created — the question is the one already on the path, which is why this
+ * returns the existing parent as `user`.
+ */
+export function startChatRegenerateTurn(input: {
+	conversationId: string
+	runModel: string
+	messageId: string
+	assistantModel: string
+}): { runId: string; user: ChatMessage | null; assistant: ChatMessage } {
+	return withTransaction(() => {
+		const target = getChatMessage(input.messageId)
+		if (!target || target.conversationId !== input.conversationId) {
+			throw new Error("message to regenerate not found")
+		}
+		if (target.role !== "assistant") throw new Error("only an assistant message can be regenerated")
+		const parentId = target.parentId ?? null
+		const runId = createChatRun(input.conversationId, input.runModel)
+		const assistant = addChatMessage({
+			conversationId: input.conversationId,
+			role: "assistant",
+			content: [],
+			status: "streaming",
+			model: input.assistantModel,
+			parentId,
+		})
+		return { runId, user: parentId ? getChatMessage(parentId) : null, assistant }
 	})
 }
 
@@ -1356,11 +1825,17 @@ export function startChatAskResponseTurn(input: {
 		if (hasActiveChatRun(input.conversationId)) {
 			throw new ChatRunConflictError(input.conversationId)
 		}
-		const rows = database().prepare(`
-			select * from messages where conversation_id = ?
-			order by created_at desc, rowid desc limit 2
-		`).all<MessageRow>(input.conversationId)
-		const pendingMessage = rows.map(messageFromRow).find((message) =>
+		// The tail of the active path, not the newest rows in the conversation: a
+		// regenerated or edited turn leaves newer messages sitting on other branches,
+		// and answering a question must look at the branch the reader is on.
+		const path = activePathIds(
+			input.conversationId,
+			database().prepare("select active_root_id from conversations where id = ?")
+				.get<{ active_root_id?: string | null }>(input.conversationId)?.active_root_id ?? null,
+		)
+		const pendingMessage = path.slice(-2).map((id) => getChatMessage(id)).filter((
+			message,
+		): message is ChatMessage => message !== null).find((message) =>
 			message.role === "assistant" && message.status === "complete" &&
 			message.content.some((part) =>
 				part.type === "ask_user" && part.requestId === input.requestId &&

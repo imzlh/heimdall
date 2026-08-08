@@ -7,8 +7,10 @@ import { listCapabilities } from "../../store/capabilities.ts"
 import {
 	canServeModel,
 	channelModelOutputModalitySupport,
+	chatTargetFor,
 	effectiveModels,
 	isProtocolReachable,
+	isServable,
 	mapRequestedModel,
 	modelSupportsOutputModality,
 	protocolSupportsEndpoint,
@@ -75,6 +77,33 @@ export function modelIdLooksLikeImageEditor(model: string): boolean {
 		IMAGE_EDIT_MODEL_ID_HINTS.some((pattern) => pattern.test(model))
 }
 
+/**
+ * Can this channel actually carry a conversation over `protocol`?
+ *
+ * Answered through the same `chooseTarget` the router uses, so the catalogue and
+ * `resolveRoute` cannot disagree about it. Endpoint support alone is not the
+ * question: an OpenAI channel with only `/responses`, or an Anthropic one reached
+ * by conversion, serves chat perfectly well, while one left with `chat: false`
+ * and nothing but image endpoints serves none at all.
+ *
+ * Without this the catalogue advertised the second kind. A relay serving grok
+ * probed as `models: true, images: true, chat: false`, which is `reachable`, so
+ * every model it listed entered the chat picker — and every request for one was
+ * refused by `resolveRoute` before any upstream was contacted. The reader saw a
+ * model, chose it, and got a 503 in a millisecond with nothing tried and nothing
+ * excluded, which reads as the gateway lying about what it serves rather than as
+ * a probe verdict.
+ */
+export function channelServesChat(
+	channel: Channel,
+	protocol: WireProtocol,
+	caps: ChannelCapabilities | undefined,
+): boolean {
+	const manual = channel.compat[protocol]
+	if (!isServable(manual)) return false
+	return chatTargetFor(protocol, manual, caps?.[protocol]) !== undefined
+}
+
 /** Narrows which of a channel's protocols may contribute models. */
 export interface ProtocolFilter {
 	/**
@@ -85,6 +114,12 @@ export interface ProtocolFilter {
 	requireReachable?: boolean
 	/** Only count protocols exposing this endpoint (e.g. `images`). */
 	requireEndpoint?: keyof EndpointSupport
+	/**
+	 * Only count protocols that can carry a conversation, resolved exactly as the
+	 * router resolves it. Distinct from `requireEndpoint: "chat"`, which asks about
+	 * one upstream route rather than about whether chat is routable at all.
+	 */
+	requireChat?: boolean
 	/**
 	 * Drop individual models the upstream declared incapable of producing this
 	 * output modality (e.g. `image`).
@@ -109,6 +144,7 @@ function protocolAllowed(
 		filter.requireEndpoint &&
 		!protocolSupportsEndpoint(channel, protocol, filter.requireEndpoint, caps)
 	) return false
+	if (filter.requireChat && !channelServesChat(channel, protocol, caps)) return false
 	return true
 }
 
@@ -335,7 +371,18 @@ export function buildModelCatalog(
 		// which has already resolved reachability including its empty-catalogue
 		// fallback. Filtering twice would let a probe misfire empty the chat picker
 		// through this path after the fallback had just rescued it.
-		for (const model of channelModels(channel, caps, { requireOutputModality: "text" })) {
+		//
+		// Routability IS required, and it is a different question from reachability:
+		// a channel can be reachable on its image endpoints alone, which makes it
+		// live but unable to hold a conversation. That case has no honest listing —
+		// the router refuses every request for such a model before contacting
+		// anything, so offering it is offering a certain 503.
+		for (
+			const model of channelModels(channel, caps, {
+				requireChat: true,
+				requireOutputModality: "text",
+			})
+		) {
 			// A dedicated generator on a metadata-poor listing is identified by its
 			// model id. Do not put it in Chat merely because `text` was unknown, but
 			// an upstream's explicit text-output declaration outranks name inference.

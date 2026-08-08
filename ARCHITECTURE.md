@@ -239,7 +239,10 @@ deadline，失败按 5min backoff 重试，只有所有 due channel 成功才写
 
 任何失败转换产生的 cooldown 都不低于 `MIN_COOLDOWN_MS`：写下即已过期的 cooldown 会被
 `promoteExpired` 立刻提升，刚失败的渠道在下一次选择就回到轮转，把硬失败上游变成热重试循环。
-`Retry-After: 0` 与 `cooldownMs: 0` 同理按「未设置」处理，回落到计算出的 backoff。
+`Retry-After: 0` 按「未设置」处理并回落到计算出的 backoff；管理员显式配置的
+`cooldownMs: 0` 则表示**完全不 bench**：失败渠道立即以较低优先级的 `uncertain` 状态回到路由池，
+且**不会**因连续失败升级为 `dead`——否则「不冷却」会在第 8 次 503 后变成 30 分钟空候选
+（`tried=[]` / `no available upstream`），与旋钮语义相反。
 
 **限流维度**是**真实传输层 peer IP**，见 §3.7。
 

@@ -1,6 +1,7 @@
 import { Hono } from "hono"
 import type { Context } from "hono"
 import {
+	addChatMessageVariant,
 	ChatRunConflictError,
 	ChatStoreFullError,
 	createChatAsset,
@@ -13,6 +14,7 @@ import {
 	listChatConversations,
 	pruneUnlinkedChatAssets,
 	readChatAsset,
+	switchChatBranch,
 	updateChatConversation,
 } from "../store/chat.ts"
 import { sendChatMessage } from "../chat/orchestrator.ts"
@@ -404,6 +406,46 @@ export function createChatApi(): Hono {
 			return c.json({ error: { message: "message not found", type: "not_found" } }, 404)
 		}
 		return c.json({ conversation })
+	})
+
+	// Move the conversation onto the previous or next variant of one message. This
+	// is what the `< 1/3 >` control calls: it rewrites a single pointer, so no
+	// message is copied, nothing is deleted, and paging back returns to the branch
+	// untouched.
+	app.post("/conversations/:id/messages/:messageId/branch", async (c) => {
+		const body = objectBody(await readJson(c.req.raw))
+		const direction = optionalString(body, "direction", 8)
+		if (direction !== "prev" && direction !== "next") {
+			throw new ChatRequestError("direction must be prev or next")
+		}
+		const result = switchChatBranch(c.req.param("id"), c.req.param("messageId"), direction)
+		if (result === null) {
+			return c.json({ error: { message: "message not found", type: "not_found" } }, 404)
+		}
+		// The message is real but has no neighbour that way. A 404 would suggest the
+		// message itself was gone and send the client resyncing for nothing.
+		if (result === "no_sibling") {
+			return c.json({ error: { message: "no branch in that direction", type: "conflict" } }, 409)
+		}
+		return c.json({ conversation: result })
+	})
+
+	// Record an edited wording as another variant of a message, with no generation.
+	// Editing an assistant turn takes this path; editing a user turn goes over the
+	// socket instead, because it has to be answered.
+	app.post("/conversations/:id/messages/:messageId/variant", async (c) => {
+		const body = objectBody(await readJson(c.req.raw))
+		const text = optionalString(body, "text", MAX_CHAT_JSON_REQUEST_BYTES)?.trim()
+		if (!text) throw new ChatRequestError("text is required")
+		const conversation = addChatMessageVariant({
+			conversationId: c.req.param("id"),
+			messageId: c.req.param("messageId"),
+			text,
+		})
+		if (!conversation) {
+			return c.json({ error: { message: "message not found", type: "not_found" } }, 404)
+		}
+		return c.json({ conversation }, 201)
 	})
 
 	app.post("/conversations/:id/fork", async (c) => {

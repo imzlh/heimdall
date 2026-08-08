@@ -22,6 +22,7 @@ import {
 } from "../../core/probe/save.ts"
 import { probeChannel } from "../../core/probe/capability.ts"
 import { probeOne } from "../../router/probe.ts"
+import { healthProtocols, redeemHealth } from "../../router/health.ts"
 import {
 	isPluginSecretKey,
 	isPluginUrlKey,
@@ -866,6 +867,7 @@ export function createChannelsApp(): Hono {
 			}, 400)
 		}
 		const channel = buildChannel(input, existing)
+		const enablesUnlimitedRetry = existing.cooldownMs !== 0 && channel.cooldownMs === 0
 		const recordError = channelRecordError(channel)
 		if (recordError) {
 			return c.json({ error: { message: recordError, type: "invalid_request_error" } }, 400)
@@ -905,6 +907,10 @@ export function createChannelsApp(): Hono {
 			const updated = await updateChannelIfCurrent(channel, existingEntry.versionstamp!)
 			if (!updated) return validationError(c, new ChannelWriteConflictError(id))
 			invalidateModelCatalog()
+			// A newly enabled zero-cooldown policy must take effect immediately, even
+			// when an older policy left this channel in cooldown/dead. Redemption is
+			// not recorded as an upstream success.
+			if (enablesUnlimitedRetry) await redeemHealth(channel)
 			const [health, capabilities, checkin, balance, committed] = await Promise.all([
 				getHealth(id),
 				getCapabilities(id),
@@ -960,6 +966,45 @@ export function createChannelsApp(): Hono {
 		invalidateModelCatalog()
 		log.info("channel deleted", { channelId: id })
 		return c.json({ ok: true })
+	})
+
+	// Operator-forced recovery. Unlike a probe, redemption does not contact the
+	// upstream: it clears every protocol-scoped bench immediately and lets the
+	// next real request provide the authoritative health signal.
+	app.post("/:id/redeem", async (c) => {
+		const id = c.req.param("id")
+		const idError = idParamError(id)
+		if (idError) {
+			return c.json({ error: { message: idError, type: "invalid_request_error" } }, 400)
+		}
+		const channel = await getChannel(id)
+		if (!channel) return c.json({ error: { message: "channel not found", type: "not_found" } }, 404)
+
+		const protocols = healthProtocols(channel)
+		await redeemHealth(channel)
+		const [current, health, capabilities, checkin, balance] = await Promise.all([
+			getChannelEntry(id),
+			getHealth(id),
+			getCapabilities(id),
+			getCheckinState(id),
+			getBalanceSnapshot(id),
+		])
+		if (!current.value) {
+			return c.json(
+				{ error: { message: "channel was deleted during redemption", type: "not_found" } },
+				404,
+			)
+		}
+		log.info("channel health redeemed", { channelId: id, protocols })
+		return c.json({
+			channel: serializeChannel(current.value, {
+				health: health ?? undefined,
+				capabilities: capabilities ?? undefined,
+				lastCheckinAt: checkin?.lastCheckinAt,
+				balance: balance ?? undefined,
+				version: current.versionstamp ?? undefined,
+			}),
+		})
 	})
 
 	// Manual re-probe (recovery / capability refresh) without changing config.

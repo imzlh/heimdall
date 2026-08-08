@@ -813,14 +813,24 @@ Deno.test("hostile: non-standard 4xx/5xx bodies are converted to the gateway env
 				)
 				assertEquals(typeof parsed?.error?.type, "string")
 				if (res.status === 503) {
-					// Router-level exhaustion. `tried` must name the channel and the
-					// status it gave, otherwise a failing channel is invisible.
-					assertEquals(parsed.error.message, "no available upstream")
+					// The first 5xx contacts a normally selectable channel. It puts that
+					// channel into cooldown, so the next 5xx is a deliberate last-resort
+					// attempt on the same benched route and gets the more specific diagnosis.
+					assertEquals(
+						parsed.error.message,
+						mode === "text-500"
+							? "all upstreams failed"
+							: "the only upstream was cooling down and failed",
+					)
 					assert(
 						Array.isArray(parsed.tried) && parsed.tried.length > 0,
 						`${mode}: the upstream must have been contacted, not skipped: ${body}`,
 					)
 					assertStringIncludes(String(parsed.tried[0]), mode === "text-500" ? ":500" : ":503")
+					if (mode === "html-503") {
+						assertEquals(Array.isArray(parsed.excluded) && parsed.excluded.length, 1)
+						assertStringIncludes(String(parsed.excluded[0]), ":openai:cooldown")
+					}
 				}
 			}
 			await assertNoSuccesses(gw)

@@ -267,6 +267,11 @@ Deno.test("chat ws: send streams deltas and finishes with done", async () => {
 						timeoutMs: 15_000,
 						what: "user and assistant message events",
 					})
+					// Wait for the right-hand side of the ordering assertion too. Immediately
+					// after the two rows arrive, `findIndex(delta)` is legitimately -1; treating
+					// that as "delta arrived first" makes a faster test runner fail the exact
+					// healthy ordering it is meant to prove.
+					await socket.waitEvent("delta")
 					const messages = socket.events.filter((e) => e.type === "message")
 					assertEquals(messages.length, 2, "exactly the user and assistant rows are announced")
 					assert(

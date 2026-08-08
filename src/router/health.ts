@@ -24,9 +24,9 @@ import { getKv, KV_KEYS } from "../store/kv.ts"
  *     persisted from the hot selection path (no write-on-read).
  *   - No status is terminal. `dead` is the longest bench available, not a
  *     grave: it decays back to `uncertain` after `DEAD_RECOVERY_MS`, and only
- *     data-plane failures can put a channel there in the first place. There is
- *     no operator-facing health reset, so any state a channel can reach without
- *     human help must also be one it can leave without human help.
+ *     data-plane failures can put a channel there in the first place. The admin
+ *     redemption action can reset health immediately, but every state must also
+ *     remain recoverable without human help.
  */
 
 export type FailureKind =
@@ -72,13 +72,14 @@ export const DEAD_ESCALATION_THRESHOLD = 8
 export const AUTH_DEAD_THRESHOLD = 2
 
 /**
- * Floor for any cooldown produced by a failure transition.
+ * Floor for any computed cooldown produced by a failure transition.
  *
  * A cooldown that expires at (or before) the instant it is written is not a
  * cooldown: `promoteExpired` immediately turns it into `uncertain`, so the
  * channel that just failed is back in rotation on the very next selection. That
- * turns a hard-failing upstream into a hot retry loop. Every failure therefore
- * benches the channel for at least this long.
+ * turns a hard-failing upstream into a hot retry loop. Computed cooldowns
+ * therefore use this floor. An explicit channel-level `cooldownMs: 0` is the
+ * operator-controlled exception: it keeps the channel selectable immediately.
  */
 export const MIN_COOLDOWN_MS = 1_000
 
@@ -256,6 +257,26 @@ export function healthAfterSuccess(
 	}
 }
 
+/**
+ * Pure operator-redemption transition. Redemption is permission to try the
+ * channel again, not evidence that the upstream succeeded, so observation
+ * timestamps and quota metadata are deliberately preserved.
+ */
+export function healthAfterRedemption(
+	id: string,
+	prior: ChannelHealth | null,
+): ChannelHealth {
+	const current = prior ?? initialHealth(id)
+	return {
+		...current,
+		channelId: id,
+		status: "available",
+		consecutiveFailures: 0,
+		cooldownUntil: undefined,
+		lastError: undefined,
+	}
+}
+
 /** Pure failure transition shared by ordinary traffic and atomic probe commits. */
 export function healthAfterFailure(
 	channel: Channel,
@@ -283,24 +304,39 @@ export function healthAfterFailure(
 	// upstream looks unreachable is correct — but the verdict that removes a
 	// channel from selection outright waits for real traffic.
 	const threshold = dead ? AUTH_DEAD_THRESHOLD : DEAD_ESCALATION_THRESHOLD
-	const escalate = !opts.probe && failures >= threshold
+	// A finite channel-level value is an explicit operator policy. Zero means
+	// no bench at all: keep the failure evidence, but leave the route in the
+	// lower-ranked `uncertain` tier so another healthy channel still wins.
+	// Positive values are used verbatim and are neither jittered nor capped.
+	const fixed = channel.cooldownMs !== undefined && Number.isFinite(channel.cooldownMs) &&
+			channel.cooldownMs >= 0
+		? channel.cooldownMs
+		: undefined
+	// `cooldownMs: 0` waives the timed bench, not the verdict. The two are
+	// different claims: a cooldown says "not this second", while `dead` says the
+	// route is broken in a way retrying cannot fix. An operator asking for no
+	// cooldown is asking for the first — a 503 or a timeout should be retried
+	// immediately rather than benched — and eight of those still must not convert
+	// "always retry" into thirty minutes of "no available upstream".
+	//
+	// Persistent-class evidence is exempt. Only 401/403 reaches here with `dead`
+	// set, and `classifyFailure` has already diverted the 403-that-means-quota
+	// case to `rate_limit`, so what remains is a credential that is genuinely
+	// wrong. That does not recover by being retried: honouring the waiver would
+	// spend a real request on a certain 401 on every selection, forever, while
+	// another channel in the pool could have answered. `DEAD_RECOVERY_MS` decay
+	// still applies, so a replaced key needs no operator action to come back.
+	const escalate = (fixed !== 0 || dead) && !opts.probe && failures >= threshold
 	let status: HealthStatus
 	let cooldownUntil: number | undefined
 	if (escalate) {
 		status = "dead"
 		cooldownUntil = undefined
+	} else if (fixed === 0) {
+		status = "uncertain"
+		cooldownUntil = undefined
 	} else {
 		status = "cooldown"
-		// A fixed cooldown of 0 (or a negative/garbage value) is NOT an operator
-		// asking for "no cooldown" — honoring it produced an already-expired
-		// cooldown and effectively removed backoff for that channel. Treat it as
-		// "unset" and fall back to the computed backoff, which is also what a
-		// channel without the override gets. Any positive fixed value is used
-		// verbatim: it is authoritative, so it is neither jittered nor capped.
-		const fixed = channel.cooldownMs !== undefined && Number.isFinite(channel.cooldownMs) &&
-				channel.cooldownMs > 0
-			? channel.cooldownMs
-			: undefined
 		// Same reasoning for `Retry-After: 0`, which some upstreams send while
 		// still refusing traffic.
 		const retryAfterMs = info.retryAfterMs !== undefined &&
@@ -309,8 +345,8 @@ export function healthAfterFailure(
 			: undefined
 		// Retry-After and operator-configured fixed cooldowns are authoritative;
 		// only the computed backoff gets jitter to avoid synchronized recovery.
-		const ms = retryAfterMs ??
-			fixed ??
+		const ms = fixed ??
+			retryAfterMs ??
 			Math.max(MIN_COOLDOWN_MS, jitteredMs(backoffMs(baseCooldownMs(kind), failures), rng))
 		cooldownUntil = now + ms
 	}
@@ -465,6 +501,56 @@ export async function recordSuccess(
 		(prior) => healthAfterSuccess(channel.id, prior, opts, now),
 		channel,
 	)
+}
+
+/**
+ * Atomically redeem a channel and every configured protocol health row.
+ *
+ * This is intentionally separate from `recordSuccess`: an operator action must
+ * not fabricate `lastSuccessAt`, overwrite probe evidence, or erase observed
+ * rate-limit metadata. All rows commit together so split-origin channels can
+ * never be left half-redeemed.
+ */
+export async function redeemHealth(channel: Channel): Promise<ChannelHealth> {
+	const kv = getKv()
+	const protocols = healthProtocols(channel)
+
+	for (let attempt = 0; attempt < 8; attempt++) {
+		const channelEntry = await kv.get<Channel>(KV_KEYS.channel(channel.id))
+		if (!channelEntry.value) return initialHealth(channel.id)
+		if (!deepEqual(channelEntry.value, channel)) {
+			return (await kv.get<ChannelHealth>(KV_KEYS.health(channel.id))).value ??
+				initialHealth(channel.id)
+		}
+		const [aggregateEntry, ...protocolEntries] = await Promise.all([
+			kv.get<ChannelHealth>(KV_KEYS.health(channel.id)),
+			...protocols.map((protocol) =>
+				kv.get<ChannelHealth>(KV_KEYS.protocolHealth(channel.id, protocol))
+			),
+		])
+		const aggregatePrior = aggregateEntry.value ?? initialHealth(channel.id)
+		const states = protocolEntries.map((entry) =>
+			healthAfterRedemption(
+				channel.id,
+				entry.value ?? (protocols.length === 1 ? aggregatePrior : initialHealth(channel.id)),
+			)
+		)
+		const aggregate = protocols.length === 0
+			? healthAfterRedemption(channel.id, aggregatePrior)
+			: aggregateProtocolHealth(channel.id, states)
+
+		let atomic = kv.atomic().check(channelEntry).check(aggregateEntry)
+		for (const entry of protocolEntries) atomic = atomic.check(entry)
+		for (let index = 0; index < protocols.length; index++) {
+			atomic = atomic.set(
+				KV_KEYS.protocolHealth(channel.id, protocols[index]),
+				states[index],
+			)
+		}
+		const result = await atomic.set(KV_KEYS.health(channel.id), aggregate).commit()
+		if (result.ok) return aggregate
+	}
+	throw new Error(`health redemption contention for channel ${channel.id}`)
 }
 
 export async function recordFailure(

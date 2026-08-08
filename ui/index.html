@@ -4,7 +4,7 @@
 		<meta charset="UTF-8">
 		<meta name="viewport" content="width=device-width, initial-scale=1.0">
 		<title>Heimdall</title>
-		<link rel="stylesheet" href="/ui/style.css?v=20260804-8">
+		<link rel="stylesheet" href="/ui/style.css?v=20260805-25">
 		<link rel="stylesheet" href="/ui/refresh.css?v=20260804-8">
 		<script src="/ui/theme.js"></script>
 
@@ -12,7 +12,7 @@
 		<script defer src="https://cdn.jsdelivr.net/npm/alpinejs@3/dist/cdn.min.js"></script>
 		<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.min.js"></script>
 		<script src="/ui/utils.js?v=20260804-8"></script>
-		<script src="/ui/app.js?v=20260804-8"></script>
+		<script src="/ui/app.js?v=20260807-1"></script>
 	</head>
 
 	<body x-data="app()" x-init="init()">
@@ -121,7 +121,7 @@
 						<div class="token-panel-head">
 							<div>
 								<div class="eyebrow">Usage Trend</div>
-								<h3>用量趋势（按自然日）</h3>
+								<h3>近 7 天用量趋势</h3>
 							</div>
 							<div class="token-total"
 								x-text="fmtTokens(stats?.summary?.today?.totalTokens ?? 0)"></div>
@@ -160,7 +160,7 @@
 									</div>
 									<div class="rank-bar">
 										<div class="rank-bar-fill"
-											:style="`width:${usageBarPct(modelTotalTokens(item), modelTotalTokens(rankedModels()[0]))}%`"></div>
+											:style="`width:${usageBarPct(item.requestCount, rankedModels()[0]?.requestCount)}%`"></div>
 									</div>
 									<div class="rank-meta">
 										<span x-text="`In ${fmtTokens(item.inputTokens)}`"></span>
@@ -171,7 +171,7 @@
 							</template>
 						</div>
 						<p class="empty" x-show="!rankedModels().length">
-                        暂无模型统计。通过代理调用任意模型后，这里会按 Token 用量排行。
+                        暂无模型统计。通过代理调用任意模型后，这里会按调用次数排行。
                     </p>
 					</div>
 				</div>
@@ -352,19 +352,13 @@
 									title="刷新余额" aria-label="刷新余额">
 									<i data-lucide="wallet" aria-hidden="true"></i>
 								</button>
-								<button type="button" @click.stop="resetCooldown(ch.id)"
-									x-show="channelStates[ch.id]?.cooldownUntil > Date.now()" class="icon-btn warn"
-									:disabled="channelActionLoading[ch.id]"
-									:aria-disabled="Boolean(channelActionLoading[ch.id])"
-									title="解除冷却" aria-label="解除冷却">
-									<i data-lucide="snowflake" aria-hidden="true"></i>
-								</button>
 								<button type="button" @click.stop="redeemChannel(ch.id)"
-									x-show="channelStates[ch.id]?.status !== 'available'"
+									x-show="ch.enabled && channelStates[ch.id]?.status !== 'available'"
+									class="icon-btn warn"
 									:disabled="channelActionLoading[ch.id]"
 									:aria-disabled="Boolean(channelActionLoading[ch.id])"
-									class="icon-btn" title="重新探测渠道" aria-label="重新探测渠道">
-									<i data-lucide="refresh-cw" aria-hidden="true"></i>
+									title="赎回冷却账号" aria-label="赎回冷却账号">
+									<i data-lucide="unlock" aria-hidden="true"></i>
 								</button>
 								<button type="button" @click.stop="resetUsage(ch.id)" class="icon-btn"
 									title="重置用量计数"
@@ -491,12 +485,12 @@
 												:aria-label="ch.enabled ? '停用渠道' : '启用渠道'">
 												<i data-lucide="power" aria-hidden="true"></i>
 											</button>
-											<button type="button" @click="redeemChannel(ch.id)" class="icon-btn"
+											<button type="button" @click="redeemChannel(ch.id)" class="icon-btn warn"
 												:disabled="channelActionLoading[ch.id]"
 												:aria-disabled="Boolean(channelActionLoading[ch.id])"
 												x-show="ch.enabled && channelStates[ch.id]?.status !== 'available'"
-												title="重新探测渠道" aria-label="重新探测渠道">
-												<i data-lucide="refresh-cw" aria-hidden="true"></i>
+												title="赎回冷却账号" aria-label="赎回冷却账号">
+												<i data-lucide="unlock" aria-hidden="true"></i>
 											</button>
 											<button type="button" @click="confirmDelete(ch)" class="icon-btn danger"
 												title="删除渠道" :disabled="channelActionLoading[ch.id]"
@@ -559,12 +553,12 @@
 									:aria-label="ch.enabled ? '停用渠道' : '启用渠道'">
 									<i data-lucide="power" aria-hidden="true"></i>
 								</button>
-								<button type="button" @click="redeemChannel(ch.id)" class="icon-btn"
+								<button type="button" @click="redeemChannel(ch.id)" class="icon-btn warn"
 									:disabled="channelActionLoading[ch.id]"
 									:aria-disabled="Boolean(channelActionLoading[ch.id])"
 									x-show="ch.enabled && channelStates[ch.id]?.status !== 'available'"
-									title="重新探测渠道" aria-label="重新探测渠道">
-									<i data-lucide="refresh-cw" aria-hidden="true"></i>
+									title="赎回冷却账号" aria-label="赎回冷却账号">
+									<i data-lucide="unlock" aria-hidden="true"></i>
 								</button>
 								<button type="button" @click="confirmDelete(ch)" class="icon-btn danger"
 									title="删除渠道"
@@ -748,6 +742,83 @@
                             <code>Authorization: Bearer</code>。留空并保存即可清除。
                         </small>
 						</div>
+					</fieldset>
+
+					<fieldset>
+						<legend>聊天工具</legend>
+						<div class="form-row">
+							<label for="settings-web-search-enabled">网页搜索</label>
+							<label class="switch settings-switch">
+								<input type="checkbox" id="settings-web-search-enabled"
+									x-model="settings.webSearchEnabled"
+									@change="settings.webSearchAutomatic = false">
+								<span class="slider" aria-hidden="true"></span>
+							</label>
+							<small>向聊天模型提供 <code>web_search</code>。建议配置 <code>TAVILY_API_KEY</code>；没有 key 时启用会使用易受反爬限制的免 key 回退。</small>
+						</div>
+						<div class="form-row">
+							<label for="settings-fetch-url-enabled">读取网页</label>
+							<label class="switch settings-switch">
+								<input type="checkbox" id="settings-fetch-url-enabled"
+									x-model="settings.fetchUrlEnabled">
+								<span class="slider" aria-hidden="true"></span>
+							</label>
+							<small>向聊天模型提供 <code>fetch_url</code>。它只读取用户给出的 URL 或搜索结果 URL；在还没有可用 URL 时不会出现在该轮工具列表中。</small>
+						</div>
+						<div class="form-row">
+							<label for="settings-memory-enabled">长期记忆</label>
+							<label class="switch settings-switch">
+								<input type="checkbox" id="settings-memory-enabled"
+									x-model="settings.memoryEnabled">
+								<span class="slider" aria-hidden="true"></span>
+							</label>
+							<small>提供 <code>remember</code>；有已保存记忆时同时提供 <code>forget</code>。记忆跨会话持久化，默认关闭。</small>
+						</div>
+						<section class="memory-manager" aria-labelledby="memory-list-title"
+							:aria-busy="memoryLoading || memoryClearing">
+							<div class="memory-manager-head">
+								<div>
+									<h3 id="memory-list-title">已保存的记忆</h3>
+									<span x-text="memoryLimit ? `${memoryCount} / ${memoryLimit}` : `${memoryCount} 条`"></span>
+									<span class="memory-stale" x-show="hasLoadError('memory')">数据可能已过期</span>
+								</div>
+								<div class="memory-manager-actions">
+									<button type="button" class="btn outline" @click="loadMemory()"
+										:disabled="memoryLoading || memoryClearing">
+										<i data-lucide="rotate-cw" aria-hidden="true"></i>
+										<span x-text="memoryLoading ? '读取中…' : '刷新'"></span>
+									</button>
+									<button type="button" class="btn danger" @click="clearMemory()"
+										:disabled="memoryLoading || memoryClearing || memoryNotes.length === 0">
+										<i data-lucide="trash-2" aria-hidden="true"></i>
+										<span x-text="memoryClearing ? '清空中…' : '清空'"></span>
+									</button>
+								</div>
+							</div>
+							<div class="memory-skeleton" x-show="memoryLoading && memoryNotes.length === 0" aria-hidden="true">
+								<span></span><span></span><span></span>
+							</div>
+							<p class="memory-empty" x-show="!memoryLoading && !hasLoadError('memory') && memoryNotes.length === 0">
+								还没有长期记忆。模型通过 <code>remember</code> 保存后会显示在这里。
+							</p>
+							<ul class="memory-list" x-show="memoryNotes.length > 0">
+								<template x-for="note in memoryNotes" :key="note.id">
+									<li>
+										<div class="memory-copy">
+											<p x-text="note.content"></p>
+											<time :datetime="memoryTimestamp(note)"
+												:title="fmtTime(note.createdAt)" x-text="fmtRelativeTime(note.createdAt)"></time>
+										</div>
+										<button type="button" class="icon-btn danger" @click="deleteMemory(note)"
+											:disabled="memoryClearing || memoryActionLoading[note.id]"
+											:title="memoryActionLoading[note.id] ? '删除中…' : '删除这条记忆'"
+											:aria-label="memoryActionLoading[note.id] ? '正在删除记忆' : `删除记忆：${note.content}`">
+											<i data-lucide="trash-2" aria-hidden="true"></i>
+										</button>
+									</li>
+								</template>
+							</ul>
+						</section>
 					</fieldset>
 
 					<fieldset>
@@ -1004,7 +1075,7 @@
 						<div class="form-row form-row-hint">
 							<span></span>
 							<small>
-                        <code>0</code>表示无限重试；其他值必须带单位。开启后 <code>401</code>会按限流处理。
+						<code>0</code>表示失败后无限重试、不进入冷却；其他值必须带单位。开启后 <code>401</code>会按限流处理。
                     </small>
 						</div>
 						<div class="form-row form-row-block">

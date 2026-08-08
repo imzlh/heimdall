@@ -424,6 +424,12 @@ Deno.test({
 			// Search is deliberately absent rather than false: unset means "on if a
 			// search key is configured", which false would destroy.
 			assertEquals(initial.webSearchEnabled, undefined)
+			const listed = await app.request("/")
+			const listedBody = await listed.json() as {
+				settings: { webSearchEffective: boolean; webSearchAutomatic: boolean }
+			}
+			assertEquals(typeof listedBody.settings.webSearchEffective, "boolean")
+			assertEquals(listedBody.settings.webSearchAutomatic, true)
 
 			const saved = await app.request("/", {
 				method: "PUT",

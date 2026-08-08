@@ -1240,6 +1240,16 @@ body[x-data="chat()"] {
 	color: var(--danger, #ef4444);
 }
 
+/* 计数器跟着扁平化后的图标按钮走：无边框、无底色、静音字色。
+   宽度不锁死 32px（那是图标方块的尺寸），否则 "10/12" 这类两位数会被裁。 */
+.msg-actions .msg-branch-counter {
+	height: 32px;
+	min-height: 32px;
+	padding: 0 4px;
+	border: 0;
+	background: transparent;
+}
+
 .msg-actions svg {
 	width: 16px;
 	height: 16px;
@@ -1606,18 +1616,9 @@ body[x-data="chat()"] {
 	}
 }
 
-/* Composer island — final cascade authority. This file loads after chat.css.
-   Its resting form is intentionally quieter and narrower than the transcript:
-   one compact place to write, rather than a second toolbar across the page.
-
-   This rule owns the composer's transition, and it loads after `chat.css` at a
-   higher specificity — so every property that animates on the island has to be
-   listed *here*. `grid-template-rows` in particular: declaring it in `chat.css`
-   had no effect at all, because this shorthand replaced that transition
-   wholesale and the question panel's height snapped open instead of growing.
-   Width and height share one duration and curve so the island expands sideways
-   and upward as a single movement. The reduced-motion reset above already
-   neutralizes all of it with `!important`. */
+/* Composer island — final cascade authority. The dock slot in chat.css owns the
+   vertical reveal; width uses the same duration and curve so both dimensions read
+   as one continuous expansion from the input field. */
 .input-area .composer-island {
 	width: min(480px, 100%);
 	border: 1px solid color-mix(in srgb, var(--text) 6%, transparent);
@@ -1628,8 +1629,6 @@ body[x-data="chat()"] {
 		0 1px 0 rgba(255, 255, 255, 0.04) inset;
 	transition:
 		width var(--island-duration, 420ms) var(--island-ease, cubic-bezier(0.32, 0.72, 0, 1)),
-		grid-template-rows var(--island-duration, 420ms)
-		var(--island-ease, cubic-bezier(0.32, 0.72, 0, 1)),
 		border-radius var(--island-duration, 420ms)
 		var(--island-ease, cubic-bezier(0.32, 0.72, 0, 1)),
 		transform 280ms cubic-bezier(0.16, 1, 0.3, 1),
@@ -1638,12 +1637,8 @@ body[x-data="chat()"] {
 		box-shadow 280ms ease;
 }
 
-/* Focus widens the island. The travel is deliberately large — 480 → 720 is a
-   third of the resting width, so the expansion is legible as movement rather than
-   as a subtle nudge; earlier steps of ~70px were too small to read at all.
-   Scoped away from `.is-asking` because a pending question sets its own, wider
-   width in `chat.css`; without the guard the two rules fought and focusing the
-   composer mid-question snapped it narrower. */
+/* Focus widens the resting input. While asking, the question owns the larger
+   width so focusing the textarea cannot make the island snap narrower. */
 .input-area .composer-island:not(.is-asking):focus-within {
 	width: min(720px, 100%);
 	transform: translateY(-1px);
@@ -1657,8 +1652,6 @@ body[x-data="chat()"] {
 	width: min(860px, 100%);
 }
 
-/* Focus feedback still applies while answering — only the width is left to the
-   question's own rule, so the island does not shrink under the panel it opened. */
 .input-area .composer-island.is-asking:focus-within {
 	transform: translateY(-1px);
 	border-color: color-mix(in srgb, var(--accent) 26%, var(--border));

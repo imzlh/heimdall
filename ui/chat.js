@@ -67,6 +67,9 @@ marked.use({ renderer })
 // the reader's disclosure choice outside that subtree so an expanded long
 // thought does not snap closed on every streaming update.
 const openReasoningIds = new Set()
+const messageRenderTimers = new WeakMap()
+const textRenderValues = new WeakMap()
+const textRenderTimers = new WeakMap()
 document.addEventListener("toggle", (event) => {
 	const disclosure = event.target
 	if (!(disclosure instanceof HTMLDetailsElement)) return
@@ -179,7 +182,7 @@ function nextPaint() {
 async function waitForConversationExit() {
 	if (globalThis.matchMedia?.("(prefers-reduced-motion: reduce)").matches) return
 	await nextPaint()
-	await delay(150)
+	await delay(190)
 }
 
 /** Exponential backoff with ±30% jitter, clamped to the configured ceiling. */
@@ -219,9 +222,61 @@ function apiErrorDetail(payload) {
 	return ""
 }
 
+/**
+ * Chinese copy for a gateway refusal that never reached an upstream.
+ *
+ * These 503s carry no provider error to relay — the gateway's own English
+ * sentence is the entire diagnosis, and it is the one error the reader is most
+ * likely to hit while setting a channel up. Matched on the wording `forward.ts`
+ * produces; anything unrecognised falls through to showing that wording as-is,
+ * which is still more than the generic line says.
+ */
+function upstreamRefusalText(detail) {
+	if (!detail) return ""
+	if (detail.includes("no endpoint that can carry")) {
+		return "渠道能提供这个模型，但探测未确认它有可用的对话端点。请在渠道页重新探测，或手动勾选对应端点"
+	}
+	if (detail.includes("capability probe could not reach")) {
+		return "渠道已配置但上次探测无法连通。请检查 Base URL、密钥与网络后重新探测"
+	}
+	if (detail.includes("no upstream serves this model")) {
+		return "没有渠道提供这个模型。模型列表可能已过期，请重新探测渠道"
+	}
+	if (detail.includes("no upstream is configured for the protocol")) {
+		return "没有渠道配置这个请求所需的协议"
+	}
+	// Matched on the full phrase, not the bare word: an upstream message that
+	// happens to mention "disabled" for an unrelated reason must fall through and
+	// be shown verbatim rather than be relabelled as a channel switched off.
+	if (detail.includes("that serves this model is disabled")) {
+		return "能提供这个模型的渠道都被停用了"
+	}
+	if (detail.includes("all matching upstreams are dead")) {
+		return "能提供这个模型的渠道都已被判定为不可用。请检查密钥后在渠道页恢复"
+	}
+	if (detail.includes("cooling down and failed")) {
+		return "唯一可用渠道正在冷却期，重试后仍失败，请稍后再试"
+	}
+	if (detail.includes("all upstreams failed")) return "所有渠道都尝试过且都失败了"
+	// The plural form is checked first: "every upstream is rate limited" contains
+	// the singular phrase, so the narrower match has to win or it is never reached.
+	// Neither says "try later" — the caller appends the provider's own estimate.
+	if (detail.includes("every upstream is rate limited")) {
+		return "所有渠道都已触发限流"
+	}
+	if (detail.includes("the only upstream is rate limited")) {
+		return "唯一可用渠道已触发限流。这个模型只配了一个渠道，没有别的渠道可切换"
+	}
+	return ""
+}
+
 /** Translate transport failures into actionable Chinese copy. */
 function httpErrorText(status, detail = "", retryAfter = null) {
 	const wait = Number(retryAfter)
+	// Both statuses can carry a gateway refusal: a pool that is entirely rate
+	// limited answers 429, everything else answers 503.
+	const refusal = status === 503 || status === 429 ? upstreamRefusalText(detail) : ""
+	const waitHint = Number.isFinite(wait) && wait > 0 ? `，请等待约 ${Math.ceil(wait)} 秒后重试` : ""
 	const base = status === 400
 		? "请求不合法：请检查输入内容后重试"
 		: status === 401
@@ -233,17 +288,30 @@ function httpErrorText(status, detail = "", retryAfter = null) {
 		: status === 413
 		? `内容过大：超出服务端上限（单文件最大 ${formatBytes(MAX_ASSET_BYTES)}），请压缩或拆分后重试`
 		: status === 429
-		? (Number.isFinite(wait) && wait > 0
-			? `请求过于频繁：已触发限流，请等待约 ${Math.ceil(wait)} 秒后重试`
-			: "请求过于频繁：已触发限流，请稍后重试")
+		// The gateway's own sentence says which upstreams were limited and whether
+		// there was anywhere to fail over to — the part that explains why a request
+		// came back immediately instead of being retried. Prefer it over the generic
+		// line, but keep the provider's own wait estimate, which it does not carry.
+		? (refusal
+			? `请求过于频繁：${refusal}${waitHint}`
+			: `请求过于频繁：已触发限流${waitHint || "，请稍后重试"}`)
 		: status === 503
-		? "服务不可用：当前没有可用渠道，请检查渠道是否启用/健康后重试"
+		// The gateway's own message is the whole diagnosis: nothing upstream was
+		// contacted, so there is no provider error to relay. It separates a benched
+		// channel from a probe that never confirmed a chat endpoint from a model no
+		// channel serves — the generic line below reads as "enabled/healthy?", which
+		// is the right thing to check for only one of them.
+		? (refusal
+			? `服务不可用：${refusal}`
+			: "服务不可用：当前没有可用渠道，请检查渠道是否启用/健康后重试")
 		: status === 502 || status === 504
 		? "上游无响应：网关超时，请稍后重试"
 		: status >= 500
 		? "服务端错误：请稍后重试，或查看服务日志定位原因"
 		: `请求失败（HTTP ${status}）`
-	const extra = detail ? detail.slice(0, 160) : ""
+	// Recognised refusals are already stated in full above; appending the English
+	// original would only repeat it. An unrecognised detail still gets shown.
+	const extra = refusal ? "" : detail ? detail.slice(0, 160) : ""
 	return extra && !base.includes(extra) ? `${base}（${extra}）` : base
 }
 
@@ -398,6 +466,10 @@ function chat() {
 		modelList: [],
 		loading: true,
 		conversationLoading: false,
+		askPresentationPart: null,
+		askPresentationVisible: false,
+		askPresentationAnswers: {},
+		askPresentationTimer: null,
 		conversationsFailed: false,
 		streaming: false,
 		sidebarCollapsed: window.matchMedia("(max-width: 980px)").matches ||
@@ -405,8 +477,10 @@ function chat() {
 		showSys: readPref("hm_chat_showsys") === "1",
 		error: "",
 		toastMsg: "",
+		toastTimer: null,
 		theme: "dark",
 		editor: { open: false, idx: -1, text: "", role: "user", saving: false },
+		imagePreview: { open: false, items: [], index: 0, trigger: null },
 		ws: null,
 		wsOpening: null,
 		wsIntentionalClose: false,
@@ -414,6 +488,13 @@ function chat() {
 		lastNotice: "",
 		reconnect: { attempt: 0, timer: null, active: false },
 		resyncing: false,
+		// True when the server is still generating but this page no longer owns
+		// the socket that started the run. REST resync keeps the stop/send controls
+		// aligned with that server-owned state until a terminal message appears.
+		detachedRun: false,
+		// A stop clicked while disconnected is intent, not a no-op. Keep it until a
+		// replacement socket can adopt and abort the detached server run.
+		detachedStopRequested: false,
 		/** Generation counter; stale conversation responses are discarded. */
 		convGeneration: 0,
 		convAbort: null,
@@ -424,11 +505,13 @@ function chat() {
 		atBottom: true,
 		pendingBelow: false,
 		scrollBound: false,
-		jumpEl: null,
+		askDockResizeTimer: null,
 		badFrames: 0,
 		badFrameNotifiedAt: 0,
 		settingsSaveQueues: {},
 		askDrafts: {},
+		referenceStripResizeTimer: null,
+		editorResetTimer: null,
 
 		async init() {
 			this.theme = readPref("hm_theme", "dark") === "light" ? "light" : "dark"
@@ -448,9 +531,18 @@ function chat() {
 			this.$watch("model", (v) => writePref("hm_model", v))
 			this.$watch("sidebarCollapsed", (v) => writePref("hm_chat_sidebar", v ? "1" : "0"))
 			this.$watch("showSys", (v) => writePref("hm_chat_showsys", v ? "1" : "0"))
-			this.$nextTick(() => this.bindScrollTracking())
+			this.$watch("pendingAskPart", (part) => this.syncAskPresentation(part))
+			this.$watch("selectedAssets.length", () => this.syncReferenceStripHeight())
+			this.syncAskPresentation(this.pendingAskPart)
+			this.$nextTick(() => {
+				this.bindScrollTracking()
+				this.syncReferenceStripHeight(true)
+			})
 			globalThis.addEventListener("online", () => {
 				if (this.connection === "failed") this.retryConnection()
+			})
+			globalThis.addEventListener("resize", () => this.syncReferenceStripHeight(true), {
+				passive: true,
 			})
 		},
 
@@ -532,6 +624,7 @@ function chat() {
 
 		async switchConversation(id, prefetched = null, skipCurrentSave = false) {
 			if (!id) return
+			if (this.imagePreview.open) this.closeImagePreview()
 			if (
 				!skipCurrentSave && id !== this.currentId &&
 				(this.streaming || this.pendingComposer)
@@ -549,7 +642,9 @@ function chat() {
 			this.convAbort = abort
 			const generation = ++this.convGeneration
 			this.discardAllDeltas()
-			this.uploadFailures = []
+			this.animateListRemoval(this.$refs.uploadFailureStrip, () => {
+				this.uploadFailures = []
+			})
 			this.currentId = id
 			this.error = ""
 			this.lastNotice = ""
@@ -579,7 +674,10 @@ function chat() {
 					: (this.modelList[0]?.id || "")
 				this.systemPrompt = this.currentConv.systemPrompt || ""
 				this.reasoningEffort = this.currentConv.reasoningEffort || "medium"
-				const hasPendingDraft = this.restoreDraft(id)
+				const hasPendingDraft = this.animateListRemoval(
+					this.$refs.referenceStrip,
+					() => this.restoreDraft(id),
+				)
 				this.upsertConversation(this.currentConv)
 				if (hasPendingDraft) void this.resyncCurrentConversation()
 				await nextPaint()
@@ -587,7 +685,6 @@ function chat() {
 				this.$nextTick(() => {
 					this.scrollToBottom()
 					this.autoResize(this.$refs.inputEl)
-					this.syncJumpButton()
 				})
 			} catch (err) {
 				if (isAbortError(err) || generation !== this.convGeneration) return
@@ -597,7 +694,7 @@ function chat() {
 			}
 		},
 
-		async deleteConversation(id) {
+		async deleteConversation(id, element = null) {
 			if (this.streaming || this.pendingComposer) {
 				this.toast("请先停止当前生成，再删除对话")
 				return
@@ -616,13 +713,16 @@ function chat() {
 			removePref(this.draftKey(id))
 			removePref(this.pendingDraftKey(id))
 			if (this.pendingComposer?.conversationId === id) this.pendingComposer = null
-			this.conversations = this.conversations.filter((c) => c.id !== id)
+			this.animateListRemoval(element, () => {
+				this.conversations = this.conversations.filter((c) => c.id !== id)
+			})
 			if (this.currentId === id) {
-				this.currentConv = null
-				this.currentId = null
 				if (this.conversations[0]) {
 					await this.switchConversation(this.conversations[0].id, null, true)
-				} else await this.newConversation()
+				} else {
+					this.currentId = null
+					if (!(await this.newConversation())) this.currentConv = null
+				}
 			}
 			this.toast("已删除")
 		},
@@ -768,6 +868,7 @@ function chat() {
 
 		upsertConversation(conv) {
 			if (!conv) return
+			const positions = this.conversationPositions()
 			const summary = {
 				id: conv.id,
 				title: conv.title,
@@ -783,6 +884,39 @@ function chat() {
 			if (idx >= 0) this.conversations.splice(idx, 1, summary)
 			else this.conversations.unshift(summary)
 			this.conversations.sort((a, b) => b.updatedAt - a.updatedAt)
+			this.animateConversationReorder(positions)
+		},
+
+		conversationPositions() {
+			const list = this.$refs.convList
+			if (!list || globalThis.matchMedia?.("(prefers-reduced-motion: reduce)").matches) {
+				return null
+			}
+			return new Map(
+				[...list.querySelectorAll("[data-conversation-id]")].map((element) => [
+					element.dataset.conversationId,
+					element.getBoundingClientRect(),
+				]),
+			)
+		},
+
+		animateConversationReorder(positions) {
+			if (!positions?.size) return
+			this.$nextTick(() => {
+				for (
+					const element of this.$refs.convList?.querySelectorAll("[data-conversation-id]") || []
+				) {
+					const previous = positions.get(element.dataset.conversationId)
+					if (!previous) continue
+					const next = element.getBoundingClientRect()
+					const y = previous.top - next.top
+					if (Math.abs(y) < 0.5) continue
+					element.animate(
+						[{ transform: `translateY(${y}px)` }, { transform: "translateY(0)" }],
+						{ duration: 260, easing: "cubic-bezier(.22,1,.36,1)" },
+					)
+				}
+			})
 		},
 
 		get currentMessages() {
@@ -807,6 +941,85 @@ function chat() {
 			)
 		},
 
+		askPresentationSlot() {
+			return this.$refs.askDockSlot || null
+		},
+
+		/**
+		 * The answer after an ask-user pause belongs to the same visible Heimdall turn.
+		 * Storage keeps the protocol-correct assistant/tool/user/assistant sequence, but
+		 * the synthetic user tool result is hidden and the continuation is folded into
+		 * the question row so the UI never presents two adjacent Agent replies.
+		 */
+		presentationMessage(message, index) {
+			if (message?.role !== "assistant") return message
+			let tailIndex = index
+			let tail = message
+			const content = [...(message.content || [])]
+			while (tail?.role === "assistant") {
+				const answer = this.currentMessages[tailIndex + 1]
+				const continuation = this.currentMessages[tailIndex + 2]
+				const requestId = answer?.metadata?.askUserResponse?.requestId
+				const answered = requestId &&
+					(tail.content || []).some((part) =>
+						part.type === "ask_user" && part.requestId === requestId &&
+						part.status === "answered"
+					)
+				if (!answered || continuation?.role !== "assistant") break
+				content.push(...(continuation.content || []))
+				tailIndex += 2
+				tail = continuation
+			}
+			if (tailIndex === index) return message
+			return {
+				...message,
+				status: tail.status,
+				streaming: tail.status === "streaming",
+				updatedAt: tail.updatedAt,
+				content,
+			}
+		},
+
+		presentationTailIndex(index) {
+			let tailIndex = index
+			while (this.currentMessages[tailIndex]?.role === "assistant") {
+				const tail = this.currentMessages[tailIndex]
+				const answer = this.currentMessages[tailIndex + 1]
+				const continuation = this.currentMessages[tailIndex + 2]
+				const requestId = answer?.metadata?.askUserResponse?.requestId
+				if (
+					!requestId || continuation?.role !== "assistant" ||
+					!(tail.content || []).some((part) =>
+						part.type === "ask_user" && part.requestId === requestId &&
+						part.status === "answered"
+					)
+				) break
+				tailIndex += 2
+			}
+			return tailIndex
+		},
+
+		isAskContinuationMessage(message, index) {
+			if (message?.role !== "assistant") return false
+			const answer = this.currentMessages[index - 1]
+			const prompt = this.currentMessages[index - 2]
+			const requestId = answer?.metadata?.askUserResponse?.requestId
+			return Boolean(
+				requestId && prompt?.role === "assistant" &&
+					(prompt.content || []).some((part) =>
+						part.type === "ask_user" && part.requestId === requestId &&
+						part.status === "answered"
+					),
+			)
+		},
+
+		isPresentationLatest(index) {
+			return !this.currentMessages.slice(index + 1).some((message, offset) =>
+				!this.isAskResponseMessage(message) &&
+				!this.isAskContinuationMessage(message, index + 1 + offset)
+			)
+		},
+
 		/**
 		 * Whether this user message is an answer to an ask_user question.
 		 *
@@ -826,7 +1039,12 @@ function chat() {
 		},
 
 		askAnswer(part, questionId) {
-			return this.askDrafts[part?.requestId]?.[questionId] || ""
+			const drafts = this.askDrafts[part?.requestId]
+			if (drafts && Object.hasOwn(drafts, questionId)) return drafts[questionId] || ""
+			if (this.askPresentationPart?.requestId === part?.requestId) {
+				return this.askPresentationAnswers[questionId] || ""
+			}
+			return ""
 		},
 
 		/**
@@ -849,22 +1067,118 @@ function chat() {
 				null
 		},
 
+		/**
+		 * Keep the last ask-user subtree mounted until the island finishes closing.
+		 *
+		 * `pendingAskPart` is removed as soon as the server answers. Binding the DOM
+		 * directly to it made Alpine destroy the question in that same reactive flush,
+		 * leaving only an empty grid row to animate. Opening had the inverse problem:
+		 * content and the 1fr class appeared together, so the browser never painted a
+		 * closed start frame. Presentation state gives both directions real frames.
+		 */
+		syncAskPresentation(part) {
+			if (part) {
+				clearTimeout(this.askPresentationTimer)
+				this.askPresentationTimer = null
+				if (this.askPresentationPart?.requestId === part.requestId) {
+					this.askPresentationPart = part
+					return
+				}
+				this.askPresentationVisible = false
+				this.askPresentationPart = part
+				this.askPresentationAnswers = { ...(this.askDrafts[part.requestId] || {}) }
+				this.$nextTick(() => {
+					requestAnimationFrame(() => {
+						if (this.pendingAskPart?.requestId === part.requestId) {
+							this.askPresentationVisible = true
+						}
+					})
+				})
+				return
+			}
+			if (this.askPresentationTimer) return
+			const slot = this.askPresentationSlot()
+			clearTimeout(this.askDockResizeTimer)
+			slot?.querySelector(".ask-user-swap-outgoing")?.remove()
+			slot?.classList.remove("is-resizing", "is-swapping")
+			if (slot) slot.style.height = ""
+			this.askPresentationVisible = false
+			if (!this.askPresentationPart) return
+			this.askPresentationTimer = setTimeout(() => {
+				if (!this.pendingAskPart) {
+					this.askPresentationPart = null
+					this.askPresentationAnswers = {}
+				}
+				this.askPresentationTimer = null
+			}, 440)
+		},
+
 		askQuestionState(part, question) {
 			if (!this.askAnswer(part, question.id).trim()) {
-				return this.activeAskQuestion?.id === question.id ? "active" : "upcoming"
+				const active = (part?.questions || []).find((candidate) =>
+					!this.askAnswer(part, candidate.id).trim()
+				)
+				return active?.id === question.id ? "active" : "upcoming"
 			}
 			return "done"
 		},
 
 		setAskAnswer(part, questionId, value) {
 			if (!part?.requestId || part.status !== "pending" || this.streaming) return
-			this.askDrafts = {
-				...this.askDrafts,
-				[part.requestId]: {
-					...(this.askDrafts[part.requestId] || {}),
-					[questionId]: String(value || "").slice(0, MAX_ASK_ANSWER_CHARS),
-				},
+			this.resizeAskDock(() => {
+				this.askDrafts = {
+					...this.askDrafts,
+					[part.requestId]: {
+						...(this.askDrafts[part.requestId] || {}),
+						[questionId]: String(value || "").slice(0, MAX_ASK_ANSWER_CHARS),
+					},
+				}
+			})
+		},
+
+		/**
+		 * Animate between two question layouts while the island remains open.
+		 *
+		 * The outer 0fr/1fr grid only animates opening and closing the whole dock. It
+		 * cannot interpolate when one question is replaced by another while the row
+		 * stays at 1fr. Pinning the slot to its old pixel height before Alpine paints
+		 * the new subtree gives that internal swap a real start and end value.
+		 */
+		resizeAskDock(mutate) {
+			const slot = this.askPresentationSlot()
+			const reduced = globalThis.matchMedia?.("(prefers-reduced-motion: reduce)").matches
+			if (!slot || reduced) {
+				mutate()
+				return
 			}
+			const startHeight = slot.getBoundingClientRect().height
+			const outgoing = inertAskSnapshot(slot.querySelector(".ask-user-card"))
+			clearTimeout(this.askDockResizeTimer)
+			slot.querySelector(".ask-user-swap-outgoing")?.remove()
+			mutate()
+			this.$nextTick(() => {
+				const endHeight = slot.scrollHeight
+				if (outgoing) {
+					outgoing.classList.add("ask-user-swap-outgoing")
+					outgoing.setAttribute("aria-hidden", "true")
+					slot.append(outgoing)
+					slot.classList.add("is-swapping")
+				}
+				if (Math.abs(endHeight - startHeight) < 1) {
+					slot.style.height = ""
+				} else {
+					slot.style.height = `${startHeight}px`
+					void slot.offsetHeight
+					slot.classList.add("is-resizing")
+					slot.style.height = `${endHeight}px`
+				}
+				this.askDockResizeTimer = setTimeout(() => {
+					outgoing?.remove()
+					slot.classList.remove("is-resizing", "is-swapping")
+					slot.style.height = ""
+					this.askDockResizeTimer = null
+				}, 440)
+			})
 		},
 
 		/**
@@ -931,10 +1245,6 @@ function chat() {
 		askCompletedCount(part) {
 			return (part?.questions || []).filter((question) => this.askAnswer(part, question.id).trim())
 				.length
-		},
-
-		askStoredAnswer(part, questionId) {
-			return (part?.answers || []).find((answer) => answer.questionId === questionId)?.value || ""
 		},
 
 		/**
@@ -1041,9 +1351,17 @@ function chat() {
 		},
 
 		setTheme(theme) {
-			this.theme = theme === "light" ? "light" : "dark"
-			writePref("hm_theme", this.theme)
-			this.applyTheme()
+			const nextTheme = theme === "light" ? "light" : "dark"
+			if (nextTheme === this.theme) return
+			const apply = () => {
+				this.theme = nextTheme
+				writePref("hm_theme", this.theme)
+				this.applyTheme()
+			}
+			const reduced = globalThis.matchMedia?.("(prefers-reduced-motion: reduce)").matches
+			if (!reduced && typeof document.startViewTransition === "function") {
+				document.startViewTransition(apply)
+			} else apply()
 		},
 
 		applyTheme() {
@@ -1123,32 +1441,71 @@ function chat() {
 		},
 
 		/** Remove one failed upload from the retry list. */
-		dismissUploadFailure(id) {
-			this.uploadFailures = this.uploadFailures.filter((item) => item.id !== id)
+		dismissUploadFailure(id, element = null) {
+			this.animateListRemoval(element, () => {
+				this.uploadFailures = this.uploadFailures.filter((item) => item.id !== id)
+			})
 		},
 
 		/** Retry a single failed upload. */
-		async retryUpload(id) {
+		async retryUpload(id, element = null) {
 			const failure = this.uploadFailures.find((item) => item.id === id)
 			if (!failure || this.uploadingAssets) return
-			this.dismissUploadFailure(id)
+			this.dismissUploadFailure(id, element)
 			await this.uploadFiles([failure.file])
 		},
 
 		/** Retry every failed upload that is still pending. */
-		async retryFailedUploads() {
+		async retryFailedUploads(element = null) {
 			if (this.uploadingAssets || !this.uploadFailures.length) return
 			const pending = this.uploadFailures.map((item) => item.file)
-			this.uploadFailures = []
+			this.animateListRemoval(element, () => {
+				this.uploadFailures = []
+			})
 			await this.uploadFiles(pending)
 		},
 
-		removeSelectedAsset(id) {
+		removeSelectedAsset(id, element = null) {
 			if (this.streaming || this.uploadingAssets || this.pendingComposer || this.pendingAskPart) {
 				return
 			}
-			this.selectedAssets = this.selectedAssets.filter((asset) => asset.id !== id)
-			this.saveDraft()
+			this.animateListRemoval(element, () => {
+				this.selectedAssets = this.selectedAssets.filter((asset) => asset.id !== id)
+				this.saveDraft()
+			})
+		},
+
+		syncReferenceStripHeight(immediate = false) {
+			const slot = this.$refs.referenceStripSlot
+			if (!slot) return
+			clearTimeout(this.referenceStripResizeTimer)
+			this.$nextTick(() => {
+				const measure = () => {
+					const content = slot.querySelector(".reference-strip")
+					const target = this.selectedAssets.length ? (content?.scrollHeight || 0) : 0
+					if (
+						immediate ||
+						globalThis.matchMedia?.("(prefers-reduced-motion: reduce)").matches
+					) {
+						slot.style.transition = "none"
+						slot.style.height = `${target}px`
+						void slot.offsetHeight
+						slot.style.transition = ""
+						return
+					}
+					const start = slot.getBoundingClientRect().height
+					slot.style.height = `${start}px`
+					void slot.offsetHeight
+					slot.style.height = `${target}px`
+					this.referenceStripResizeTimer = setTimeout(() => {
+						this.referenceStripResizeTimer = null
+					}, 240)
+				}
+				// Alpine applies `x-show` after the same reactive flush as this watcher.
+				// One paint is required before a newly opened strip has measurable content.
+				if (this.selectedAssets.length) requestAnimationFrame(measure)
+				else measure()
+			})
 		},
 
 		/**
@@ -1321,7 +1678,9 @@ function chat() {
 			const draftConversationId = this.currentId
 			const assetIds = selectedAssets.map((a) => a.id)
 			this.input = ""
-			this.selectedAssets = []
+			this.animateListRemoval(this.$refs.referenceStrip, () => {
+				this.selectedAssets = []
+			})
 			this.saveDraft()
 			// Sending is an explicit intent to follow the newest output.
 			this.stickToBottom()
@@ -1409,7 +1768,14 @@ function chat() {
 			)
 		},
 
-		async sendToCurrent(text, assetIds = []) {
+		/**
+		 * Deliver one composed turn.
+		 *
+		 * With `editMessageId` the turn is inserted as a sibling of that user message
+		 * instead of appended, which is how editing branches in place: the original
+		 * wording stays on its own branch of this same conversation.
+		 */
+		async sendToCurrent(text, assetIds = [], editMessageId = "") {
 			if (this.streaming || (!text.trim() && assetIds.length === 0)) return false
 			if (!this.model) {
 				this.error = "没有可用模型，请先配置并启用至少一个渠道"
@@ -1432,6 +1798,7 @@ function chat() {
 				text: text.trim(),
 				assetIds,
 			}
+			if (editMessageId) payload.editMessageId = editMessageId
 			if (!(await this.openSocketWithRetry(seq))) return false
 			// Stop (or a newer send) may have superseded this attempt while we
 			// awaited CONNECTING — do not deliver a send the user already cancelled.
@@ -1451,6 +1818,56 @@ function chat() {
 			}
 			this.setConnection("online")
 			this.$nextTick(() => this.autoResize(this.$refs.inputEl))
+			return true
+		},
+
+		/**
+		 * Answer one assistant message again, in place.
+		 *
+		 * The server adds an empty streaming sibling next to `messageId` and streams
+		 * into it, so the previous answer stays readable behind the `< 1/3 >` control
+		 * instead of being copied into a separate conversation. No user message is
+		 * created, and there is nothing to restore to the composer if delivery fails —
+		 * which is the whole difference from `sendToCurrent`.
+		 */
+		async sendRegenerate(messageId) {
+			if (this.streaming || !this.currentConv || !messageId) return false
+			if (!this.model) {
+				this.error = "没有可用模型，请先配置并启用至少一个渠道"
+				return false
+			}
+			this.error = ""
+			this.lastNotice = ""
+			this.cancelReconnect()
+			this.wsIntentionalClose = false
+			const seq = ++this.sendSeq
+			this.streaming = true
+			const payload = {
+				type: "regenerate",
+				conversationId: this.currentConv.id,
+				messageId,
+				model: this.model,
+				systemPrompt: this.systemPrompt,
+				reasoningEffort: this.reasoningEffort,
+			}
+			if (!(await this.openSocketWithRetry(seq))) return false
+			// Stop (or a newer send) may have superseded this attempt while we
+			// awaited CONNECTING — do not deliver a run the user already cancelled.
+			if (this.sendSeq !== seq) return false
+			if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+				this.streaming = false
+				return false
+			}
+			// A retried attempt cleared the gate via settleFail; re-arm it.
+			this.streaming = true
+			try {
+				this.ws.send(JSON.stringify(payload))
+			} catch {
+				this.streaming = false
+				this.setNotice("重试未发送，请检查连接后重试")
+				return false
+			}
+			this.setConnection("online")
 			return true
 		},
 
@@ -1494,7 +1911,10 @@ function chat() {
 					if (settled) return
 					settled = true
 					this.wsOpening = null
-					this.streaming = false
+					// An ordinary send may be retried or restored to the composer. A
+					// detached run still exists server-side, so a failed replacement
+					// handshake must not unlock a second send while reconnect continues.
+					this.streaming = this.detachedRun
 					reject(new Error(message))
 				}
 				this.ws.onopen = () => settleOpen()
@@ -1510,8 +1930,8 @@ function chat() {
 					if (!settled) settleFail("连接在建立前已关闭")
 					else {
 						this.wsOpening = null
-						// Mid-stream disconnect must re-enable send.
-						this.streaming = false
+						// The socket is gone, not the server run. onSocketClosed keeps the
+						// composer gated until REST proves that run reached a terminal state.
 						this.onSocketClosed(live)
 					}
 				}
@@ -1547,11 +1967,14 @@ function chat() {
 			const intentional = this.wsIntentionalClose
 			this.wsIntentionalClose = false
 			if (intentional || !wasStreaming) {
+				this.streaming = false
 				this.setConnection("idle")
 				return
 			}
 			// The backend keeps the run detached from the socket, so recover by
 			// reconnecting with bounded backoff and re-reading the conversation.
+			this.detachedRun = true
+			this.streaming = true
 			this.scheduleReconnect()
 		},
 
@@ -1590,8 +2013,24 @@ function chat() {
 				this.scheduleReconnect()
 				return
 			}
+			let sentQueuedStop = false
+			if (this.detachedRun && this.detachedStopRequested) {
+				if (!this.sendDetachedStop()) {
+					this.setConnection("reconnecting", "停止请求尚未发送，正在重新连接…")
+					try {
+						this.ws?.close()
+					} catch {
+						/* the close handler and retry budget remain authoritative */
+					}
+					this.scheduleReconnect()
+					return
+				}
+				sentQueuedStop = true
+			}
+			// Reset only after every action that required the replacement socket has
+			// actually been sent. Otherwise a broken OPEN socket could retry forever.
 			this.reconnect.attempt = 0
-			this.setConnection("online")
+			if (!sentQueuedStop) this.setConnection("online")
 			this.toast("已重连")
 			await this.resyncCurrentConversation()
 		},
@@ -1620,20 +2059,38 @@ function chat() {
 						data = await apiChat(`/api/chat/conversations/${encodeURIComponent(id)}`)
 					} catch (err) {
 						if (isAbortError(err)) return
-						this.setNotice(`补拉对话失败：${err.message}`)
+						// The banner's retry action is keyed by connection=failed. A plain
+						// notice left the composer locked with no action except refreshing.
+						this.setConnection("failed", `补拉对话失败：${err.message}`)
 						return
 					}
 					if (generation !== this.convGeneration || this.currentId !== id) return
-					if (!this.applyRemoteConversation(data.conversation)) {
-						if (this.connection !== "failed") this.setNotice("")
+					const stillActive = this.applyRemoteConversation(data.conversation)
+					if (!stillActive) {
+						this.streaming = false
+						this.detachedRun = false
+						this.detachedStopRequested = false
+						// REST is authoritative for the detached run. If it reached a terminal
+						// state, a stale socket-failure banner no longer describes the page.
+						if (this.connection === "failed") this.connection = "idle"
+						this.setNotice("")
 						return
 					}
+					// REST confirms that generation is still running. Keep the composer
+					// locked and the stop action in its fixed slot until a terminal snapshot.
+					this.streaming = true
+					this.detachedRun = true
 					await delay(RESYNC_POLL_INTERVAL_MS)
 					if (generation !== this.convGeneration || this.currentId !== id) return
-					// A live socket took over the run again; polling is redundant.
-					if (this.streaming) return
+					// A new live run can supersede recovery only after the detached run has
+					// reached a terminal state. Do not mistake the restored UI busy flag for
+					// a socket that will deliver the old run's terminal frame.
+					if (this.streaming && !this.detachedRun) return
 				}
 				if (this.pendingComposer?.conversationId === id) {
+					this.streaming = false
+					this.detachedRun = false
+					this.detachedStopRequested = false
 					this.restorePendingComposer()
 					this.setNotice("消息未被服务器确认，已恢复到输入框，请检查连接后重试")
 				} else {
@@ -1717,6 +2174,8 @@ function chat() {
 				this.discardDeltas(event.message?.id)
 				this.mergeMessage(event.message)
 				this.streaming = false
+				this.detachedRun = false
+				this.detachedStopRequested = false
 				this.clearPendingComposer()
 				this.cancelReconnect()
 				if (event.message.status === "error") {
@@ -1725,7 +2184,7 @@ function chat() {
 					this.toast("等待你的回答")
 					this.$nextTick(() => {
 						document.querySelector(
-							".ask-user-dock .ask-user-option, .ask-user-dock textarea",
+							".ask-user-dock .ask-user-option, .ask-user-dock .ask-user-question",
 						)?.focus()
 					})
 				} else {
@@ -1735,6 +2194,8 @@ function chat() {
 				this.discardDeltas(event.message?.id)
 				if (event.message) this.mergeMessage(event.message)
 				this.streaming = false
+				this.detachedRun = false
+				this.detachedStopRequested = false
 				this.clearPendingComposer()
 				this.cancelReconnect()
 				this.toast("已停止")
@@ -1747,6 +2208,8 @@ function chat() {
 				this.restorePendingComposer()
 				this.error = event.message || "生成失败，请稍后重试"
 				this.streaming = false
+				this.detachedRun = false
+				this.detachedStopRequested = false
 				this.cancelReconnect()
 			} else if (event.type === "asset") {
 				this.appendAssetPart(event.messageId, event.asset, event.generationId)
@@ -1860,11 +2323,14 @@ function chat() {
 		mergeMessage(message) {
 			if (!this.currentConv || !message) return
 			const msg = normalizeMessage(message)
-			const idx = this.currentConv.messages.findIndex((m) => m.id === msg.id)
-			if (idx >= 0) this.currentConv.messages.splice(idx, 1, msg)
-			else this.currentConv.messages.push(msg)
+			mergeActivePathMessage(this.currentConv.messages, msg)
 			for (const part of msg.content || []) {
 				if (part.type === "ask_user" && part.status === "answered") {
+					if (this.askPresentationPart?.requestId === part.requestId) {
+						this.askPresentationAnswers = {
+							...(this.askDrafts[part.requestId] || this.askPresentationAnswers),
+						}
+					}
 					const next = { ...this.askDrafts }
 					delete next[part.requestId]
 					this.askDrafts = next
@@ -1877,16 +2343,27 @@ function chat() {
 			// Live open socket: request server abort and keep `streaming` true until
 			// terminal `stopped`/`done`/`error` or socket close/error (do not
 			// optimistically re-enable send on a still-finalizing run).
-			// CONNECTING / missing / closed: stop cannot abort a live run — clear
-			// the send block and drop a still-opening socket so a pending
-			// sendToCurrent (awaiting connectSocket) will not emit after open.
+			// For a detached run, a missing socket queues the stop and reconnects; the
+			// button must not silently do nothing or unlock a second send. For an
+			// ordinary pre-send CONNECTING socket, close it and restore the composer.
 			this.sendSeq += 1
-			this.wsIntentionalClose = true
 			this.cancelReconnect()
 			const socket = this.ws
+			if (this.detachedRun) {
+				this.detachedStopRequested = true
+				this.streaming = true
+				if (this.sendDetachedStop()) {
+					void this.resyncCurrentConversation()
+				} else {
+					this.setConnection("reconnecting", "正在重新连接以停止生成…")
+					void this.runReconnect()
+				}
+				return
+			}
 			if (!socket || socket.readyState !== WebSocket.OPEN) {
 				this.streaming = false
 				if (socket && socket.readyState === WebSocket.CONNECTING) {
+					this.wsIntentionalClose = true
 					try {
 						socket.close()
 					} catch {
@@ -1896,22 +2373,51 @@ function chat() {
 				return
 			}
 			try {
-				// conversationId lets the server abort a run detached by a reconnect.
+				// conversationId lets the server identify the active run.
 				socket.send(JSON.stringify({ type: "stop", conversationId: this.currentId || undefined }))
 				if (this.pendingComposer) {
 					// A stop can win before the server emits its first message. In that
-					// case no terminal event exists, so use the same bounded REST resync
-					// that resolves a disconnected send and restores an unpersisted draft.
-					this.streaming = false
+					// case no terminal event exists. A reconnected socket likewise does not
+					// receive the old socket's terminal frame. In both cases REST resync is
+					// the authoritative completion path.
 					void this.resyncCurrentConversation()
 				}
 			} catch {
-				this.streaming = false
+				// The stop frame did not leave this page. Treat the still-running task as
+				// detached and retry adoption instead of unlocking a conflicting send.
+				this.detachedRun = true
+				this.detachedStopRequested = true
+				this.streaming = true
+				this.setConnection("reconnecting", "停止请求尚未发送，正在重新连接…")
+				void this.runReconnect()
 			}
 		},
 
+		/** Send a queued stop once a reconnecting socket can adopt the old run. */
+		sendDetachedStop() {
+			const socket = this.ws
+			if (!socket || socket.readyState !== WebSocket.OPEN) return false
+			try {
+				socket.send(JSON.stringify({ type: "stop", conversationId: this.currentId || undefined }))
+				this.detachedStopRequested = false
+				this.connection = "online"
+				this.setNotice("正在停止生成…")
+				return true
+			} catch {
+				return false
+			}
+		},
+
+		/**
+		 * Regenerate the newest answer as a sibling of itself.
+		 *
+		 * This used to fork the whole thread into a new conversation and resend the
+		 * previous user turn, which left one sidebar entry per retry. The answer is now
+		 * re-run in place: the old wording stays reachable through the `< 1/3 >`
+		 * control on the same row, and no user message is created.
+		 */
 		async retryLastMessage() {
-			if (this.streaming || !this.currentConv) return
+			if (this.streaming || this.pendingComposer || !this.currentConv) return
 			if (!this.model) {
 				this.error = "没有可用模型，请先配置并启用至少一个渠道"
 				return
@@ -1919,8 +2425,8 @@ function chat() {
 			// An ask-response message is stored like any other user turn but was never
 			// typed into the composer, and it is not rendered as one either. Retrying it
 			// would resend the joined answer labels as a fresh ordinary message — text
-			// the user never wrote, forked from a turn they cannot see. Skip past it to
-			// the last message they actually composed.
+			// the user never wrote, from a turn they cannot see. Its presence is what
+			// tells us a composed turn exists to be answered again.
 			const prev = [...this.currentMessages].reverse().find((message) =>
 				message.role === "user" && !this.isAskResponseMessage(message)
 			)
@@ -1928,75 +2434,139 @@ function chat() {
 				this.error = "没有可重试的用户消息"
 				return
 			}
-			try {
-				const data = await apiChat(
-					`/api/chat/conversations/${encodeURIComponent(this.currentConv.id)}/fork`,
-					{
-						method: "POST",
-						headers: { "Content-Type": "application/json" },
-						body: JSON.stringify({
-							messageId: prev.id,
-							includeMessage: false,
-							title: `${this.currentConv?.title || "对话"} · retry`,
-						}),
-					},
-				)
-				this.upsertConversation(data.conversation)
-				await this.switchConversation(data.conversation.id, data.conversation)
-				await this.sendToCurrent(plainText(prev), assetIdsOf(prev))
-			} catch (err) {
-				if (!isAbortError(err)) this.error = `重试失败：${err.message}`
+			// Regenerate the head of the last visible assistant row, not its folded
+			// ask-user continuation: the head is the message the branch control pages
+			// through, so retrying and paging must agree on which variants exist.
+			const target = this.lastAssistantHeadIndex()
+			if (target < 0) {
+				this.error = "没有可重试的回复"
+				return
 			}
+			// Retrying is an explicit intent to follow the new output.
+			this.stickToBottom()
+			await this.sendRegenerate(this.currentMessages[target]?.id)
+		},
+
+		/** Index of the newest assistant message that owns a visible row. */
+		lastAssistantHeadIndex() {
+			for (let i = this.currentMessages.length - 1; i >= 0; i--) {
+				const message = this.currentMessages[i]
+				if (message?.role !== "assistant") continue
+				if (this.isAskContinuationMessage(message, i)) continue
+				return i
+			}
+			return -1
 		},
 
 		openMessageEditor(idx) {
 			const source = this.currentMessages[idx]
 			if (!source || this.streaming) return
+			clearTimeout(this.editorResetTimer)
+			this.editorResetTimer = null
 			this.editor = { open: true, idx, text: plainText(source), role: source.role, saving: false }
 			this.$nextTick(() => this.$refs.editorEl?.focus())
 		},
 
 		closeMessageEditor() {
 			if (!this.editor.saving) {
-				this.editor = { open: false, idx: -1, text: "", role: "user", saving: false }
+				this.hideMessageEditor()
 				this.$nextTick(() => this.$refs.inputEl?.focus())
 			}
+		},
+
+		/** Keep the edited content mounted until the modal's leave animation finishes. */
+		hideMessageEditor() {
+			clearTimeout(this.editorResetTimer)
+			this.editor = { ...this.editor, open: false }
+			this.editorResetTimer = setTimeout(() => {
+				if (!this.editor.open) {
+					this.editor = { open: false, idx: -1, text: "", role: "user", saving: false }
+				}
+				this.editorResetTimer = null
+			}, 300)
 		},
 
 		trapEditorFocus(event) {
 			window.trapFocus(event, this.$refs.editorModal)
 		},
 
+		/**
+		 * Save an edited message as a new branch of this same conversation.
+		 *
+		 * A user turn goes over the socket with `editMessageId`, so the server inserts
+		 * the new wording as a sibling and answers it. An assistant turn is recorded as
+		 * another variant over REST with no generation. Neither switches conversation:
+		 * the original wording stays reachable through the `< 1/3 >` control.
+		 */
 		async submitMessageEdit() {
 			if (!this.editor.text.trim()) return
 			const source = this.currentMessages[this.editor.idx]
-			if (!source || this.streaming) return
+			if (!source || this.streaming || this.pendingComposer) return
+			const editedText = this.editor.text.trim()
 			this.editor.saving = true
+			if (source.role === "user") {
+				// Editing is an explicit intent to follow the new answer.
+				this.stickToBottom()
+				const sent = await this.sendToCurrent(editedText, assetIdsOf(source), source.id)
+				// Keep the modal (and the typed text) in place if delivery failed, so the
+				// edit is not silently lost to a dropped socket.
+				if (!sent) {
+					this.editor.saving = false
+					this.error ||= "编辑未发送，请检查连接后重试"
+					return
+				}
+				this.hideMessageEditor()
+				return
+			}
 			try {
-				const includeMessage = source.role !== "user"
 				const data = await apiChat(
-					`/api/chat/conversations/${encodeURIComponent(this.currentConv.id)}/fork`,
+					`/api/chat/conversations/${encodeURIComponent(this.currentConv.id)}/messages/${
+						encodeURIComponent(source.id)
+					}/variant`,
 					{
 						method: "POST",
 						headers: { "Content-Type": "application/json" },
-						body: JSON.stringify({
-							messageId: source.id,
-							includeMessage,
-							replacementText: includeMessage ? this.editor.text.trim() : undefined,
-							title: `${this.currentConv?.title || "对话"} · edit`,
-						}),
+						body: JSON.stringify({ text: editedText }),
 					},
 				)
-				const editedText = this.editor.text.trim()
-				const editedAssets = assetIdsOf(source)
-				this.editor = { open: false, idx: -1, text: "", role: "user", saving: false }
-				this.upsertConversation(data.conversation)
-				await this.switchConversation(data.conversation.id, data.conversation)
-				if (source.role === "user") await this.sendToCurrent(editedText, editedAssets)
-				else this.toast("已分叉")
+				this.hideMessageEditor()
+				this.currentConv = normalizeConversation(data.conversation)
+				this.upsertConversation(this.currentConv)
+				this.toast("已保存为新分支")
 			} catch (err) {
 				this.editor.saving = false
 				if (!isAbortError(err)) this.error = `编辑失败：${err.message}`
+			}
+		},
+
+		/**
+		 * Page one message onto its previous or next variant.
+		 *
+		 * The server rewrites a single pointer and returns the whole active path, so the
+		 * response is applied authoritatively — the transcript below the switch belongs
+		 * to whichever variant is now current, and merging would strand the old one.
+		 */
+		async switchBranch(msg, direction) {
+			if (this.streaming || this.pendingComposer || this.pendingAskPart) return
+			if (!msg?.id || !this.currentConv) return
+			try {
+				const data = await apiChat(
+					`/api/chat/conversations/${encodeURIComponent(this.currentConv.id)}/messages/${
+						encodeURIComponent(msg.id)
+					}/branch`,
+					{
+						method: "POST",
+						headers: { "Content-Type": "application/json" },
+						body: JSON.stringify({ direction }),
+					},
+				)
+				this.currentConv = normalizeConversation(data.conversation)
+				this.upsertConversation(this.currentConv)
+			} catch (err) {
+				// 409 means there was no sibling that way, so the arrow should already
+				// have been disabled. Nothing was lost and nothing needs explaining.
+				if (err?.status === 409 || isAbortError(err)) return
+				this.error = `切换分支失败：${err.message}`
 			}
 		},
 
@@ -2023,7 +2593,7 @@ function chat() {
 			}
 		},
 
-		async deleteMsg(idx) {
+		async deleteMsg(idx, element = null) {
 			const source = this.currentMessages[idx]
 			if (!source || !this.currentConv || this.streaming) return
 			try {
@@ -2033,8 +2603,10 @@ function chat() {
 					}`,
 					{ method: "DELETE" },
 				)
-				this.currentConv = normalizeConversation(data.conversation)
-				this.upsertConversation(this.currentConv)
+				this.animateListRemoval(element, () => {
+					this.currentConv = normalizeConversation(data.conversation)
+					this.upsertConversation(this.currentConv)
+				})
 				this.toast("已删除")
 			} catch (err) {
 				if (!isAbortError(err)) this.error = `删除消息失败：${err.message}`
@@ -2049,11 +2621,204 @@ function chat() {
 			return renderMessage(msg)
 		},
 
+		renderTransitionText(element, value) {
+			const text = String(value || "")
+			if (textRenderValues.get(element) === text) return
+			clearTimeout(textRenderTimers.get(element))
+			textRenderValues.set(element, text)
+			// `x-show` begins its leave phase in the same reactive flush as this
+			// effect. Keep the outgoing copy visible until that phase is over;
+			// otherwise banners and toasts animate away as empty boxes.
+			if (!text && element.textContent) {
+				const timer = setTimeout(() => {
+					if (textRenderValues.get(element) === "") element.textContent = ""
+					textRenderTimers.delete(element)
+				}, 280)
+				textRenderTimers.set(element, timer)
+				return
+			}
+			element.textContent = text
+			if (globalThis.matchMedia?.("(prefers-reduced-motion: reduce)").matches) return
+			element.getAnimations().forEach((animation) => animation.cancel())
+			element.animate(
+				[
+					{ opacity: 0.35, transform: "translateY(2px)" },
+					{ opacity: 1, transform: "translateY(0)" },
+				],
+				{ duration: 180, easing: "cubic-bezier(.22,1,.36,1)" },
+			)
+		},
+
+		/**
+		 * Replace rendered Markdown without making state changes look like a hard cut.
+		 * Ordinary deltas only animate the measured height; a semantic state change
+		 * (thinking → answer, generating → image/error, streaming → settled) also
+		 * keeps a visual clone of the outgoing subtree for a short crossfade.
+		 */
+		renderMessageInto(element, msg) {
+			const html = renderMessage(msg)
+			if (element.innerHTML === html) return
+			const reduced = globalThis.matchMedia?.("(prefers-reduced-motion: reduce)").matches
+			const nextState = messageVisualState(msg)
+			const previousState = element.dataset.visualState || ""
+			const stateChanged = Boolean(previousState && previousState !== nextState)
+			const startHeight = element.getBoundingClientRect().height
+			const outgoing = !reduced && stateChanged && element.childElementCount
+				? messageContentSnapshot(element)
+				: null
+
+			clearTimeout(messageRenderTimers.get(element))
+			element.classList.remove("is-message-resizing", "is-message-state-entering")
+			element.style.height = ""
+			element.innerHTML = html
+			element.dataset.visualState = nextState
+			if (reduced) return
+
+			if (outgoing) element.append(outgoing)
+			const endHeight = element.scrollHeight
+			if (Math.abs(endHeight - startHeight) >= 1) {
+				element.style.height = `${startHeight}px`
+				void element.offsetHeight
+				element.classList.add("is-message-resizing")
+				requestAnimationFrame(() => {
+					element.style.height = `${endHeight}px`
+				})
+			}
+			if (stateChanged) element.classList.add("is-message-state-entering")
+			const timer = setTimeout(() => {
+				outgoing?.remove()
+				element.classList.remove("is-message-resizing", "is-message-state-entering")
+				element.style.height = ""
+				messageRenderTimers.delete(element)
+			}, 240)
+			messageRenderTimers.set(element, timer)
+		},
+
+		/** Immediate data removal with a visual leave and FLIP reflow. */
+		animateListRemoval(element, mutate) {
+			const reduced = globalThis.matchMedia?.("(prefers-reduced-motion: reduce)").matches
+			if (!element?.isConnected || reduced || typeof element.animate !== "function") {
+				return mutate()
+			}
+			const parent = element.parentElement
+			const containedReferenceStrip = element.classList.contains("reference-strip") &&
+				parent?.classList.contains("reference-strip-slot")
+			const siblings = parent
+				? [...parent.children].filter((item) => item !== element).map((item) => ({
+					element: item,
+					rect: item.getBoundingClientRect(),
+				}))
+				: []
+			const rect = element.getBoundingClientRect()
+			const ghost = element.cloneNode(true)
+			stripReactiveBindings(ghost)
+			ghost.setAttribute("aria-hidden", "true")
+			ghost.setAttribute("inert", "")
+			ghost.classList.add("ui-removal-ghost")
+			Object.assign(
+				ghost.style,
+				containedReferenceStrip
+					? {
+						position: "absolute",
+						left: "0",
+						top: "0",
+						width: "100%",
+						height: `${rect.height}px`,
+						margin: "0",
+						zIndex: "1",
+						background: "var(--chat-canvas, var(--bg))",
+					}
+					: {
+						position: "fixed",
+						left: `${rect.left}px`,
+						top: `${rect.top}px`,
+						width: `${rect.width}px`,
+						height: `${rect.height}px`,
+						margin: "0",
+						zIndex: "40",
+					},
+			)
+			;(containedReferenceStrip ? parent : document.body).append(ghost)
+			const result = mutate()
+			ghost.animate(
+				[
+					{ opacity: 1, transform: "translateY(0) scale(1)" },
+					{ opacity: 0, transform: "translateY(-5px) scale(.97)" },
+				],
+				{
+					duration: containedReferenceStrip ? 240 : 180,
+					easing: "cubic-bezier(.4,0,.2,1)",
+					fill: "forwards",
+				},
+			).finished.finally(() => ghost.remove())
+			this.$nextTick(() => {
+				for (const item of siblings) {
+					if (!item.element.isConnected) continue
+					const next = item.element.getBoundingClientRect()
+					const x = item.rect.left - next.left
+					const y = item.rect.top - next.top
+					if (Math.abs(x) < 0.5 && Math.abs(y) < 0.5) continue
+					item.element.animate(
+						[{ transform: `translate(${x}px, ${y}px)` }, { transform: "translate(0, 0)" }],
+						{ duration: 220, easing: "cubic-bezier(.22,1,.36,1)" },
+					)
+				}
+			})
+			return result
+		},
+
 		/** Images in one message become ordinary actions below that message. */
 		messageImageAssets(msg) {
 			return (msg?.content || []).filter((part) =>
 				part.type === "asset" && part.assetId && part.mime?.startsWith("image/")
 			)
+		},
+
+		openImagePreview(assetId, trigger = null) {
+			const seen = new Set()
+			const items = this.currentMessages
+				.flatMap((message) => this.messageImageAssets(message))
+				.filter((part) => {
+					if (seen.has(part.assetId)) return false
+					seen.add(part.assetId)
+					return true
+				})
+				.map((part) => ({
+					id: part.assetId,
+					// Build the same-origin URL from the opaque id. The transcript's
+					// persisted URL is untrusted and must not bypass the HTML sanitizer
+					// through Alpine's direct `src` binding.
+					url: `/api/chat/assets/${encodeURIComponent(part.assetId)}`,
+					alt: part.prompt || part.name || "图片预览",
+					name: part.name || "图片",
+				}))
+			const index = items.findIndex((item) => item.id === assetId)
+			if (index < 0) return
+			this.imagePreview = { open: true, items, index, trigger }
+			document.documentElement.classList.add("image-preview-open")
+			this.$nextTick(() => this.$refs.imagePreviewClose?.focus())
+		},
+
+		closeImagePreview() {
+			if (!this.imagePreview.open) return
+			const trigger = this.imagePreview.trigger
+			this.imagePreview = { open: false, items: [], index: 0, trigger: null }
+			document.documentElement.classList.remove("image-preview-open")
+			this.$nextTick(() => trigger?.isConnected && trigger.focus())
+		},
+
+		stepImagePreview(delta) {
+			const count = this.imagePreview.items.length
+			if (!this.imagePreview.open || count < 2) return
+			this.imagePreview.index = (this.imagePreview.index + delta + count) % count
+		},
+
+		trapImagePreviewFocus(event) {
+			window.trapFocus(event, this.$refs.imagePreviewDialog)
+		},
+
+		get activePreviewImage() {
+			return this.imagePreview.items[this.imagePreview.index] || null
 		},
 
 		// ── Scrolling ───────────────────────────────────────────────────────
@@ -2066,7 +2831,6 @@ function chat() {
 			el.addEventListener("scroll", () => {
 				this.atBottom = isNearBottom(el)
 				if (this.atBottom) this.pendingBelow = false
-				this.syncJumpButton()
 			}, { passive: true })
 		},
 
@@ -2086,7 +2850,6 @@ function chat() {
 				} else {
 					this.pendingBelow = true
 				}
-				this.syncJumpButton()
 			})
 		},
 
@@ -2095,7 +2858,6 @@ function chat() {
 			this.pendingBelow = false
 			this.$nextTick(() => {
 				this.scrollToBottom()
-				this.syncJumpButton()
 			})
 		},
 
@@ -2105,36 +2867,6 @@ function chat() {
 			this.pendingBelow = false
 			const el = this.$refs.msgContainer
 			if (el) el.scrollTo({ top: el.scrollHeight, behavior: "smooth" })
-			this.syncJumpButton()
-		},
-
-		/**
-		 * Floating "回到最新" control. Injected here (instead of chat.html) and
-		 * styled with the existing `.toast` pill so no new markup or CSS class is
-		 * required; `pendingBelow` / `jumpToLatest()` are the JS-level API.
-		 */
-		ensureJumpButton() {
-			if (this.jumpEl) return this.jumpEl
-			const el = document.createElement("button")
-			el.type = "button"
-			el.className = "toast"
-			el.textContent = "回到最新 ↓"
-			el.title = "回到最新消息"
-			el.setAttribute("aria-label", "回到最新消息")
-			el.style.bottom = "150px"
-			el.style.cursor = "pointer"
-			el.style.display = "none"
-			el.addEventListener("click", () => this.jumpToLatest())
-			document.body.appendChild(el)
-			this.jumpEl = el
-			return el
-		},
-
-		syncJumpButton() {
-			const show = this.pendingBelow && !this.atBottom && this.currentMessages.length > 0
-			// Do not materialize the control until it is actually needed.
-			if (!show && !this.jumpEl) return
-			this.ensureJumpButton().style.display = show ? "block" : "none"
 		},
 
 		/**
@@ -2172,8 +2904,12 @@ function chat() {
 		},
 
 		toast(message) {
+			clearTimeout(this.toastTimer)
 			this.toastMsg = message
-			setTimeout(() => this.toastMsg = "", 1400)
+			this.toastTimer = setTimeout(() => {
+				this.toastMsg = ""
+				this.toastTimer = null
+			}, 1400)
 		},
 	}
 }
@@ -2202,11 +2938,18 @@ function normalizeConversation(conv) {
  * older vanished on send and only came back when the conversation was reopened,
  * which reads as data loss even though the messages were never gone from disk.
  *
- * Messages already held that the page does not mention are kept, in place, and
- * the page's own entries are applied in the order the server sent them. The
- * page wins on conflict — it is the authoritative copy of what it contains.
- * Conversation-level fields (title and model) come from the incoming payload
- * for the same reason.
+ * So messages older than the page are kept, in place. Messages *within* the
+ * page's range are not: the page is the authoritative active path over the span
+ * it covers, and a local message it does not mention has been branched away
+ * from. Keeping those was a real bug once conversations became trees — after a
+ * regenerate or an edit the superseded sibling is legitimately absent from the
+ * page, and preserving it rendered both variants at once as though they were
+ * consecutive turns. The cut is `createdAt` against the page's oldest entry:
+ * within the range the page decides, before it the local copy survives.
+ *
+ * The page's own entries are applied in the order the server sent them and win
+ * on conflict. Conversation-level fields (title and model) come from the
+ * incoming payload for the same reason.
  */
 function mergeConversationPage(current, incoming) {
 	const page = normalizeConversation(incoming)
@@ -2218,6 +2961,11 @@ function mergeConversationPage(current, incoming) {
 	for (const msg of page.messages) {
 		if (msg && msg.id !== undefined && msg.id !== null) pageById.set(msg.id, msg)
 	}
+	// Start of the span the page speaks for. With no page there is nothing to
+	// contradict what is already held, so nothing may be dropped.
+	const pageStart = page.messages.length
+		? Math.min(...page.messages.map((msg) => messageOrder(msg)))
+		: Infinity
 
 	const merged = []
 	const taken = new Set()
@@ -2232,9 +2980,11 @@ function mergeConversationPage(current, incoming) {
 		if (pageById.has(id)) {
 			merged.push(pageById.get(id))
 			taken.add(id)
-		} else {
-			merged.push(msg)
+			continue
 		}
+		// Unmentioned: older than the page is pagination, inside it is a branch
+		// the reader has moved off.
+		if (messageOrder(msg) < pageStart) merged.push(msg)
 	}
 	// Anything in the page we had not seen yet is newer, so it goes after.
 	for (const msg of page.messages) {
@@ -2249,6 +2999,12 @@ function mergeConversationPage(current, incoming) {
 	return { ...page, messages: merged }
 }
 
+/** Sort key for merging: the server's clock, falling back to local arrival. */
+function messageOrder(msg) {
+	const value = Number(msg?.createdAt ?? msg?.timestamp)
+	return Number.isFinite(value) ? value : 0
+}
+
 function normalizeMessage(msg) {
 	return {
 		...msg,
@@ -2259,6 +3015,36 @@ function normalizeMessage(msg) {
 		streaming: msg?.status === "streaming",
 		timestamp: msg?.createdAt ?? msg?.timestamp ?? Date.now(),
 	}
+}
+
+/**
+ * Locate the variant on the current path that `incoming` supersedes.
+ *
+ * Parent ids are the tree identity. Role is included as a corruption guard: a
+ * valid chat tree alternates user/assistant at an ordinary turn, and replacing a
+ * differently-role sibling would hide data if a malformed frame ever arrived.
+ */
+function mergeActivePathMessage(messages, incoming) {
+	const siblingIndex = incoming?.id && incoming.parentId !== undefined
+		? messages.findIndex((message) =>
+			message?.id !== incoming.id && message?.parentId === incoming.parentId &&
+			message?.role === incoming.role
+		)
+		: -1
+	if (siblingIndex >= 0) {
+		// A new id under the same parent is a new variant, not the next turn.
+		// Everything below the old sibling is its private subtree and leaves the
+		// active path with it. New descendants arrive in subsequent frames.
+		messages.splice(siblingIndex, Infinity, incoming)
+		return siblingIndex
+	}
+	const exactIndex = messages.findIndex((message) => message?.id === incoming?.id)
+	if (exactIndex >= 0) {
+		messages.splice(exactIndex, 1, incoming)
+		return exactIndex
+	}
+	messages.push(incoming)
+	return messages.length - 1
 }
 
 function plainText(msg) {
@@ -2317,6 +3103,10 @@ function messageSignature(msg) {
 			sig += `|g${part.generationId || ""}:${part.status || ""}:${part.prompt || ""}:${
 				part.message || ""
 			}:${part.editing ? "e" : ""}`
+		} else if (part.type === "tool_activity") {
+			sig += `|u${part.callId || ""}:${part.name || ""}:${part.status || ""}:${part.detail || ""}:${
+				part.message || ""
+			}`
 		} else if (part.type === "ask_user") {
 			// `questions` keys the cache because the card renders their labels,
 			// descriptions and multi-select state. A re-sent part whose requestId and
@@ -2346,6 +3136,131 @@ function reasoningLiveSummary(text) {
 		.replace(/\s+/g, " ")
 		.trim()
 	return summary || "正在思考"
+}
+
+function messageVisualState(msg) {
+	const content = msg?.content || []
+	const activity = [...content].reverse().find((part) => part.type === "tool_activity")
+	if (activity?.status === "running") return "tool-running"
+	const generation = [...content].reverse().find((part) => part.type === "image_generation")
+	if (generation) return generation.status === "failed" ? "image-failed" : "image-generating"
+	if (content.some((part) => part.type === "error")) return "error"
+	if (content.some((part) => part.type === "asset")) return "asset"
+	if (!msg?.streaming) return "settled"
+	const hasAnswer = content.some((part) => part.type === "text" && part.text)
+	if (hasAnswer) return "streaming-answer"
+	const hasReasoning = content.some((part) => part.type === "reasoning" && part.text)
+	return hasReasoning ? "reasoning" : "thinking"
+}
+
+const TOOL_ACTIVITY_COPY = {
+	web_search: { running: "正在搜索网页", success: "已搜索网页", error: "网页搜索失败" },
+	fetch_url: { running: "正在读取网页", success: "已读取网页", error: "网页读取失败" },
+	remember: { running: "正在保存记忆", success: "已保存记忆", error: "记忆保存失败" },
+	forget: { running: "正在删除记忆", success: "已删除记忆", error: "记忆删除失败" },
+	current_time: { running: "正在读取时间", success: "已读取时间", error: "时间读取失败" },
+}
+
+const TOOL_ACTIVITY_ICONS = {
+	web_search: "web-search",
+	fetch_url: "fetch-url",
+	remember: "remember",
+	forget: "forget",
+	current_time: "current-time",
+}
+
+function toolActivityLabel(part) {
+	return TOOL_ACTIVITY_COPY[part?.name]?.[part?.status] ||
+		(part?.status === "running"
+			? "正在使用工具"
+			: part?.status === "error"
+			? "工具执行失败"
+			: "工具执行完成")
+}
+
+/** Keep tool context useful at a glance without turning the status into a log dump. */
+function compactToolActivityText(value, limit = 96) {
+	const text = String(value || "").replace(/\s+/g, " ").trim()
+	if (!text) return ""
+	const chars = [...text]
+	return chars.length > limit ? `${chars.slice(0, limit - 1).join("")}…` : text
+}
+
+/**
+ * A visited URL is identified by host and path. Query strings and fragments are
+ * deliberately omitted: they are mostly tracking noise and can contain tokens.
+ */
+function readableToolActivityUrl(value) {
+	try {
+		const url = new URL(String(value || ""))
+		if (!/^https?:$/.test(url.protocol)) return ""
+		const path = url.pathname === "/" ? "" : url.pathname
+		const queryHint = url.search ? (path ? "?…" : "/?…") : ""
+		return compactToolActivityText(`${url.host}${path}${queryHint}`)
+	} catch {
+		return ""
+	}
+}
+
+function toolActivityDisplayDetail(part) {
+	const detail = compactToolActivityText(part?.detail)
+	if (!detail) return ""
+	switch (part?.name) {
+		case "web_search":
+		case "remember":
+			return `“${detail}”`
+		case "fetch_url":
+			return readableToolActivityUrl(part.detail)
+		case "forget":
+			return `记忆 ${detail}`
+		default:
+			return detail
+	}
+}
+
+function messageContentSnapshot(element) {
+	const snapshot = document.createElement("div")
+	snapshot.className = "message-content-outgoing"
+	snapshot.setAttribute("aria-hidden", "true")
+	snapshot.setAttribute("inert", "")
+	for (const child of [...element.childNodes]) {
+		if (child instanceof Element && child.classList.contains("message-content-outgoing")) continue
+		snapshot.append(child.cloneNode(true))
+	}
+	return snapshot
+}
+
+function inertAskSnapshot(source) {
+	if (!source) return null
+	const snapshot = source.cloneNode(true)
+	snapshot.classList.add("ask-user-swap-outgoing")
+	snapshot.setAttribute("inert", "")
+	stripReactiveBindings(snapshot)
+	return snapshot
+}
+
+function stripReactiveBindings(root) {
+	for (const element of [root, ...root.querySelectorAll("*")]) {
+		for (const attribute of [...element.attributes]) {
+			if (
+				attribute.name.startsWith("x-") || attribute.name.startsWith(":") ||
+				attribute.name.startsWith("@")
+			) element.removeAttribute(attribute.name)
+		}
+	}
+}
+
+function renderAnsweredAskUser(part) {
+	const answers = new Map(
+		(part.answers || []).map((answer) => [answer.questionId, String(answer.value || "")]),
+	)
+	const items = (part.questions || []).map((question) =>
+		`<span class="ask-user-answered-item"><small>${
+			escHtml(question.header || question.question || "问题")
+		}</small><strong>${escHtml(answers.get(question.id) || "未填写")}</strong></span>`
+	).join("")
+	if (!items) return ""
+	return `<div class="ask-user-answered" role="note" aria-label="问题已回答"><span class="ask-user-answered-mark" aria-hidden="true"></span>${items}</div>`
 }
 
 function renderMessage(msg) {
@@ -2412,9 +3327,11 @@ function renderMessage(msg) {
 					? '<figcaption class="asset-edited">已按你的要求修改</figcaption>'
 					: ""
 				html.push(
-					`<figure class="asset-figure"><img src="${escAttr(part.url)}" alt="${
+					`<figure class="asset-figure"><button class="asset-preview-trigger" type="button" data-preview-asset-id="${
+						escAttr(part.assetId)
+					}" aria-label="放大预览：${escAttr(described)}"><img src="${escAttr(part.url)}" alt="${
 						escAttr(described)
-					}" loading="lazy">${caption}</figure>`,
+					}" loading="lazy"><span class="asset-preview-hint" aria-hidden="true">放大</span></button>${caption}</figure>`,
 				)
 			} else {
 				html.push(
@@ -2444,6 +3361,30 @@ function renderMessage(msg) {
 					}</span></div></figure>`,
 				)
 			}
+		} else if (part.type === "ask_user" && part.status === "answered") {
+			html.push(renderAnsweredAskUser(part))
+		} else if (part.type === "tool_activity") {
+			const status = ["running", "success", "error"].includes(part.status) ? part.status : "error"
+			const label = toolActivityLabel(part)
+			const diagnostic = status === "error" && part.message ? String(part.message) : ""
+			const title = diagnostic ? ` title="${escAttr(diagnostic)}"` : ""
+			const detail = toolActivityDisplayDetail(part)
+			const context = detail ? `${label}：${detail}` : label
+			const ariaLabel = diagnostic ? `${context}；${diagnostic}` : context
+			const icon = TOOL_ACTIVITY_ICONS[part.name] || "generic"
+			html.push(
+				`<div class="tool-status-line is-${status}" role="status" aria-label="${
+					escAttr(ariaLabel)
+				}"${title}><span class="tool-status-icon is-${
+					escAttr(icon)
+				}" aria-hidden="true"></span><span class="tool-status-label">${escHtml(label)}</span>${
+					detail
+						? `<span class="tool-status-separator" aria-hidden="true">·</span><span class="tool-status-detail" title="${
+							escAttr(detail)
+						}">${escHtml(detail)}</span>`
+						: ""
+				}</div>`,
+			)
 		} else if (part.type === "error") {
 			html.push(`<p class="message-error">${escHtml(part.message)}</p>`)
 		}
@@ -2550,6 +3491,7 @@ function sanitizeHtml(html) {
 		// rendered, so a model-authored copy button carries nothing to copy.
 		"data-copy-key",
 		"data-reasoning-id",
+		"data-preview-asset-id",
 		"type",
 		"title",
 		"role",

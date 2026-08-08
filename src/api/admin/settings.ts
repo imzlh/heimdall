@@ -205,11 +205,34 @@ function redact(settings: Settings): Settings {
 	return out
 }
 
+/**
+ * Settings as the console needs to render them. Search is intentionally
+ * tri-state in storage: absent follows the presence of TAVILY_API_KEY. Expose
+ * the effective value and whether it is automatic without exposing the key.
+ */
+function present(settings: Settings): Settings & {
+	webSearchEffective: boolean
+	webSearchAutomatic: boolean
+} {
+	let hasSearchKey = false
+	try {
+		hasSearchKey = Boolean(Deno.env.get("TAVILY_API_KEY")?.trim())
+	} catch {
+		// A restricted embedding may deny environment reads. That is equivalent to
+		// no configured key for the console's effective-state indicator.
+	}
+	return {
+		...redact(settings),
+		webSearchEffective: settings.webSearchEnabled ?? hasSearchKey,
+		webSearchAutomatic: settings.webSearchEnabled === undefined,
+	}
+}
+
 export function createSettingsApp(): Hono {
 	const app = new Hono()
 
 	app.get("/", async (c) => {
-		return c.json({ settings: redact(await getSettings()) })
+		return c.json({ settings: present(await getSettings()) })
 	})
 
 	/**
@@ -240,7 +263,7 @@ export function createSettingsApp(): Hono {
 	app.post("/proxy-key/regenerate", async (c) => {
 		const proxyApiKey = newProxyApiKey()
 		const updated = await updateSettings({ proxyApiKey })
-		return c.json({ proxyApiKey, settings: redact(updated) })
+		return c.json({ proxyApiKey, settings: present(updated) })
 	})
 
 	app.put("/", async (c) => {
@@ -372,7 +395,7 @@ export function createSettingsApp(): Hono {
 		}
 
 		const updated = await updateSettings(patch)
-		return c.json({ settings: redact(updated) })
+		return c.json({ settings: present(updated) })
 	})
 
 	return app

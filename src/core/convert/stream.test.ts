@@ -162,6 +162,39 @@ Deno.test("anthropic.messages -> openai.chat: cache tokens fold into prompt_toke
 	assertEquals(usageChunk.usage.prompt_tokens_details, { cached_tokens: 30 })
 })
 
+Deno.test("openai.chat -> anthropic.messages: cached tokens are split out of input_tokens", () => {
+	const conv = getStreamConverter("openai.chat", "anthropic.messages")!
+	const events = drive(conv, [
+		'data: {"id":"c1","model":"gpt","choices":[{"index":0,"delta":{"content":"Hi"}}]}\n\n',
+		'data: {"id":"c1","model":"gpt","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":100,"completion_tokens":10,"prompt_tokens_details":{"cached_tokens":80}}}\n\n',
+		"data: [DONE]\n\n",
+	])
+	const usage = JSON.parse(events.find((e) => e.event === "message_delta")!.data).usage
+	// OpenAI's prompt_tokens includes cached input; Anthropic's input_tokens does
+	// not, and clients sum the three fields. Emitting 100 here kept the total right
+	// while destroying the breakdown, so a client applying the cache-read discount
+	// billed all 100 at full rate instead of 20 full + 80 discounted. The
+	// non-streaming path (`anthropicUsageFromOpenAI`) has always reported 20/80;
+	// usage must not depend on whether `stream` was set.
+	assertEquals(usage.input_tokens, 20)
+	assertEquals(usage.cache_read_input_tokens, 80)
+	assertEquals(usage.output_tokens, 10)
+})
+
+Deno.test("openai.chat -> anthropic.messages: usage without a cache breakdown omits the field", () => {
+	const conv = getStreamConverter("openai.chat", "anthropic.messages")!
+	const events = drive(conv, [
+		'data: {"id":"c1","model":"gpt","choices":[{"index":0,"delta":{"content":"Hi"}}]}\n\n',
+		'data: {"id":"c1","model":"gpt","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":100,"completion_tokens":10}}\n\n',
+		"data: [DONE]\n\n",
+	])
+	const usage = JSON.parse(events.find((e) => e.event === "message_delta")!.data).usage
+	// Nothing was cached, so input_tokens is the whole prompt and the cache field
+	// stays absent rather than reporting a zero the upstream never claimed.
+	assertEquals(usage.input_tokens, 100)
+	assertEquals(usage.cache_read_input_tokens, undefined)
+})
+
 Deno.test("openai.chat -> anthropic.messages: tool call becomes tool_use block + input_json_delta", () => {
 	const conv = getStreamConverter("openai.chat", "anthropic.messages")!
 	const events = drive(conv, [

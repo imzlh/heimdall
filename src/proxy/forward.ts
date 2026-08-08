@@ -6,6 +6,7 @@ import { ENDPOINT_PROTOCOL, type EndpointKind } from "../types/protocol.ts"
 import {
 	HEALTH_UPDATE_TIMEOUT_MS,
 	MAX_NONSTREAM_RESPONSE_BYTES,
+	MAX_RATE_LIMIT_WAIT_MS,
 	MAX_TOTAL_ATTEMPTS,
 	MAX_UPSTREAM_ATTEMPTS,
 	NONSTREAM_RESPONSE_TIMEOUT_MS,
@@ -18,7 +19,7 @@ import { type RelayEndReason, relayFramedWithUsage } from "../streaming/pump.ts"
 import { providerErrorFromSseEvent } from "../streaming/sse.ts"
 import { extractUsageFromPayload } from "../streaming/usage.ts"
 import { recordFailure, recordSuccess } from "../router/health.ts"
-import { selectCandidates } from "../router/selector.ts"
+import { selectCandidatesDetailed, type SelectionExclusion } from "../router/selector.ts"
 import { isReplaySafe, runAttempt } from "./attempt.ts"
 import { boundText, log, redactText } from "../util/log.ts"
 import { BodyTooLargeError, readResponseBody } from "../util/http.ts"
@@ -160,6 +161,36 @@ function gatewayErrorType(status: number, protocol: "openai" | "anthropic"): str
 	if (status === 499) return "request_canceled"
 	if (status >= 400 && status < 500) return "invalid_request_error"
 	return protocol === "anthropic" ? "api_error" : "upstream_error"
+}
+
+/**
+ * The sentence to show when routing refused every channel before contacting any.
+ *
+ * This is the one 503 with no upstream message behind it, so whatever this
+ * returns is all the client gets. Each reason sends the reader somewhere
+ * different — the probe, the model list, the base URL, the enable switch — and
+ * "no available upstream" sends them nowhere.
+ *
+ * When channels disagree the most actionable reason wins, ordered by how close
+ * that channel came to serving the request: one that serves the model and only
+ * lacks the endpoint is a better lead than one that was never configured.
+ * Returns undefined when there is nothing to explain (no channels at all), where
+ * the generic message is the honest one.
+ */
+function refusalMessage(exclusions: readonly SelectionExclusion[]): string | undefined {
+	const reasons = new Set(exclusions.map((row) => row.status))
+	if (reasons.has("no_endpoint")) {
+		return "matching upstreams serve this model but expose no endpoint that can carry this request"
+	}
+	if (reasons.has("unreachable")) {
+		return "matching upstreams are configured but the last capability probe could not reach them"
+	}
+	if (reasons.has("model_not_served")) return "no upstream serves this model"
+	if (reasons.has("unconfigured")) {
+		return "no upstream is configured for the protocol this request needs"
+	}
+	if (reasons.has("disabled")) return "every upstream that serves this model is disabled"
+	return undefined
 }
 
 /**
@@ -546,6 +577,28 @@ export async function drainHealthSinkForTesting(timeoutMs = 5_000): Promise<void
 		if (active === 0 && queued === 0) return
 		await new Promise((resolve) => setTimeout(resolve, 5))
 	}
+}
+
+/**
+ * Sleep, resolving early and reporting it if the client goes away.
+ *
+ * Returns whether the full delay elapsed. A held request must stay cancellable:
+ * waiting out a rate limit occupies a connection for seconds, and a caller that
+ * hangs up in the meantime should not be kept for the remainder of it.
+ */
+function waitUnlessAborted(ms: number, signal?: AbortSignal): Promise<boolean> {
+	if (signal?.aborted) return Promise.resolve(false)
+	return new Promise<boolean>((resolve) => {
+		const timer = setTimeout(() => {
+			signal?.removeEventListener("abort", onAbort)
+			resolve(true)
+		}, ms)
+		function onAbort() {
+			clearTimeout(timer)
+			resolve(false)
+		}
+		signal?.addEventListener("abort", onAbort, { once: true })
+	})
 }
 
 async function clientErrorResponse(
@@ -963,21 +1016,24 @@ export async function forwardInference(
 	/** Set when any candidate failed in a way that a later retry could resolve. */
 	let transientFailure = false
 	let total = 0
-	let candidates: Awaited<ReturnType<typeof selectCandidates>>
+	let candidates: Awaited<ReturnType<typeof selectCandidatesDetailed>>["candidates"]
+	let exclusions: Awaited<ReturnType<typeof selectCandidatesDetailed>>["exclusions"] = []
 
 	try {
 		// One bounded snapshot is enough for this request. Re-scanning KV after each
 		// failed candidate multiplies the deadline and leaves additional uncancellable
 		// reads behind during a store outage.
-		candidates = await withRouteSelectionDeadline(
+		const selected = await withRouteSelectionDeadline(
 			() =>
-				selectCandidates(inbound.endpoint, inbound.model!, {
+				selectCandidatesDetailed(inbound.endpoint, inbound.model!, {
 					imageOperation: inbound.imageOperation ??
 						(inbound.attachment ? "edits" : undefined),
 				}),
 			ROUTE_SELECTION_TIMEOUT_MS,
 			options.signal,
 		)
+		candidates = selected.candidates
+		exclusions = selected.exclusions
 	} catch (err) {
 		if (options.signal?.aborted) {
 			await notifyResult(hooks, {
@@ -1021,9 +1077,79 @@ export async function forwardInference(
 	let missingEndpoint: { response: Response; route: ResolvedRoute } | undefined
 	/** A candidate that answered 200 with a body carrying no completion at all. */
 	let incompatible: IncompatibleResponse | undefined
+	/**
+	 * Whether the one-shot wait for a rate limit has been spent.
+	 *
+	 * Bounded to a single use per request: the wait exists to absorb a brief limit
+	 * on a pool with no alternative, not to sit in a loop until the quota refills.
+	 */
+	let rateLimitWaitSpent = false
 	while (total < MAX_TOTAL_ATTEMPTS) {
 		const next = candidates[candidateIndex]
-		if (!next) break
+		if (!next) {
+			// The candidate list is exhausted, which is the only place "there was
+			// nowhere else to go" is actually known — an earlier 429 could not tell,
+			// since a healthy sibling might still have been ahead in the list.
+			//
+			// Every attempt was refused on admission, and the provider said when to
+			// come back. Failing over is what normally answers a 429 and it is better
+			// than waiting, but with nothing left to fail over to the alternative is
+			// returning a failure for a channel that is merely busy — and on a
+			// single-channel pool, doing so in a millisecond, which reads as the
+			// gateway giving up rather than as a quota that needs a moment.
+			//
+			// Deliberately not gated on `isReplaySafe`: that guard is about sending a
+			// non-idempotent body to a DIFFERENT provider, which can bill twice because
+			// providers do not share deduplication stores. A 429 is an admission
+			// rejection — nothing ran, nothing was billed — and this retry goes back to
+			// the same pool, so neither hazard applies. Requiring an idempotency key
+			// here would disable the wait for every ordinary chat request, which is all
+			// of them.
+			const wait = retryAfterValues.length > 0 ? Math.min(...retryAfterValues) : undefined
+			if (
+				rateLimitWaitSpent || notes.length === 0 || wait === undefined ||
+				wait > MAX_RATE_LIMIT_WAIT_MS ||
+				failureStatuses.length === 0 || !failureStatuses.every((value) => value === 429) ||
+				// Only when there was genuinely nowhere else to go. With a second channel
+				// the request already had its alternative and used it; waiting on top of
+				// that delays a client for a pool that is simply out of quota, and holds
+				// the connection for every one of them at once during a shared outage.
+				attemptedChannels.size > 1 ||
+				// A billable image generation is never replayed, even after a rejection:
+				// `mayHaveGenerated` is conservative for image providers precisely because
+				// a lost response is not proof no picture was made.
+				inbound.endpoint === "openai.images"
+			) break
+			rateLimitWaitSpent = true
+			log.info("waiting out a rate limit: no other upstream can serve this request", {
+				model: inbound.model,
+				waitMs: wait,
+				tried: notes,
+			})
+			// A client that hangs up mid-wait falls through to the 429 rather than being
+			// held for the remainder; the cancel path proper lives inside `runAttempt`,
+			// and there is no attempt in flight here to report.
+			if (!await waitUnlessAborted(wait, options.signal)) break
+			// Re-select rather than replaying the old list: the wait is long enough for
+			// a cooldown to expire or another channel to be enabled, and the health a
+			// candidate carried is now stale.
+			const refreshed = await selectCandidatesDetailed(inbound.endpoint, inbound.model, {
+				imageOperation: inbound.imageOperation,
+			})
+			if (refreshed.candidates.length === 0) break
+			candidates = refreshed.candidates
+			exclusions = refreshed.exclusions
+			candidateIndex = 0
+			// The retry is a fresh admission decision, so the old rejections must not
+			// colour it: left in place, a success would still carry `tried` entries and
+			// a failure would report the pre-wait Retry-After instead of the new one.
+			attemptedChannels.clear()
+			notes.length = 0
+			failureStatuses.length = 0
+			retryAfterValues.length = 0
+			transientFailure = false
+			continue
+		}
 		const channelId = next.route.channel.id
 		if (!attemptedChannels.has(channelId)) {
 			if (attemptedChannels.size >= MAX_UPSTREAM_ATTEMPTS) {
@@ -1233,7 +1359,48 @@ export async function forwardInference(
 		: status === 503
 		? UNAVAILABLE_RETRY_AFTER_MS
 		: undefined
-	log.warn("no available upstream", { model: inbound.model, tried: notes, status, retryAfterMs })
+	// Five empty-pool stories must not share one message:
+	//   - matching routes exist but every one is `dead` → benched, redeem or wait
+	//   - the only route was cooling, was tried anyway, and failed → still cooling
+	//   - every contacted channel rejected on admission → rate limited, wait
+	//   - every contacted channel failed → capacity existed; the upstreams did not
+	//   - routing declined every channel → say what it objected to
+	//   - nothing is configured at all → no route for this model
+	// Collapsing them into "no available upstream" makes a 503 from a live or
+	// merely-benched channel look like a routing/config problem.
+	//
+	// The cooling case is checked before the generic failure case because both have
+	// `notes`: a last-resort attempt on a benched channel is a real attempt and is
+	// recorded like any other. Ordering the other way would hide it, which is the
+	// whole reason the selector reports it.
+	const cooled = exclusions.some((row) => row.status === "cooldown")
+	const rateLimited = status === 429
+	const message = notes.length > 0 && cooled
+		? "the only upstream was cooling down and failed"
+		// Every contacted upstream rejected on admission, which is a different event
+		// from a failure: nothing broke and nothing needs investigating, the quota is
+		// spent. "all upstreams failed" sends the reader to check channel health that
+		// is fine. With one channel this is also the whole story — there was nowhere
+		// to fail over to, which is why the answer came back immediately.
+		: notes.length > 0 && rateLimited
+		? (notes.length === 1 ? "the only upstream is rate limited" : "every upstream is rate limited")
+		: notes.length > 0
+		? "all upstreams failed"
+		: exclusions.some((row) => row.status === "dead")
+		? "all matching upstreams are dead"
+		// Nothing was contacted and nothing was benched, so the refusal is the whole
+		// story and the client has no upstream message to fall back on. Naming the
+		// reason is the difference between a reader checking the right thing and one
+		// re-reading a channel that was never the problem.
+		: refusalMessage(exclusions) ?? "no available upstream"
+	const excluded = exclusions.map((row) => `${row.channelId}:${row.protocol}:${row.status}`)
+	log.warn(message, {
+		model: inbound.model,
+		tried: notes,
+		excluded,
+		status,
+		retryAfterMs,
+	})
 	await notifyResult(hooks, {
 		channelId: "",
 		channelName: "",
@@ -1244,9 +1411,10 @@ export async function forwardInference(
 	})
 	return unavailableResponse(
 		status,
-		gatewayErrorBody(inbound, status, "no available upstream", {
+		gatewayErrorBody(inbound, status, message, {
 			model: inbound.model,
 			tried: notes,
+			...(excluded.length > 0 ? { excluded } : {}),
 		}),
 		retryAfterMs,
 	)

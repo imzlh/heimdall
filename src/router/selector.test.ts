@@ -5,7 +5,12 @@ import type { ChannelHealth } from "../types/stats.ts"
 import { setKvForTesting } from "../store/kv.ts"
 import { setHealth, upsertChannel } from "../store/channels.ts"
 import { setCapabilities } from "../store/capabilities.ts"
-import { createRouteSnapshotReader, resetRotationForTesting, selectCandidates } from "./selector.ts"
+import {
+	createRouteSnapshotReader,
+	resetRotationForTesting,
+	selectCandidates,
+	selectCandidatesDetailed,
+} from "./selector.ts"
 
 interface Deferred<T> {
 	promise: Promise<T>
@@ -300,6 +305,49 @@ Deno.test({
 })
 
 Deno.test({
+	name: "a cooling channel attempted as a last resort is reported as such",
+	permissions: { env: true, read: true, write: true },
+	fn: async () => {
+		const kv = await Deno.openKv(":memory:")
+		setKvForTesting(kv)
+		const channel: Channel = {
+			id: "only-channel",
+			name: "only channel",
+			enabled: true,
+			priority: 1,
+			apiKey: "test-key",
+			compat: { openai: { baseUrl: "https://only.example", models: ["model"] } },
+			createdAt: "2026-01-01T00:00:00.000Z",
+			updatedAt: "2026-01-01T00:00:00.000Z",
+		}
+		try {
+			resetRotationForTesting()
+			await upsertChannel(channel)
+			await kv.set(["health", channel.id, "openai"], {
+				channelId: channel.id,
+				status: "cooldown",
+				consecutiveFailures: 1,
+				cooldownUntil: Date.now() + 291_000,
+			})
+			const detailed = await selectCandidatesDetailed("openai.chat", "model")
+			// Returned AND flagged. Without the flag, a failure on this attempt reads as
+			// "all upstreams failed" — true but misleading, because the only upstream
+			// tried was one already known to be struggling. An operator needs that
+			// difference to decide between waiting and inspecting the channel.
+			assertEquals(detailed.candidates.length, 1)
+			assertEquals(detailed.candidates[0].health.status, "cooldown")
+			assertEquals(detailed.exclusions, [{
+				channelId: "only-channel",
+				protocol: "openai",
+				status: "cooldown",
+			}])
+		} finally {
+			kv.close()
+		}
+	},
+})
+
+Deno.test({
 	name: "a healthy channel is preferred over a cooling one",
 	permissions: { env: true, read: true, write: true },
 	fn: async () => {
@@ -329,6 +377,11 @@ Deno.test({
 			// must not smuggle the cooling one in alongside it.
 			const candidates = await selectCandidates("openai.chat", "model")
 			assertEquals(candidates.map((c) => c.route.channel.id), ["healthy"])
+			// No exclusion either. `cooldown` in that list is what makes the gateway
+			// blame a benched channel, so a pool that had a healthy option must not
+			// carry the flag — a later failure here is an ordinary upstream failure.
+			const detailed = await selectCandidatesDetailed("openai.chat", "model")
+			assertEquals(detailed.exclusions, [])
 		} finally {
 			kv.close()
 		}
@@ -400,6 +453,58 @@ Deno.test({
 				channelId: channel.id,
 				status: "dead",
 				consecutiveFailures: 8,
+			})
+			assertEquals((await selectCandidates("openai.chat", "model")).length, 0)
+			const detailed = await selectCandidatesDetailed("openai.chat", "model")
+			assertEquals(detailed.candidates.length, 0)
+			assertEquals(detailed.exclusions, [{
+				channelId: channel.id,
+				protocol: "openai",
+				status: "dead",
+			}])
+		} finally {
+			kv.close()
+		}
+	},
+})
+
+Deno.test({
+	name: "zero cooldown immediately makes a stale dead row selectable",
+	permissions: { env: true, read: true, write: true },
+	fn: async () => {
+		const kv = await Deno.openKv(":memory:")
+		setKvForTesting(kv)
+		const channel: Channel = {
+			id: "dead-now-unlimited",
+			name: "dead now unlimited",
+			enabled: true,
+			priority: 1,
+			apiKey: "test-key",
+			cooldownMs: 0,
+			compat: { openai: { baseUrl: "https://retry.example", models: ["model"] } },
+			createdAt: "2026-01-01T00:00:00.000Z",
+			updatedAt: "2026-01-01T00:00:00.000Z",
+		}
+		try {
+			await upsertChannel(channel)
+			await kv.set(["health", channel.id, "openai"], {
+				channelId: channel.id,
+				status: "dead",
+				consecutiveFailures: 8,
+			})
+			const candidates = await selectCandidates("openai.chat", "model")
+			assertEquals(candidates.length, 1)
+			assertEquals(candidates[0].route.channel.id, channel.id)
+			assertEquals(candidates[0].health.status, "uncertain")
+
+			// A new persistent failure after the zero-cooldown config was saved is
+			// still a real dead verdict, not stale policy state.
+			await kv.set(["health", channel.id, "openai"], {
+				channelId: channel.id,
+				status: "dead",
+				consecutiveFailures: 2,
+				lastFailureAt: Date.now(),
+				lastError: "HTTP 401",
 			})
 			assertEquals((await selectCandidates("openai.chat", "model")).length, 0)
 		} finally {

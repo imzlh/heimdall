@@ -53,13 +53,26 @@ import {
 } from "../../util/http.ts"
 import { isPubliclyRoutableHostname } from "../../util/host-gate.ts"
 import { boundText, log, redactValues } from "../../util/log.ts"
-import { decodeTextResponse, extractPlainText, extractReadableText } from "./html-text.ts"
+import type { DeepLink, NewsResult } from "./bing-serp.ts"
+import { parseSerp } from "./bing-serp.ts"
+import { decodeTextResponse, extractPlainText } from "./html-text.ts"
+
+// Re-exported so a caller shaping search output for a model imports one module
+// rather than two: these types are part of what a search returns, and where the
+// markup happens to be parsed is not that caller's concern.
+export type { DeepLink, NewsResult }
 
 /** Tavily's search endpoint. The key travels in the body, which is what it expects. */
 const TAVILY_SEARCH_URL = "https://api.tavily.com/search"
 
-/** Bing's HTML results page, overridable only so a test can serve locally. */
-const BING_SEARCH_URL = "https://www.bing.com/search"
+/**
+ * Bing's HTML results page, overridable only so a test can serve locally.
+ *
+ * `mkt` / `setlang` pin the results market to Chinese so a bare datacentre or
+ * ISP request matches what a zh-CN browser would see, rather than defaulting to
+ * the en-US ranking the Accept-Language header alone does not always buy.
+ */
+const BING_SEARCH_URL = "https://www.bing.com/search?mkt=zh-CN&setlang=zh-Hans"
 
 /**
  * Per-request timeout.
@@ -151,50 +164,13 @@ const MAX_ERROR_BODY_BYTES = 4 * 1024
 const MAX_ERROR_DETAIL_CHARS = 200
 
 /**
- * Ceiling on the markup the scanner will look at.
+ * Bing's tracking redirector path.
  *
- * Organic results sit near the top of the document, so cutting here loses
- * nothing a caller asked for while making the scan cost independent of how large
- * a response the byte reader allowed through.
- */
-const MAX_BING_SCAN_CHARS = 2 * 1024 * 1024
-
-/**
- * Most `<li>` tags examined while looking for result blocks.
- *
- * Locating a tag's end costs up to `MAX_BING_TAG_CHARS`, so without a bound on
- * how many tags are examined a page of unterminated `<li` tags multiplies the
- * two limits together. A real results page has tens of list items.
- */
-const MAX_BING_TAGS_SCANNED = 4_000
-
-/** Most result blocks collected. Bing serves at most a few tens per page. */
-const MAX_BING_RESULT_BLOCKS = 100
-
-/**
- * Longest run of characters examined while looking for one tag's `>`.
- *
- * A tag longer than this is broken markup, and a scan that keeps going would
- * read the rest of the document looking for a delimiter that is not there.
- */
-const MAX_BING_TAG_CHARS = 4 * 1024
-
-/**
- * Longest run of a result block examined.
- *
- * A block is a heading and a snippet. This is generous enough for the wrappers
- * Bing puts around them and small enough that a hundred of them stay cheap.
- */
-const MAX_BING_RESULT_BLOCK_CHARS = 8 * 1024
-
-/** The class Bing puts on an organic result's list item. */
-const BING_RESULT_CLASS = "b_algo"
-
-/**
- * Bing's tracking redirector path. A row pointing here carries no recoverable
- * destination — the real URL is only revealed by following the redirect, which
- * this module refuses to do — so such a row is dropped rather than surfaced as a
- * `bing.com` link the model would read as the result itself.
+ * Organic rows often point here instead of at the destination. The real URL is
+ * base64 in the `u` query parameter, so it is recovered offline — following the
+ * redirect is never required, and would only reintroduce a `bing.com` hop the
+ * model must not treat as the result itself. A row whose `u` cannot be decoded
+ * is still dropped rather than surfaced as a tracking link.
  */
 const BING_REDIRECTOR_PATH = "/ck/a"
 
@@ -206,12 +182,16 @@ const BING_REDIRECTOR_PATH = "/ck/a"
  * the backend reliable — a datacentre IP is frequently served a consent page or
  * an interstitial challenge regardless — which is the whole reason this backend
  * is treated as best-effort and its failure as ordinary.
+ *
+ * `accept-language` is zh-CN first: this deployment's readers and queries are
+ * predominantly Chinese, and an en-US preference is what made the scraped page
+ * diverge from a local browser on the same ISP IP.
  */
 const BING_BROWSER_HEADERS: Readonly<Record<string, string>> = {
 	"user-agent":
 		"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) " +
 		"Chrome/122.0.0.0 Safari/537.36",
-	"accept-language": "en-US,en;q=0.9",
+	"accept-language": "zh-CN,zh;q=0.9,en;q=0.8",
 	accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
 }
 
@@ -220,6 +200,24 @@ export interface SearchResult {
 	url: string
 	/** Provider-supplied extract. May be empty for the scraped backend. */
 	snippet: string
+	/**
+	 * Site attribution the backend rendered, when it gave one.
+	 *
+	 * Bing's own label rather than the page's words, which is why it is a field of
+	 * its own: a model told which site said something can weigh it.
+	 */
+	site?: string
+	/**
+	 * Publication date the backend stated, verbatim.
+	 *
+	 * Left as written — `Jul 24, 2026`, `4 days ago` — rather than normalised to an
+	 * instant. Converting a relative age would require choosing an origin, and the
+	 * only one available is the moment of scraping, which would then be reported to
+	 * a reader as though the publisher had stated it.
+	 */
+	date?: string
+	/** Subsection links the backend offered under this result. */
+	deepLinks?: DeepLink[]
 }
 
 export interface SearchResults {
@@ -228,6 +226,13 @@ export interface SearchResults {
 	results: SearchResult[]
 	/** Tavily's direct answer when it supplied one. */
 	answer?: string
+	/**
+	 * News articles the backend surfaced alongside the ranked results.
+	 *
+	 * Absent rather than empty when the page carried none, so a caller can tell
+	 * "no news block" from "a news block with nothing in it".
+	 */
+	news?: NewsResult[]
 }
 
 export type SearchErrorKind =
@@ -364,11 +369,11 @@ function throwSearchFailure(
 /**
  * Issue one request.
  *
- * The production path is `fetchWithTimeout` with an explicit `redirect: "error"`,
- * matching every other credentialed outbound call in the repo. A redirect is a
- * failure for both backends: Tavily bouncing a request carrying the key to an
- * upstream-chosen host would replay the credential there, and Bing redirecting
- * means a consent or challenge page rather than results.
+ * Refuses redirects by default, matching every other outbound call in the repo:
+ * Tavily bouncing a request that carries the key to an upstream-chosen host would
+ * replay the credential there. A caller that carries no credential may ask for
+ * `"manual"` and decide for itself, which is how the scraped backend follows the
+ * search host's own geographic hop without becoming a general-purpose fetcher.
  *
  * `deps.fetch` exists only so tests can answer without a network. It bypasses
  * `fetchWithTimeout` because that helper deliberately has no injection point, so
@@ -376,11 +381,16 @@ function throwSearchFailure(
  * timeout, aborting with the same `FetchTimeoutError` so classification is
  * shared, and the redirect policy — and nothing else.
  */
-async function request(url: string, init: RequestInit, deps: SearchDeps): Promise<Response> {
+async function request(
+	url: string,
+	init: RequestInit & { redirect?: "error" | "manual" },
+	deps: SearchDeps,
+): Promise<Response> {
 	const timeoutMs = timeoutOf(deps)
 	throwIfAborted(deps.signal)
+	const redirect = init.redirect ?? "error"
 	const injected = deps.fetch
-	if (!injected) return await fetchWithTimeout(url, init, timeoutMs, { redirect: "error" })
+	if (!injected) return await fetchWithTimeout(url, init, timeoutMs, { redirect })
 
 	const controller = new AbortController()
 	const upstream = init.signal ?? undefined
@@ -403,7 +413,7 @@ async function request(url: string, init: RequestInit, deps: SearchDeps): Promis
 		// trusting the callee to honour an aborted signal would let a stub spend one.
 		if (controller.signal.aborted) throw controller.signal.reason
 		pending = Promise.resolve(
-			injected(url, { ...init, redirect: "error", signal: controller.signal }),
+			injected(url, { ...init, redirect, signal: controller.signal }),
 		)
 		// Raced rather than awaited, exactly as `fetchWithTimeout` does it: the
 		// deadline has to hold even when the callee ignores its signal, or a
@@ -464,7 +474,16 @@ function dedupeKey(url: URL): string {
 	return `${url.protocol}//${url.host}${path}${url.search}`
 }
 
-/** Gate, deduplicate and bound a backend's rows. Applied by every backend. */
+/**
+ * Gate, deduplicate and bound a backend's rows. Applied by every backend.
+ *
+ * Rows are rebuilt field by field rather than spread, so a backend cannot smuggle
+ * a key past this — the URL in particular is replaced with the parsed form the
+ * gate approved rather than the string the backend sent. Every optional field has
+ * to be named here to survive, which is the cost of that guarantee: a field added
+ * to `SearchResult` and not added here is silently dropped, and no type error
+ * says so.
+ */
 function finalizeResults(rows: readonly SearchResult[], maxResults: number): SearchResult[] {
 	const wanted = boundedResultCount(maxResults)
 	const seen = new Set<string>()
@@ -476,7 +495,61 @@ function finalizeResults(rows: readonly SearchResult[], maxResults: number): Sea
 		const key = dedupeKey(url)
 		if (seen.has(key)) continue
 		seen.add(key)
-		out.push({ title: row.title, url: url.href, snippet: row.snippet })
+		out.push({
+			title: row.title,
+			url: url.href,
+			snippet: row.snippet,
+			...(row.site ? { site: row.site } : {}),
+			...(row.date ? { date: row.date } : {}),
+			// Deep links carry URLs of their own, so each is gated exactly as the row
+			// it hangs off. An unusable one is dropped rather than discarding the
+			// result: the parent page is still the answer to the query.
+			...(row.deepLinks ? { deepLinks: finalizeDeepLinks(row.deepLinks) } : {}),
+		})
+	}
+	return out
+}
+
+/** Gate a row's deep links, dropping any whose URL cannot be surfaced. */
+function finalizeDeepLinks(links: readonly DeepLink[]): DeepLink[] {
+	const out: DeepLink[] = []
+	for (const link of links) {
+		const url = safeResultUrl(link.url)
+		if (!url) continue
+		out.push({
+			title: link.title,
+			url: url.href,
+			...(link.snippet ? { snippet: link.snippet } : {}),
+		})
+	}
+	return out
+}
+
+/**
+ * Gate news rows.
+ *
+ * Separate from `finalizeResults` because news is not deduplicated against the
+ * organic rows: the same story appearing both as a ranked page and as a news card
+ * is two different presentations of it, and the card carries a publisher and an
+ * age the ranked row does not.
+ */
+function finalizeNews(rows: readonly NewsResult[], maxRows: number): NewsResult[] {
+	const seen = new Set<string>()
+	const out: NewsResult[] = []
+	for (const row of rows) {
+		if (out.length >= maxRows) break
+		const url = safeResultUrl(row.url)
+		if (!url) continue
+		const key = dedupeKey(url)
+		if (seen.has(key)) continue
+		seen.add(key)
+		out.push({
+			title: row.title,
+			url: url.href,
+			snippet: row.snippet,
+			...(row.source ? { source: row.source } : {}),
+			...(row.age ? { age: row.age } : {}),
+		})
 	}
 	return out
 }
@@ -491,11 +564,6 @@ function finalizeResults(rows: readonly SearchResult[], maxResults: number): Sea
 function boundedField(value: unknown, maxChars: number): string {
 	if (typeof value !== "string" || !value) return ""
 	return extractPlainText(value, maxChars).text.replace(/\n+/g, " ").trim()
-}
-
-/** Collapse an extracted fragment to a single bounded line. */
-function oneLine(text: string): string {
-	return text.replace(/\s+/g, " ").trim()
 }
 
 function parseJson(bytes: Uint8Array): unknown {
@@ -647,6 +715,84 @@ export async function searchTavily(
  * lets `searchWeb` surface the configured backend's error instead — the one an
  * operator can actually fix.
  */
+/**
+ * Hops the scraped backend will follow within the search host's own domain.
+ *
+ * Two is enough for the geographic redirect a search host does on the first
+ * request from a given region — `www` to a country subdomain, occasionally via one
+ * more — and small enough that a redirect loop costs almost nothing.
+ */
+const MAX_BING_REDIRECTS = 2
+
+/**
+ * Whether a redirect target is the same search service, so following it is safe.
+ *
+ * The house rule is that outbound calls refuse redirects, because every other
+ * caller sends channel credentials and following an upstream-chosen `Location`
+ * would replay them at an arbitrary host. That reasoning does not reach this
+ * request: it carries no credential at all, only a public query string, so the
+ * thing being protected is not present.
+ *
+ * What is still worth refusing is a hop to somewhere else entirely, which would
+ * make the gateway a fetcher for whatever a search host chose to name. Matching on
+ * the registrable suffix rather than an exact host is deliberate: the redirect that
+ * has to work is precisely the one that changes the subdomain.
+ */
+function isSameSearchService(from: string, to: string): boolean {
+	let target: URL
+	let origin: URL
+	try {
+		target = new URL(to)
+		origin = new URL(from)
+	} catch {
+		return false
+	}
+	if (target.protocol !== "https:") return false
+	const suffix = origin.hostname.split(".").slice(-2).join(".")
+	return target.hostname === suffix || target.hostname.endsWith(`.${suffix}`)
+}
+
+/**
+ * Fetch a search results page, following the host's own geographic redirect.
+ *
+ * A first request from a new region is answered with a redirect to a country
+ * subdomain rather than with results, so refusing every redirect makes the
+ * backend unusable from most of the world while looking indistinguishable from
+ * being blocked. Each hop is re-checked against the service it started at, and
+ * the budget is small.
+ */
+async function fetchSearchPage(url: string, deps: SearchDeps): Promise<Response> {
+	let current = url
+	for (let hop = 0;; hop++) {
+		const res = await request(
+			current,
+			{ headers: { ...BING_BROWSER_HEADERS }, signal: deps.signal, redirect: "manual" },
+			deps,
+		)
+		if (!REDIRECT_STATUSES.has(res.status)) return res
+		await drain(res)
+		const location = res.headers.get("location")
+		if (!location || hop >= MAX_BING_REDIRECTS) {
+			throw new SearchError("bing redirected without serving results", "server_error")
+		}
+		let next: string
+		try {
+			next = new URL(location, current).href
+		} catch {
+			throw new SearchError("bing redirected to an address that cannot be read", "server_error")
+		}
+		if (!isSameSearchService(url, next)) {
+			// Off the search service entirely, which is a consent or challenge flow
+			// rather than a results page. Reported as such rather than followed.
+			throw new SearchError("bing redirected away from search", "server_error")
+		}
+		current = next
+	}
+}
+
+/** Statuses that carry a `Location` rather than a body worth reading. */
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308])
+
 export async function searchBing(query: string, deps: SearchDeps = {}): Promise<SearchResults> {
 	const text = normalizeQuery(query)
 	const wanted = boundedResultCount(deps.maxResults)
@@ -657,7 +803,7 @@ export async function searchBing(query: string, deps: SearchDeps = {}): Promise<
 
 	let res: Response
 	try {
-		res = await request(url, { headers: { ...BING_BROWSER_HEADERS }, signal: deps.signal }, deps)
+		res = await fetchSearchPage(url, deps)
 	} catch (err) {
 		throwSearchFailure(err, "bing", deps.signal)
 	}
@@ -678,156 +824,25 @@ export async function searchBing(query: string, deps: SearchDeps = {}): Promise<
 	// Charset is honoured rather than assumed UTF-8: a localised results page
 	// decoded wrongly would hand the model mojibake it reasons about as content.
 	const html = decodeTextResponse(bytes, res.headers.get("content-type"))
-	const results = finalizeResults(parseBingResults(html, wanted), wanted)
-	if (results.length === 0) {
+	const page = parseBingPage(html, wanted)
+	if (page.unknownClasses.length > 0) {
+		// A recognised block nobody reads is how a rotted selector first shows up.
+		// Logged rather than surfaced: it is an operator's signal, and it names only
+		// class tokens, never page content.
+		log.info("bing served a block this parser does not read", {
+			classes: page.unknownClasses.slice(0, 8).join(","),
+		})
+	}
+	if (page.results.length === 0) {
 		throw new SearchError("bing returned no results this scanner could read", "no_results")
 	}
-	return { provider: "bing", results }
-}
-
-/** Is this code point outside an HTML name, so a class token ends here? */
-function isNameBoundary(code: number): boolean {
-	// `charCodeAt` past the end yields NaN, which is a boundary: a token at the
-	// very end of the input is still a whole token.
-	if (Number.isNaN(code)) return true
-	const letter = (code >= 0x41 && code <= 0x5a) || (code >= 0x61 && code <= 0x7a)
-	const digit = code >= 0x30 && code <= 0x39
-	return !letter && !digit && code !== 0x5f && code !== 0x2d
-}
-
-/** Does `name` occupy exactly the run of name characters at `at`, case-insensitively? */
-function matchesName(source: string, at: number, name: string): boolean {
-	for (let k = 0; k < name.length; k++) {
-		const code = source.charCodeAt(at + k)
-		const lower = code >= 0x41 && code <= 0x5a ? code + 0x20 : code
-		if (lower !== name.charCodeAt(k)) return false
+	// News is omitted when the page carried none, so a caller can tell "no news
+	// block" from "a news block that yielded nothing".
+	return {
+		provider: "bing",
+		results: page.results,
+		...(page.news.length > 0 ? { news: page.news } : {}),
 	}
-	return isNameBoundary(source.charCodeAt(at + name.length))
-}
-
-/**
- * Index of the next opening `<name` tag, or -1.
- *
- * The boundary check is what keeps `<a>` from being found inside `<article>` and
- * `<li>` from being found inside `<link>`.
- */
-function findTagOpen(source: string, name: string, from: number, limit: number): number {
-	let i = Math.max(0, from)
-	while (i < limit) {
-		const lt = source.indexOf("<", i)
-		if (lt < 0 || lt >= limit) return -1
-		if (matchesName(source, lt + 1, name)) return lt
-		i = lt + 1
-	}
-	return -1
-}
-
-/** Index of the next `</name`, or -1. */
-function findTagClose(source: string, name: string, from: number): number {
-	let i = Math.max(0, from)
-	while (i < source.length) {
-		const lt = source.indexOf("</", i)
-		if (lt < 0) return -1
-		if (matchesName(source, lt + 2, name)) return lt
-		i = lt + 2
-	}
-	return -1
-}
-
-/**
- * Index one past a tag's `>`, or -1 when it does not close within `limit`.
- *
- * A quote only opens an attribute value when it follows `=`. Treating every quote
- * as a delimiter means `<a title=Bob's shop>` starts a string that runs to the
- * next apostrophe on the page, which moves the block boundary and silently loses
- * the results in between.
- */
-function scanTagEnd(source: string, from: number, limit: number): number {
-	let quote = 0
-	let afterEquals = false
-	for (let i = from; i < limit; i++) {
-		const code = source.charCodeAt(i)
-		if (quote !== 0) {
-			if (code === quote) quote = 0
-			continue
-		}
-		if (code === 0x3e) return i + 1
-		if (code === 0x3d) {
-			afterEquals = true
-			continue
-		}
-		if (code === 0x22 || code === 0x27) {
-			if (afterEquals) {
-				quote = code
-				afterEquals = false
-			}
-			continue
-		}
-		// Whitespace between `=` and the quote is legal, so it must not clear the flag.
-		if (code !== 0x20 && code !== 0x09 && code !== 0x0a && code !== 0x0d && code !== 0x0c) {
-			afterEquals = false
-		}
-	}
-	return -1
-}
-
-/**
- * Does a tag's text carry `token` as a whole class name?
- *
- * Substring matching would accept `b_algoheader`, which is a real class on a
- * `<div>` *inside* every result, so every result would be found twice — once as
- * itself and once as a block starting halfway through its own heading.
- */
-function hasClassToken(tagText: string, token: string): boolean {
-	let at = tagText.indexOf(token)
-	while (at >= 0) {
-		const before = at === 0 ? Number.NaN : tagText.charCodeAt(at - 1)
-		if (isNameBoundary(before) && isNameBoundary(tagText.charCodeAt(at + token.length))) {
-			return true
-		}
-		at = tagText.indexOf(token, at + 1)
-	}
-	return false
-}
-
-/** Where one organic result's markup begins. */
-interface ResultBlock {
-	/** Index of the `<li`, used as the previous block's end. */
-	tagStart: number
-	/** Index one past the `<li ...>`, where the block's content begins. */
-	contentStart: number
-}
-
-function findResultBlocks(source: string): ResultBlock[] {
-	const blocks: ResultBlock[] = []
-	let examined = 0
-	let i = 0
-	while (i < source.length && blocks.length < MAX_BING_RESULT_BLOCKS) {
-		if (examined >= MAX_BING_TAGS_SCANNED) break
-		const lt = findTagOpen(source, "li", i, source.length)
-		if (lt < 0) break
-		examined++
-		const tagLimit = Math.min(source.length, lt + MAX_BING_TAG_CHARS)
-		const tagEnd = scanTagEnd(source, lt + 3, tagLimit)
-		if (tagEnd < 0) {
-			i = lt + 1
-			continue
-		}
-		if (hasClassToken(source.slice(lt, tagEnd), BING_RESULT_CLASS)) {
-			blocks.push({ tagStart: lt, contentStart: tagEnd })
-		}
-		i = tagEnd
-	}
-	return blocks
-}
-
-/** Read one attribute value out of a tag's text, in either quoting style. */
-const HREF_ATTRIBUTE = /\shref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))/i
-
-function readHref(tagText: string): string {
-	const match = HREF_ATTRIBUTE.exec(tagText)
-	if (!match) return ""
-	return (match[1] ?? match[2] ?? match[3] ?? "").trim()
 }
 
 function isTrackingRedirector(url: URL): boolean {
@@ -837,7 +852,116 @@ function isTrackingRedirector(url: URL): boolean {
 }
 
 /**
- * Turn a scraped `href` into a usable absolute URL, or nothing.
+ * Recover the destination encoded in a Bing `/ck/a` tracking URL.
+ *
+ * Returns `null` when `href` is not a tracking redirector at all, so the caller
+ * can fall through to treating it as an ordinary result URL. Returns `""` when
+ * it is a redirector but the embedded target cannot be read — that row must be
+ * dropped, not offered as a `bing.com` link.
+ *
+ * Relative `/ck/a?...` hrefs are resolved against Bing's origin only for parsing;
+ * the recovered destination is whatever `u` decodes to, never a bing host.
+ */
+function destinationFromBingRedirector(href: string): string | null {
+	let url: URL
+	try {
+		url = new URL(href, "https://www.bing.com/")
+	} catch {
+		return null
+	}
+	if (!isTrackingRedirector(url)) return null
+	return decodeTrackingTarget(url) ?? ""
+}
+
+/**
+ * Decode the `u` query parameter Bing embeds in `/ck/a` links.
+ *
+ * The payload is base64 (standard or URL-safe) of the destination URL. A short
+ * tag such as `a1` is sometimes prefixed before the base64 of `http…`; when the
+ * whole string does not decode to a URL, the slice from the first `aHR0`
+ * (`http` in base64) is tried. No network hop is involved.
+ */
+function decodeTrackingTarget(url: URL): string | undefined {
+	const raw = url.searchParams.get("u")
+	if (!raw) return undefined
+	const candidates = [raw]
+	const httpMarker = raw.indexOf("aHR0")
+	if (httpMarker > 0) candidates.push(raw.slice(httpMarker))
+	for (const candidate of candidates) {
+		const decoded = tryBase64Utf8(candidate)
+		if (!decoded) continue
+		const trimmed = decoded.trim()
+		if (/^https?:\/\//i.test(trimmed)) return trimmed
+	}
+	return undefined
+}
+
+/** Base64 (standard or URL-safe) to UTF-8 text, or undefined on any failure. */
+function tryBase64Utf8(value: string): string | undefined {
+	try {
+		let b64 = value.replace(/-/g, "+").replace(/_/g, "/")
+		const pad = b64.length % 4
+		if (pad) b64 += "=".repeat(4 - pad)
+		const binary = atob(b64)
+		const bytes = new Uint8Array(binary.length)
+		for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i)
+		return new TextDecoder().decode(bytes)
+	} catch {
+		return undefined
+	}
+}
+
+/**
+ * Parse Bing's results page.
+ *
+ * The markup selectors live in `bing-serp.ts`, which reads the page with a real
+ * DOM. This function remains as the backend's entry point and holds the two
+ * things that are this module's business rather than the parser's: the URL gate
+ * every row must clear, and the row count.
+ *
+ * That selector will rot. `<li class="b_algo">` with an `<h2><a href>` inside it
+ * is Bing's current markup and nothing more — not a documented interface, and
+ * subject to change without notice. When it does, the failure mode is an empty
+ * list rather than wrong data: every step drops a block it cannot read instead of
+ * guessing. An empty list is reported to the model as "no results", which is why
+ * the tool degrades to honest silence instead of confabulating from page
+ * furniture.
+ *
+ * Never throws, for any input.
+ *
+ * Every row returned has already passed the same URL gate an API row passes, so
+ * this is safe to call directly and not only through `searchBing`. Rows are still
+ * deduplicated by `finalizeResults`, which re-runs that gate; a caller that skips
+ * it gets safe URLs but not a canonical list.
+ */
+export function parseBingResults(html: string, maxResults: number): SearchResult[] {
+	return parseBingPage(html, maxResults).results
+}
+
+/**
+ * Parse Bing's results page, keeping every block it carried.
+ *
+ * `parseBingResults` is the narrow view of this, kept because the organic rows
+ * are what most callers want and what the tests were written against.
+ */
+function parseBingPage(
+	html: string,
+	maxResults: number,
+): { results: SearchResult[]; news: NewsResult[]; unknownClasses: string[] } {
+	if (typeof html !== "string" || html.length === 0) {
+		return { results: [], news: [], unknownClasses: [] }
+	}
+	const wanted = boundedResultCount(maxResults)
+	const blocks = parseSerp(html, scrapedHref)
+	return {
+		results: finalizeResults(blocks.results, wanted),
+		news: finalizeNews(blocks.news, wanted),
+		unknownClasses: blocks.unknownClasses,
+	}
+}
+
+/**
+ * The gate handed to the parser.
  *
  * The shared gate does the general work, so a scraped row is held to exactly the
  * same scheme, credential, host-class and length rules as an API row. Sharing it
@@ -846,97 +970,20 @@ function isTrackingRedirector(url: URL): boolean {
  * would leave a future caller of the parser handing a model a private address
  * that its own page fetcher would then be asked for.
  *
- * A relative href is dropped rather than resolved. The only relative hrefs Bing
- * emits in this position are its own redirectors and in-page anchors, neither of
- * which is a search result, and resolving them would put a `bing.com` link in
- * front of the model as though the page had said that was the answer.
+ * A Bing `/ck/a` tracking href — absolute or relative — is unwrapped to the
+ * destination encoded in `u` before the gate runs. Other relative hrefs are
+ * still dropped: resolving them would put a `bing.com` link in front of the
+ * model as though the page had said that was the answer.
  */
-function scrapedResultUrl(href: string): URL | undefined {
-	if (!href) return undefined
-	const url = safeResultUrl(href)
-	if (!url) return undefined
-	return isTrackingRedirector(url) ? undefined : url
-}
-
-function readSnippet(block: string, from: number): string {
-	const open = findTagOpen(block, "p", from, block.length)
-	if (open < 0) return ""
-	const tagEnd = scanTagEnd(block, open + 2, Math.min(block.length, open + MAX_BING_TAG_CHARS))
-	if (tagEnd < 0) return ""
-	const close = findTagClose(block, "p", tagEnd)
-	const fragment = block.slice(tagEnd, close < 0 ? block.length : close)
-	return oneLine(extractReadableText(fragment, MAX_RESULT_SNIPPET_CHARS).text)
-}
-
-/**
- * Read one result out of a block.
- *
- * The heading is located first and the link taken from inside it. A result block
- * also contains a breadcrumb link to the same site above the heading, and taking
- * the first `<a>` in the block picks that one instead — a URL that is real but is
- * not the result, paired with a title that is the site's name.
- */
-function parseResultBlock(block: string): SearchResult | undefined {
-	const heading = findTagOpen(block, "h2", 0, block.length)
-	const anchor = findTagOpen(block, "a", heading >= 0 ? heading : 0, block.length)
-	if (anchor < 0) return undefined
-	const anchorLimit = Math.min(block.length, anchor + MAX_BING_TAG_CHARS)
-	const anchorTagEnd = scanTagEnd(block, anchor + 2, anchorLimit)
-	if (anchorTagEnd < 0) return undefined
-	const target = scrapedResultUrl(readHref(block.slice(anchor, anchorTagEnd)))
-	if (!target) return undefined
-	const close = findTagClose(block, "a", anchorTagEnd)
-	const titleFragment = block.slice(anchorTagEnd, close < 0 ? block.length : close)
-	const title = oneLine(extractReadableText(titleFragment, MAX_RESULT_TITLE_CHARS).text)
-	// A row with no readable label is noise. The scraped backend has no other
-	// field that identifies the page to a reader.
-	if (!title) return undefined
-	return { title, url: target.href, snippet: readSnippet(block, close < 0 ? anchorTagEnd : close) }
-}
-
-/**
- * Scan Bing's results page for organic results.
- *
- * This selector will rot. `<li class="b_algo">` with an `<h2><a href>` inside it
- * is Bing's current markup and nothing more — it is not a documented interface,
- * and it will change without notice. When it does, the failure mode is an empty
- * list rather than wrong data: every step drops a block it cannot read instead of
- * guessing, so a page this scanner does not understand yields nothing. An empty
- * list is reported to the model as "no results", which is why the tool degrades
- * to honest silence instead of confabulating from fragments of page furniture.
- *
- * Never throws, for any input. All work is bounded: the input is cut at
- * `MAX_BING_SCAN_CHARS`, tag scanning at `MAX_BING_TAGS_SCANNED` and
- * `MAX_BING_TAG_CHARS`, and block work at `MAX_BING_RESULT_BLOCKS` and
- * `MAX_BING_RESULT_BLOCK_CHARS`, so a hostile multi-megabyte page cannot turn one
- * tool call into unbounded CPU.
- *
- * Every row returned has already passed the same URL gate an API row passes, so
- * this is safe to call directly and not only through `searchBing`. The rows are
- * still deduplicated and counted down to `maxResults` by `finalizeResults`, which
- * re-runs that gate; a caller that skips it gets safe URLs but not a canonical
- * list.
- */
-export function parseBingResults(html: string, maxResults: number): SearchResult[] {
-	if (typeof html !== "string" || html.length === 0) return []
-	const wanted = boundedResultCount(maxResults)
-	try {
-		const source = html.length > MAX_BING_SCAN_CHARS ? html.slice(0, MAX_BING_SCAN_CHARS) : html
-		const blocks = findResultBlocks(source)
-		const out: SearchResult[] = []
-		for (let i = 0; i < blocks.length && out.length < wanted; i++) {
-			const { contentStart } = blocks[i]
-			const boundary = i + 1 < blocks.length ? blocks[i + 1].tagStart : source.length
-			const end = Math.min(boundary, contentStart + MAX_BING_RESULT_BLOCK_CHARS)
-			const parsed = parseResultBlock(source.slice(contentStart, end))
-			if (parsed) out.push(parsed)
-		}
-		return out
-	} catch {
-		// Nothing above is expected to throw. If it ever does, an empty list is the
-		// same degradation as unfamiliar markup, and it keeps the reply alive.
-		return []
+function scrapedHref(href: string | null | undefined): string | undefined {
+	if (typeof href !== "string" || !href) return undefined
+	const fromRedirector = destinationFromBingRedirector(href)
+	if (fromRedirector !== null) {
+		// Tracking link: use the decoded target, or drop the row if `u` is unusable.
+		if (!fromRedirector) return undefined
+		return safeResultUrl(fromRedirector)?.href
 	}
+	return safeResultUrl(href)?.href
 }
 
 /** Empty results are `no_results`, whichever backend produced them. */

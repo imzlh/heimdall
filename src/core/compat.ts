@@ -437,10 +437,144 @@ function chooseTarget(
 }
 
 /**
+ * Which upstream endpoint would serve a conversation over `protocol`, or
+ * undefined when none can.
+ *
+ * Exported so model discovery can ask the routing question instead of
+ * approximating it with endpoint bits. `resolveRoute` resolves chat through
+ * `chooseTarget`, and a catalogue that decided the same thing any other way
+ * drifts: the two disagreeing means advertising models whose every request is
+ * refused before an upstream is contacted.
+ */
+export function chatTargetFor(
+	protocol: WireProtocol,
+	manual: ProtocolCompat,
+	probed: ProbedProtocol | undefined,
+): EndpointKind | undefined {
+	const inbound: EndpointKind = protocol === "openai" ? "openai.chat" : "anthropic.messages"
+	return chooseTarget(inbound, protocol, effectiveEndpoints(protocol, manual, probed))
+}
+
+/**
+ * Why a channel/protocol pair could not serve a request.
+ *
+ * Each value names one of `explainRoute`'s rejection branches. They exist to be
+ * reported: a refusal the gateway generates before contacting anything is the
+ * one failure with no upstream message to relay, so unless the reason travels
+ * with the 503 the client is told only that nothing was available. That reads as
+ * a config or outage problem regardless of which of these actually happened, and
+ * the four call for completely different fixes.
+ */
+export type RouteRefusal =
+	/** The channel is switched off. */
+	| "disabled"
+	/** No usable `baseUrl` configured for this protocol. */
+	| "unconfigured"
+	/** The probe could not reach this protocol, or it reported an error. */
+	| "unreachable"
+	/** Reachable, but this protocol does not serve the requested model. */
+	| "model_not_served"
+	/** Serves the model, but exposes no endpoint that can carry this request. */
+	| "no_endpoint"
+
+/** A refusal, attributed to the protocol whose attempt produced it. */
+export interface RouteRejection {
+	protocol: WireProtocol
+	reason: RouteRefusal
+}
+
+/**
+ * Resolve how (or whether) a channel can serve an inbound inference request, and
+ * when it cannot, why each protocol declined.
+ *
+ * `resolveRoute` is the same decision without the explanation. Both live here so
+ * a caller reporting the reason and a caller acting on the verdict cannot drift:
+ * a diagnostic that disagrees with the routing it describes is worse than none,
+ * because it sends the reader after a problem that is not there.
+ */
+export function explainRoute(
+	channel: Channel,
+	inbound: EndpointKind,
+	model: string,
+	caps: ChannelCapabilities | undefined,
+	preferredProtocol?: WireProtocol,
+): { route: ResolvedRoute; rejections?: undefined } | {
+	route: null
+	rejections: RouteRejection[]
+} {
+	// Not a routing question: listing endpoints are aggregated across channels
+	// rather than dispatched to one, so there is nothing to explain.
+	if (isModelListing(inbound)) return { route: null, rejections: [] }
+
+	const inboundProto = ENDPOINT_PROTOCOL[inbound]
+	const order: WireProtocol[] = preferredProtocol
+		? [preferredProtocol, otherProtocol(preferredProtocol)]
+		: [inboundProto, otherProtocol(inboundProto)]
+
+	// Reported once per protocol rather than once for the channel, because that is
+	// how it is decided: a split-origin channel can be unreachable on one protocol
+	// and merely missing the endpoint on the other.
+	if (!channel.enabled) {
+		return { route: null, rejections: order.map((protocol) => ({ protocol, reason: "disabled" })) }
+	}
+
+	const rejections: RouteRejection[] = []
+	for (const upstreamProto of order) {
+		const manual = channel.compat[upstreamProto]
+		if (!isServable(manual)) {
+			rejections.push({ protocol: upstreamProto, reason: "unconfigured" })
+			continue
+		}
+		// Capability reachability is protocol-scoped. On split-origin channels a
+		// healthy sibling must not make an explicitly failed protocol routable.
+		const probed = caps?.[upstreamProto]
+		if (!isProtocolReachable(upstreamProto, caps)) {
+			rejections.push({ protocol: upstreamProto, reason: "unreachable" })
+			continue
+		}
+		if (!canServeModel(channel, upstreamProto, model, caps)) {
+			rejections.push({ protocol: upstreamProto, reason: "model_not_served" })
+			continue
+		}
+
+		const endpoints = effectiveEndpoints(upstreamProto, manual, probed)
+		const target = chooseTarget(inbound, upstreamProto, endpoints)
+		if (!target) {
+			// The grok failure. That relay probed `chat: false` with both image
+			// endpoints live, so it was reachable and it did serve the model — every
+			// check above passed, and the request was still refused here, with nothing
+			// contacted and nothing to report. This is the reason worth naming.
+			rejections.push({ protocol: upstreamProto, reason: "no_endpoint" })
+			continue
+		}
+
+		return {
+			route: {
+				channel,
+				upstreamProtocol: upstreamProto,
+				level: deriveLevel(upstreamProto, manual.level, probed),
+				baseUrl: normalizeBaseUrl(manual.baseUrl)!,
+				requiresConversion: target !== inbound,
+				target,
+			},
+		}
+	}
+	// A protocol the operator never configured is not a finding, it is the normal
+	// shape of a single-protocol channel. Reporting it would put a line in every
+	// diagnostic that the reader has to learn to skip, which is how a diagnostic
+	// stops being read. Kept only when it is the whole story, since then the
+	// absent configuration really is the answer.
+	const substantive = rejections.filter((row) => row.reason !== "unconfigured")
+	return { route: null, rejections: substantive.length > 0 ? substantive : rejections }
+}
+
+/**
  * Resolve how (or whether) a channel can serve an inbound inference request.
  * Prefers the inbound protocol natively; falls back to the other protocol with
  * conversion. Returns null when the channel cannot serve it. Not for
  * model-listing endpoints (those are aggregated, not routed).
+ *
+ * Use `explainRoute` where the reason for a refusal is worth reporting.
  */
 export function resolveRoute(
 	channel: Channel,
@@ -449,35 +583,5 @@ export function resolveRoute(
 	caps: ChannelCapabilities | undefined,
 	preferredProtocol?: WireProtocol,
 ): ResolvedRoute | null {
-	if (isModelListing(inbound)) return null
-	if (!channel.enabled) return null
-
-	const inboundProto = ENDPOINT_PROTOCOL[inbound]
-	const order: WireProtocol[] = preferredProtocol
-		? [preferredProtocol, otherProtocol(preferredProtocol)]
-		: [inboundProto, otherProtocol(inboundProto)]
-
-	for (const upstreamProto of order) {
-		const manual = channel.compat[upstreamProto]
-		if (!isServable(manual)) continue
-		// Capability reachability is protocol-scoped. On split-origin channels a
-		// healthy sibling must not make an explicitly failed protocol routable.
-		const probed = caps?.[upstreamProto]
-		if (!isProtocolReachable(upstreamProto, caps)) continue
-		if (!canServeModel(channel, upstreamProto, model, caps)) continue
-
-		const endpoints = effectiveEndpoints(upstreamProto, manual, probed)
-		const target = chooseTarget(inbound, upstreamProto, endpoints)
-		if (!target) continue
-
-		return {
-			channel,
-			upstreamProtocol: upstreamProto,
-			level: deriveLevel(upstreamProto, manual.level, probed),
-			baseUrl: normalizeBaseUrl(manual.baseUrl)!,
-			requiresConversion: target !== inbound,
-			target,
-		}
-	}
-	return null
+	return explainRoute(channel, inbound, model, caps, preferredProtocol).route
 }

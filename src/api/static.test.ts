@@ -26,9 +26,9 @@ Deno.test("chat composer textarea stays borderless when focused", async () => {
 	const htmlResponse = await createStaticApp().request("http://localhost/ui/chat.html")
 	assertEquals(htmlResponse.status, 200)
 	const html = await htmlResponse.text()
-	assertStringIncludes(html, "/ui/chat.css?v=20260805-13")
-	assertStringIncludes(html, "/ui/refresh.css?v=20260805-13")
-	assertStringIncludes(html, "/ui/chat.js?v=20260805-13")
+	assertStringIncludes(html, "/ui/chat.css?v=20260807-2")
+	assertStringIncludes(html, "/ui/refresh.css?v=20260807-2")
+	assertStringIncludes(html, "/ui/chat.js?v=20260807-3")
 })
 
 Deno.test("admin channel layout keeps long fields full-width and mobile controls in flow", async () => {
@@ -42,9 +42,9 @@ Deno.test("admin channel layout keeps long fields full-width and mobile controls
 		styleResponse.text(),
 		componentsResponse.text(),
 	])
-	assertStringIncludes(html, "/ui/style.css?v=20260804-8")
+	assertStringIncludes(html, "/ui/style.css?v=20260805-25")
 	assertStringIncludes(html, "/ui/refresh.css?v=20260804-8")
-	assertStringIncludes(html, "/ui/app.js?v=20260804-8")
+	assertStringIncludes(html, "/ui/app.js?v=20260807-1")
 	assertEquals(html.match(/channel-connection-field/g)?.length, 3)
 	assertStringIncludes(style, ".channel-manual-panel > .channel-connection-field,")
 	assertStringIncludes(style, ".settings-switch {")
@@ -52,6 +52,39 @@ Deno.test("admin channel layout keeps long fields full-width and mobile controls
 	assertStringIncludes(components, "justify-self: end")
 	assertStringIncludes(components, "margin-top: 0")
 	assertEquals(components.includes("margin-top: -30px"), false)
+})
+
+Deno.test("model call ranking uses request counts and renders visible fills", async () => {
+	const [htmlResponse, styleResponse, appResponse] = await Promise.all([
+		createStaticApp().request("http://localhost/ui/index.html"),
+		createStaticApp().request("http://localhost/ui/style.css"),
+		createStaticApp().request("http://localhost/ui/app.js"),
+	])
+	const [html, style, app] = await Promise.all([
+		htmlResponse.text(),
+		styleResponse.text(),
+		appResponse.text(),
+	])
+
+	assertStringIncludes(
+		html,
+		"usageBarPct(item.requestCount, rankedModels()[0]?.requestCount)",
+	)
+	assertStringIncludes(html, "这里会按调用次数排行")
+	const fillRule = style.match(/\.rank-bar-fill\s*\{([^}]*)\}/)?.[1] ?? ""
+	assertStringIncludes(fillRule, "height: 100%")
+	assertStringIncludes(
+		app,
+		"(b?.requestCount ?? 0) - (a?.requestCount ?? 0) ||",
+	)
+	// A trend needs more than today's single bucket. Dates remain dates all the
+	// way into the chart instead of being relabelled as the meaningless 00:00.
+	assertEquals(app.match(/\/stats\/range\?days=7/g)?.length, 2)
+	assertStringIncludes(app, "date: s.date ??")
+	assertStringIncludes(app, "this.shortDate(item.date)")
+	assertStringIncludes(app, "pointRadius: history.length === 1 ? 4 : 2")
+	assertEquals(app.includes("this.shortHour(item.hour)"), false)
+	assertStringIncludes(html, "近 7 天用量趋势")
 })
 
 Deno.test("chat UI renders a compact durable ask-user interaction", async () => {
@@ -74,13 +107,15 @@ Deno.test("chat UI renders a compact durable ask-user interaction", async () => 
 	assertStringIncludes(html, 'class="ask-user-card"')
 	assertStringIncludes(html, 'class="ask-user-dock"')
 	assertStringIncludes(html, 'class="composer-island"')
-	assertStringIncludes(html, "item.type === 'ask_user' && item.status === 'answered'")
+	assertEquals(html.includes('class="ask-user-inline-slot"'), false)
+	assertEquals(js.includes("messageOwnsAskPresentation(message)"), false)
 
 	// Questions are asked one at a time, and the composer below is the only place
 	// text is ever typed. That pairing is the whole design: with exactly one question
 	// outstanding, whatever the user writes unambiguously answers *it*, so the dock
 	// needs no input of its own and the composer never has to be disabled.
-	assertStringIncludes(html, "'is-' + askQuestionState(pendingAskPart, question)")
+	assertStringIncludes(html, "'is-' + askQuestionState(askPresentationPart, question)")
+	assertStringIncludes(js, "syncAskPresentation(part)")
 	assertStringIncludes(js, "get activeAskQuestion() {")
 	assertStringIncludes(js, "answerActiveFromComposer()")
 	assertStringIncludes(js, "if (this.answerActiveFromComposer()) return")
@@ -101,7 +136,7 @@ Deno.test("chat UI renders a compact durable ask-user interaction", async () => 
 	// An answered step collapses to a recap line that can be clicked to revise it.
 	// Reopening works by clearing the draft, because the active question is derived
 	// from the drafts rather than tracked as a separate cursor that could desync.
-	assertStringIncludes(html, "reopenAskQuestion(pendingAskPart, question)")
+	assertStringIncludes(html, "reopenAskQuestion(askPresentationPart, question)")
 	assertStringIncludes(css, ".ask-user-recap")
 	assertStringIncludes(js, 'this.setAskAnswer(part, question.id, "")')
 
@@ -110,28 +145,85 @@ Deno.test("chat UI renders a compact durable ask-user interaction", async () => 
 	assertStringIncludes(css, "grid-template-columns: minmax(0, 1fr)")
 	assertEquals(css.includes("grid-template-columns: repeat(2, minmax(0, 1fr))"), false)
 	assertStringIncludes(css, ".composer-island.is-asking")
-	// The width steps are deliberately far apart: 480 resting → 720 focused → 860 with
-	// a question open. Earlier steps of ~70px were too small to read as movement at
-	// all, which is why the expansion looked like it was not happening. `refresh.css`
-	// owns all three, since it loads last at equal specificity.
+	assertStringIncludes(html, 'class="ask-user-dock-slot"')
+	assertStringIncludes(html, "'is-asking': askPresentationVisible")
+	assertStringIncludes(cssNoComments, ".composer-island.is-asking")
+	// One surface has three intentional widths: resting, focused and asking. The
+	// largest state gives the question room without detaching it from the composer.
 	assertStringIncludes(refresh, "width: min(480px, 100%)")
 	assertStringIncludes(refresh, "width: min(720px, 100%)")
 	assertStringIncludes(refresh, "width: min(860px, 100%)")
-	const askingWidthRule =
-		cssNoComments.match(/\n\.input-area \.composer-island\.is-asking \{([^}]*)\}/)?.[1] ?? ""
-	assertEquals(askingWidthRule.includes("width"), false)
 	assertStringIncludes(refresh, "scrollbar-width: none !important")
 	assertStringIncludes(refresh, "@keyframes chat-message-in")
 	assertStringIncludes(refresh, ".msg-row.is-latest")
-	assertStringIncludes(html, "'is-latest': i === currentMessages.length - 1")
+	assertStringIncludes(html, "'is-latest': isPresentationLatest(i)")
+	assertStringIncludes(html, "!isAskContinuationMessage(msg, i)")
+	assertStringIncludes(html, "renderMessageInto($el, presentationMessage(msg, i))")
+	assertStringIncludes(js, "presentationMessage(message, index)")
+	assertStringIncludes(js, "presentationTailIndex(index)")
+	assertStringIncludes(js, "isAskContinuationMessage(message, index)")
+	assertStringIncludes(js, 'part.type === "tool_activity"')
+	for (const tool of ["web_search", "fetch_url", "remember", "forget", "current_time"]) {
+		assertStringIncludes(js, `${tool}: {`)
+		assertStringIncludes(js, `${tool}: "`)
+	}
+	assertStringIncludes(js, 'part.type === "image_generation"')
+	assertStringIncludes(js, 'part.type === "ask_user"')
+	assertStringIncludes(css, ".tool-status-line")
+	assertStringIncludes(js, 'class="tool-status-line is-${')
+	assertStringIncludes(js, 'class="tool-status-icon is-${')
+	assertStringIncludes(js, "toolActivityDisplayDetail(part)")
+	assertStringIncludes(js, 'case "web_search":')
+	assertStringIncludes(js, 'case "fetch_url":')
+	assertStringIncludes(js, "url.host")
+	assertStringIncludes(js, "url.pathname")
+	assertEquals(js.includes("url.searchParams"), false)
+	assertStringIncludes(js, 'class="tool-status-detail"')
+	assertStringIncludes(css, ".tool-status-detail")
+	assertStringIncludes(css, "text-overflow: ellipsis")
+	assertEquals(js.includes('class="tool-activity is-${'), false)
+	assertStringIncludes(css, ".tool-activity-copy {")
+	assertStringIncludes(css, "display: contents")
+	assertStringIncludes(css, ".tool-activity-detail,")
+	assertStringIncludes(css, ".tool-activity-error")
+	assertStringIncludes(css, "display: none")
+	for (const selector of ["tool-status-line", "tool-activity"]) {
+		const rule = cssNoComments.match(new RegExp(`\\.${selector}\\s*\\{([^}]*)\\}`))?.[1] ?? ""
+		assertEquals(Boolean(rule), true, `${selector} must have an explicit compact rule`)
+		for (const cardProperty of ["background:", "border:", "padding:", "box-shadow:"]) {
+			assertEquals(rule.includes(cardProperty), false, `${selector} must not render as a card`)
+		}
+	}
+	assertStringIncludes(js, "openImagePreview(assetId")
+	assertStringIncludes(js, "if (seen.has(part.assetId)) return false")
+	assertStringIncludes(js, "if (this.imagePreview.open) this.closeImagePreview()")
+	assertStringIncludes(js, "window.trapFocus(event, this.$refs.imagePreviewDialog)")
+	assertStringIncludes(js, "`/api/chat/assets/${encodeURIComponent(part.assetId)}`")
+	assertStringIncludes(js, 'data-preview-asset-id="${')
+	assertStringIncludes(js, '"data-preview-asset-id"')
+	assertStringIncludes(html, 'class="image-preview-backdrop"')
+	assertStringIncludes(html, 'x-ref="imagePreviewDialog"')
+	assertStringIncludes(html, "@keydown.arrow-left.window")
+	assertStringIncludes(html, "@keydown.arrow-right.window")
+	assertStringIncludes(css, ".asset-preview-trigger")
+	assertStringIncludes(css, ".image-preview-stage img")
 	assertStringIncludes(refresh, "@keyframes composer-send-ready")
 	assertStringIncludes(refresh, "@keyframes composer-asset-in")
 	assertStringIncludes(html, 'class="reference-strip"')
-	assertStringIncludes(html, "removeSelectedAsset(asset.id)")
+	assertStringIncludes(html, 'class="reference-strip-slot"')
+	assertStringIncludes(html, 'x-ref="referenceStripSlot"')
+	assertStringIncludes(html, 'x-ref="referenceStrip"')
+	assertStringIncludes(html, "removeSelectedAsset(asset.id, $el.closest('.asset-chip'))")
 	assertStringIncludes(html, 'class="composer-action-slot"')
 	assertStringIncludes(html, 'x-transition:enter="composer-action-enter"')
 	assertStringIncludes(html, 'x-transition:enter="ui-collapse-enter"')
 	assertStringIncludes(html, 'x-transition:enter="toast-motion-enter"')
+	assertStringIncludes(html, 'x-transition:enter="loading-overlay-enter"')
+	assertStringIncludes(html, 'x-transition:enter="reasoning-menu-enter"')
+	assertStringIncludes(html, 'x-transition:enter="editor-modal-enter"')
+	assertStringIncludes(html, 'class="composer-status-slot"')
+	assertStringIncludes(html, 'class="attach-icon-slot"')
+	assertStringIncludes(html, 'x-transition:enter="attach-icon-enter"')
 	assertStringIncludes(refresh, ".ui-collapse-enter")
 	assertStringIncludes(refresh, ".composer-action-enter-start")
 	assertStringIncludes(refresh, ".toast-motion-enter-start")
@@ -142,34 +234,49 @@ Deno.test("chat UI renders a compact durable ask-user interaction", async () => 
 	assertStringIncludes(js, "shouldAnimateSwap ? waitForConversationExit()")
 	assertStringIncludes(css, ".toggle-icon-enter-start")
 	assertStringIncludes(css, ".level-icon-enter-start")
+	assertStringIncludes(css, ".reasoning-menu-enter-start")
+	assertStringIncludes(css, ".status-text-enter-start")
+	assertStringIncludes(css, ".attach-icon-enter-start")
 	assertStringIncludes(css, ".editor-primary-label")
 	assertStringIncludes(css, ".cursor::after")
 	assertStringIncludes(css, "animation: cursorBreathe")
+	assertStringIncludes(js, "messageVisualState(msg)")
+	assertStringIncludes(css, ".message-content-outgoing")
+	assertStringIncludes(js, "animateListRemoval(element, mutate)")
+	assertStringIncludes(js, "containedReferenceStrip")
+	assertStringIncludes(js, "syncReferenceStripHeight()")
+	assertStringIncludes(js, "textRenderTimers")
+	assertStringIncludes(html, 'x-transition:enter="message-actions-enter"')
+	assertStringIncludes(css, ".msg-actions.message-actions-enter-start")
+	assertStringIncludes(html, 'x-ref="askDockSlot"')
+	assertStringIncludes(js, "resizeAskDock(mutate)")
+	assertStringIncludes(js, "askPresentationSlot()")
+	assertStringIncludes(js, "this.$refs.askDockSlot || null")
+	assertStringIncludes(css, ".ask-user-dock-slot.is-resizing")
+	assertStringIncludes(css, ".reference-strip-slot.is-open")
+	assertEquals(js.includes("ensureJumpButton()"), false)
+	assertEquals(js.includes("syncJumpButton()"), false)
 	const shortcutRule = refresh.match(/\.input-area \.composer-shortcuts\s*\{([^}]*)\}/)?.[1] ?? ""
 	assertStringIncludes(shortcutRule, "display: none !important")
-	// One timeline, one curve. The dock used to run a keyframe entrance while the
-	// height ran as a transition — two independent timelines, so the panel grew as an
-	// empty box and its contents arrived a beat later.
+	// The island owns both the open/close shape and opacity, so the question unfolds
+	// from the fixed composer rather than appearing as a card in the transcript.
 	assertStringIncludes(css, "--island-duration:")
 	assertStringIncludes(css, "--island-ease:")
 	assertEquals(css.includes("@keyframes ask-user-rise"), false)
-	// Height animates on the composer's grid row, not via max-height/clip-path on
-	// the dock: those force layout and paint per frame, and a max-height on the
-	// animated box makes a short question animate as though it were full height.
-	// The grid row is also what gives answering a question a transition at all —
-	// collapsing a full question into a one-line recap used to snap.
-	assertStringIncludes(css, "grid-template-rows: 0fr auto")
-	assertStringIncludes(css, "grid-template-rows: 1fr auto")
+	assertStringIncludes(css, "grid-template-rows: 0fr")
+	assertStringIncludes(css, "grid-template-rows: 1fr")
 	assertStringIncludes(html, 'class="ask-user-dock-slot"')
 	assertStringIncludes(css, ".composer-island > .ask-user-dock-slot")
 	assertEquals(css.includes("clip-path: inset(100% 0 0 round 24px)"), false)
-	// The scroll ceiling sits on the dock, never on the animated row. `overflow-y:
-	// auto` on that row makes it a scroll container, which gives it a definite block
-	// size — and a definite size is exactly what stops a `0fr → 1fr` row from
-	// interpolating, so the panel jumped to full height however the transition was
-	// declared. This was the actual reason the expansion never animated.
+	// The grid row only clips the reveal; scrolling stays on its inner dock.
 	const slotRule =
 		cssNoComments.match(/\n\.composer-island > \.ask-user-dock-slot \{([^}]*)\}/)?.[1] ?? ""
+	const openSlotRule = cssNoComments.match(
+		/\n\.composer-island\.is-asking > \.ask-user-dock-slot \{([^}]*)\}/,
+	)?.[1] ?? ""
+	assertStringIncludes(slotRule, "display: grid")
+	assertStringIncludes(slotRule, "grid-template-rows: 0fr")
+	assertStringIncludes(openSlotRule, "grid-template-rows: 1fr")
 	assertStringIncludes(slotRule, "overflow: clip")
 	assertEquals(/overflow-y:\s*auto/.test(slotRule), false)
 	assertEquals(slotRule.includes("max-height"), false)
@@ -184,20 +291,16 @@ Deno.test("chat UI renders a compact durable ask-user interaction", async () => 
 	assertStringIncludes(css, "@keyframes ask-user-recap-in")
 	assertStringIncludes(css, ".ask-user-dock .ask-user-option strong")
 	assertStringIncludes(css, "@media (prefers-reduced-motion: reduce)")
-	// `refresh.css` loads after `chat.css` at higher specificity, so it owns the
-	// composer's transition list. `grid-template-rows` must appear *there*: declared
-	// only in `chat.css` it was replaced wholesale by this shorthand, and the question
-	// panel's height snapped open instead of growing.
+	// The dock slot owns vertical motion, while refresh.css only animates the shell's
+	// width. Keeping the tracks separate prevents the input row stretching mid-flight.
 	const islandRule = refresh.match(/\n\.input-area \.composer-island \{([^}]*)\}/)?.[1] ?? ""
-	assertStringIncludes(islandRule, "grid-template-rows")
+	assertEquals(islandRule.includes("grid-template-rows"), false)
 	assertStringIncludes(islandRule, "width var(--island-duration")
 	// The textarea's height is written in pixels by autoResize on every keystroke, so
 	// it needs its own transition or each new line is an instant jump.
 	assertStringIncludes(refresh, "transition: height var(--island-duration")
 	assertStringIncludes(js, 'el.style.transition = "none"')
 	assertStringIncludes(js, "const measured = el.scrollHeight")
-	// Focus must not shrink the island back to its narrow width while a question is
-	// open, so the focus width rule stays scoped away from `.is-asking`.
 	assertStringIncludes(refresh, ".input-area .composer-island:not(.is-asking):focus-within")
 	assertStringIncludes(refresh, ".input-area .composer-island.is-asking:focus-within")
 	// The island must NOT clip its overflow. The reasoning-effort menu is absolutely
@@ -205,9 +308,8 @@ Deno.test("chat UI renders a compact durable ask-user interaction", async () => 
 	// entirely — the button toggled its state and nothing was ever painted. The dock's
 	// slot does the clipping the height animation actually needs.
 	const composerIslandRule = cssNoComments.match(/\n\.composer-island \{([^}]*)\}/)?.[1] ?? ""
-	assertStringIncludes(composerIslandRule, "grid-template-rows")
+	assertEquals(composerIslandRule.includes("grid-template-rows"), false)
 	assertEquals(/\boverflow[^;]*:\s*hidden/.test(composerIslandRule), false)
-	assertStringIncludes(slotRule, "border-radius: 24px 24px 0 0")
 	assertStringIncludes(css, ".reasoning-menu")
 	// A global `transition-duration: 0.01ms !important` for reduced motion flattened
 	// every transition on the page, including the island's expansion — which is why no
@@ -224,10 +326,9 @@ Deno.test("chat UI renders a compact durable ask-user interaction", async () => 
 	assertStringIncludes(reducedBlock, "transform: none")
 	assertStringIncludes(css, ".ask-user-dock .ask-user-card")
 	assertStringIncludes(js, "askResponse: { requestId: part.requestId, answers }")
-	assertStringIncludes(js, "askStoredAnswer(part, questionId)")
 	const inputAreaAt = html.indexOf('<div class="input-area">')
 	const islandAt = html.indexOf('class="composer-island"', inputAreaAt)
-	const dockAt = html.indexOf('class="ask-user-dock"', inputAreaAt)
+	const dockAt = html.indexOf('class="ask-user-dock"', islandAt)
 	const composerAt = html.indexOf('class="input-box"', inputAreaAt)
 	assertEquals(
 		inputAreaAt >= 0 && islandAt > inputAreaAt && dockAt > islandAt && composerAt > dockAt,
@@ -240,6 +341,11 @@ Deno.test("chat UI renders a compact durable ask-user interaction", async () => 
 	// `x-show` leaves the element in the DOM and the selector never matches.
 	assertStringIncludes(html, `<template x-if="(question.options || []).length">`)
 	assertStringIncludes(html, 'x-if="option.description"')
+	assertStringIncludes(html, 'class="ask-user-question" tabindex="-1"')
+	assertStringIncludes(
+		js,
+		'".ask-user-dock .ask-user-option, .ask-user-dock .ask-user-question"',
+	)
 	assertStringIncludes(css, ".ask-user-option:not(:has(small))")
 	// The question is a <fieldset>: clearing only its border left the UA's default
 	// min-inline-size and background, which drew a stray lighter rounded panel around
@@ -275,13 +381,25 @@ Deno.test("chat UI renders a compact durable ask-user interaction", async () => 
 	// typed it into the composer — rendering it as a user bubble showed the same
 	// answer twice, once in this trace and again as prose the user appears to have
 	// written.
-	assertStringIncludes(html, 'x-show="!isAskResponseMessage(msg)"')
+	assertStringIncludes(
+		html,
+		'x-show="!isAskResponseMessage(msg) && !isAskContinuationMessage(msg, i)"',
+	)
 	assertStringIncludes(js, "isAskResponseMessage(message)")
 	assertStringIncludes(js, "message?.metadata?.askUserResponse")
 
-	// The answered trace is one quiet inline line, not a second card competing with
-	// the conversation: the reply itself is already visible in the next turn.
-	assertStringIncludes(html, 'class="ask-user-answered"')
+	// The answered trace and the continuation render in the original assistant row,
+	// so the protocol's second assistant record never becomes a second Agent bubble.
+	assertEquals(html.includes('class="ask-user-answered"'), false)
+	assertEquals(html.includes("presentationMessage(msg, i).content || []).filter"), false)
+	assertStringIncludes(js, 'part.type === "ask_user" && part.status === "answered"')
+	assertStringIncludes(js, "renderAnsweredAskUser(part)")
+	assertStringIncludes(js, 'class="ask-user-answered"')
+	// A regenerated answer has a new id but the same parent. It replaces the
+	// sibling on the active path instead of rendering as another chat bubble.
+	assertStringIncludes(js, "mergeActivePathMessage(this.currentConv.messages, msg)")
+	assertStringIncludes(js, "messages.splice(siblingIndex, Infinity, incoming)")
+	assertStringIncludes(js, "message?.parentId === incoming.parentId")
 	assertStringIncludes(css, ".ask-user-answered-item")
 	assertEquals(css.includes(".ask-user-card.is-answered"), false)
 	assertEquals(css.includes(".ask-user-summary-row"), false)

@@ -383,16 +383,23 @@ Deno.test("entities in titles and snippets decode", () => {
 	assertEquals(results[1].snippet, "Runtime docs — permissions, KV and more.")
 })
 
-Deno.test("a bing tracking redirector row is skipped", () => {
+Deno.test("a bing tracking redirector is unwrapped to the destination in u", () => {
+	// aHR0cHM6Ly94LmNvbQ == https://x.com ; a1 prefix is how Bing sometimes tags it.
 	const html = `<ol>
 		<li class="b_algo"><h2><a href="https://www.bing.com/ck/a?!&&p=abc&u=aHR0cHM6Ly94LmNvbQ">
-			Redirected result</a></h2><p>Snippet.</p></li>
-		<li class="b_algo"><h2><a href="/ck/a?relative=1">Relative redirector</a></h2><p>S.</p></li>
+			Redirected result</a></h2><div class="b_caption"><p>Snippet.</p></div></li>
+		<li class="b_algo"><h2><a href="/ck/a?!&&u=a1aHR0cHM6Ly95LmV4YW1wbGUuY29tL3BhZ2U">
+			Prefixed target</a></h2><div class="b_caption"><p>Also kept.</p></div></li>
+		<li class="b_algo"><h2><a href="/ck/a?relative=1">No u param</a></h2>
+			<div class="b_caption"><p>Dropped.</p></div></li>
 		${bingResult("https://real.example.com/page", "Real result", "Kept.")}
 	</ol>`
 	const results = parseBingResults(html, 5)
-	assertEquals(results.length, 1)
-	assertEquals(results[0].url, "https://real.example.com/page")
+	assertEquals(results.map((row) => row.url), [
+		"https://x.com/",
+		"https://y.example.com/page",
+		"https://real.example.com/page",
+	])
 })
 
 Deno.test("attribute order, quoting and extra classes are tolerated", () => {
@@ -527,16 +534,60 @@ Deno.test("a transport failure is classified as network without leaking the key"
 
 Deno.test("the bing request carries browser headers and the query", async () => {
 	let seen: Headers | undefined
+	let requested = ""
 	const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
+		requested = String(input)
 		seen = new Headers(init?.headers)
-		assertEquals(init?.redirect, "error")
-		assertStringIncludes(String(input), "q=deno%20kv&count=3")
+		assertEquals(init?.redirect, "manual")
+		assertStringIncludes(requested, "q=deno%20kv&count=3")
+		assertStringIncludes(requested, "mkt=zh-CN")
+		assertStringIncludes(requested, "setlang=zh-Hans")
 		return bingPage(TWO_RESULT_PAGE)
 	}) as typeof fetch
 	const out = await searchBing("deno kv", { fetch: fetchImpl, maxResults: 3 })
 	assertEquals(out.provider, "bing")
 	assert(seen?.get("user-agent")?.includes("Mozilla/5.0"), "a browser user-agent is required")
-	assert(seen?.get("accept-language")?.includes("en"), "an accept-language is required")
+	assert(
+		seen?.get("accept-language")?.includes("zh-CN"),
+		"accept-language must prefer zh-CN",
+	)
+})
+
+Deno.test("bing follows a geographic redirect within its own service", async () => {
+	const urls: string[] = []
+	const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
+		const url = String(input)
+		urls.push(url)
+		assertEquals(init?.redirect, "manual")
+		if (urls.length === 1) {
+			return new Response(null, {
+				status: 302,
+				headers: { location: "https://cn.bing.com/search?q=deno&count=5" },
+			})
+		}
+		return bingPage(TWO_RESULT_PAGE)
+	}) as typeof fetch
+
+	const out = await searchBing("deno", { fetch: fetchImpl })
+	assertEquals(out.provider, "bing")
+	assertEquals(urls.length, 2)
+	assertEquals(new URL(urls[1]).hostname, "cn.bing.com")
+})
+
+Deno.test("bing refuses a redirect away from its search service", async () => {
+	let requests = 0
+	const fetchImpl = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+		requests++
+		assertEquals(init?.redirect, "manual")
+		return new Response(null, {
+			status: 302,
+			headers: { location: "https://evil.example/search?q=deno" },
+		})
+	}) as typeof fetch
+
+	const err = await rejectsSearchError(() => searchBing("deno", { fetch: fetchImpl }))
+	assertEquals(err.kind, "server_error")
+	assertEquals(requests, 1)
 })
 
 Deno.test("the bing endpoint seam is honoured", async () => {

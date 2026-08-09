@@ -142,20 +142,11 @@ function channelDataRequiresApiKey(data) {
 }
 function flattenSettings(s) {
 	if (!s) return {}
-	return {
+	const flattened = {
 		...s,
 		proxyApiKey: s.proxyApiKey ?? "",
 		imageGenerationModel: s.imageGenerationModel ?? "",
 		imageGenerationEnabled: s.imageGenerationEnabled !== false,
-		// Search is the only tri-state tool setting on the server. Its effective
-		// value may come from TAVILY_API_KEY while the persisted switch is absent.
-		webSearchEnabled: typeof s.webSearchEnabled === "boolean"
-			? s.webSearchEnabled
-			: s.webSearchEffective === true,
-		webSearchAutomatic: typeof s.webSearchAutomatic === "boolean"
-			? s.webSearchAutomatic
-			: s.webSearchEnabled === undefined,
-		fetchUrlEnabled: s.fetchUrlEnabled !== false,
 		memoryEnabled: s.memoryEnabled === true,
 		smtpHost: s.email?.host ? `${s.email.host}:${s.email.port ?? 587}` : "",
 		smtpUser: s.email?.user ?? "",
@@ -165,6 +156,18 @@ function flattenSettings(s) {
 		logMaxMb: s.logMaxMb ?? 10,
 		proxyRateLimit: s.rateLimitPerMin ?? 120,
 	}
+	// Search is selected per message in Web Chat. Do not leak legacy server
+	// settings back into a form that no longer owns those controls.
+	delete flattened.webSearchEnabled
+	delete flattened.webSearchEffective
+	delete flattened.webSearchAutomatic
+	delete flattened.fetchUrlEnabled
+	// The seed cookie is set through its own action, and the server sends a mask
+	// rather than the value. Keeping it on the form would make an ordinary save
+	// post the mask back as though it were the cookie.
+	delete flattened.searchCookie
+	delete flattened.searchCookieConfigured
+	return flattened
 }
 function buildSettingsBody(settings) {
 	const hp = (settings.smtpHost ?? "").trim().split(":"),
@@ -176,7 +179,6 @@ function buildSettingsBody(settings) {
 	const body = {
 		imageGenerationModel: String(settings.imageGenerationModel ?? "").trim(),
 		imageGenerationEnabled: settings.imageGenerationEnabled !== false,
-		fetchUrlEnabled: settings.fetchUrlEnabled !== false,
 		memoryEnabled: settings.memoryEnabled === true,
 		email: host && settings.smtpUser
 			? {
@@ -194,12 +196,6 @@ function buildSettingsBody(settings) {
 		checkinHour: cronMatch ? Number(cronMatch[1]) : 8,
 		rateLimitPerMin: Number(settings.proxyRateLimit),
 		logMaxMb: Number(settings.logMaxMb),
-	}
-	// Preserve the backend's automatic search policy until the operator actually
-	// changes this control. JSON omission is meaningful here: with a Tavily key,
-	// an unset value enables search; without one, it remains disabled.
-	if (!settings.webSearchAutomatic && typeof settings.webSearchEnabled === "boolean") {
-		body.webSearchEnabled = settings.webSearchEnabled
 	}
 	return body
 }
@@ -371,6 +367,12 @@ function app() {
 		proxyKeyRegenerating: false,
 		proxyKeyRevealing: false,
 		proxyKeyWasRegenerated: false,
+		/** Whether a scraped-search cookie is stored. The value itself never arrives. */
+		searchCookieConfigured: false,
+		searchCookieSaving: false,
+		/** Open state and draft for the seed-cookie dialog. */
+		searchCookieDialogOpen: false,
+		searchCookieDraft: "",
 		// Seconds left before the revealed key is re-masked; drives the
 		// countdown in the reveal panel so the promise the panel makes is
 		// visible rather than a surprise.
@@ -775,7 +777,20 @@ function app() {
 
 		async loadSettings() {
 			const _sd = await api("/settings")
-			this.settings = flattenSettings(_sd.settings ?? _sd)
+			this.applySettings(_sd.settings ?? _sd)
+		},
+
+		/**
+		 * Adopt a settings payload from any of the endpoints that return one.
+		 *
+		 * Two things have to happen together, which is why this exists rather than
+		 * three copies of `flattenSettings`: the form is rebuilt, and the flags the
+		 * server derives — currently only whether a search cookie is stored — are read
+		 * off the raw payload before `flattenSettings` strips them.
+		 */
+		applySettings(raw) {
+			this.searchCookieConfigured = raw?.searchCookieConfigured === true
+			this.settings = flattenSettings(raw ?? this.settings)
 		},
 
 		async loadMemory() {
@@ -1697,7 +1712,7 @@ function app() {
 					return
 				}
 				const resp = await api("/settings", { method: "PUT", body })
-				this.settings = flattenSettings(resp.settings ?? resp)
+				this.applySettings(resp.settings ?? resp)
 				this.saveMsg = "已保存，新配置立即生效"
 				setTimeout(() => this.saveMsg = "", 2000)
 				this.showToast("设置已保存并立即生效", "ok")
@@ -1807,12 +1822,60 @@ function app() {
 				// A regenerated key is re-masked on the same schedule; it stays
 				// retrievable through 显示, so hiding it loses nothing.
 				this.armProxyKeyHide()
-				this.settings = flattenSettings(resp.settings ?? this.settings)
+				this.applySettings(resp.settings ?? this.settings)
 				this.showToast("代理 Key 已重新生成，请立即复制并更新客户端配置", "ok")
 			} catch (e) {
 				this.reportError(e, "重新生成代理 Key")
 			} finally {
 				this.proxyKeyRegenerating = false
+			}
+		},
+
+		openSearchCookieDialog() {
+			// Always opens empty. The stored value is never sent to the browser, so
+			// there is nothing to prefill, and an empty box correctly says that saving
+			// replaces whatever is there rather than editing it.
+			this.searchCookieDraft = ""
+			this.searchCookieDialogOpen = true
+		},
+
+		closeSearchCookieDialog() {
+			this.searchCookieDialogOpen = false
+			this.searchCookieDraft = ""
+		},
+
+		async saveSearchCookie() {
+			if (this.searchCookieSaving) return
+			const cookie = (this.searchCookieDraft ?? "").trim()
+			if (!cookie) {
+				this.showToast("请先粘贴 Cookie", "warn")
+				return
+			}
+			this.searchCookieSaving = true
+			try {
+				const resp = await api("/settings/search-cookie", { method: "POST", body: { cookie } })
+				this.applySettings(resp.settings ?? this.settings)
+				this.closeSearchCookieDialog()
+				this.showToast("已保存搜索 Cookie，立即生效", "ok")
+			} catch (e) {
+				this.reportError(e, "保存搜索 Cookie")
+			} finally {
+				this.searchCookieSaving = false
+			}
+		},
+
+		async clearSearchCookie() {
+			if (this.searchCookieSaving) return
+			if (!confirm("清除后，抓取兜底搜索将回到无 Cookie 状态。确定继续吗？")) return
+			this.searchCookieSaving = true
+			try {
+				const resp = await api("/settings/search-cookie", { method: "DELETE" })
+				this.applySettings(resp.settings ?? this.settings)
+				this.showToast("已清除搜索 Cookie", "ok")
+			} catch (e) {
+				this.reportError(e, "清除搜索 Cookie")
+			} finally {
+				this.searchCookieSaving = false
 			}
 		},
 

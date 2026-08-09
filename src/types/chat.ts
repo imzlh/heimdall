@@ -44,6 +44,8 @@ export interface ChatAssetPart {
 export interface ChatErrorPart {
 	type: "error"
 	message: string
+	/** Machine-readable recovery class; absent on legacy and non-retryable errors. */
+	code?: "rate_limit"
 }
 
 /** Durable inline state for a server-owned image tool call. */
@@ -215,6 +217,8 @@ export type ChatWsClientEvent =
 		model: string
 		systemPrompt?: string
 		reasoningEffort?: "low" | "medium" | "high"
+		/** Offer and require web search for this one run only. */
+		webSearch?: boolean
 		text?: string
 		assetIds?: string[]
 		mode?: "text" | "image"
@@ -234,6 +238,17 @@ export type ChatWsClientEvent =
 		 * `messageId` and streamed into, leaving the previous answer in place.
 		 */
 		type: "regenerate"
+		conversationId: string
+		messageId: string
+		model: string
+		systemPrompt?: string
+		reasoningEffort?: "low" | "medium" | "high"
+		/** Offer and require web search for this regenerated answer only. */
+		webSearch?: boolean
+	}
+	| {
+		/** Resume an assistant reply that was interrupted by a rate limit. */
+		type: "continue"
 		conversationId: string
 		messageId: string
 		model: string

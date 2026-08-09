@@ -24,6 +24,32 @@
  * fragments of page chrome that it will summarise as though they were findings.
  * Honest silence is recoverable; confabulation reaches the reader.
  *
+ * ## Scraped result QUALITY is not a parser problem
+ *
+ * Read this before investigating a report that scraped search returns irrelevant
+ * results. Measured against `cn.bing.com`, that host honours roughly the FIRST
+ * term of a query and discards the rest. The discriminator is word order: `make
+ * coffee` returns pages about the `make` build tool, while `coffee make` returns
+ * pages about coffee. Likewise `手冲咖啡 做法` returns dictionary entries for the
+ * character `手`, and `deno kv unstable api` returns the Deno home page.
+ *
+ * These were ruled out by measurement, so re-testing them is wasted effort:
+ *
+ * - **Not this parser.** Bing's own `format=rss` feed, which involves no HTML
+ *   parsing whatsoever, returns the same wrong rows for the same queries.
+ * - **Not the HTTP client or its TLS fingerprint.** `curl` — a separate stack —
+ *   returns byte-identical degraded results to Deno's `fetch`.
+ * - **Not the URL shape.** `form=QBRE`, `form=QBLH`, `qs=ds`, `go=<submit>`,
+ *   `cc`, `mkt`, `setlang`, `ensearch` and combinations of them change nothing.
+ * - **Not cookies.** Dropping every cookie, sending a full set copied from a real
+ *   logged-in browser, and sending a forged set all behave the same.
+ *
+ * What cookies do buy is a floor, which is why {@linkcode SearchDeps.searchCookie}
+ * and `cookie-jar.ts` exist: a cookie-less request is occasionally answered by a
+ * page that ignores the query entirely, and carrying cookies removes that. The
+ * remaining term-dropping is a property of what that host serves this deployment,
+ * and the fix for it is a configured API backend rather than a better scraper.
+ *
  * Every string this module returns is untrusted third-party content. Titles,
  * snippets and Tavily's `answer` are written by whoever controls the pages that
  * were indexed, and they routinely contain text addressed at a model rather than
@@ -53,6 +79,7 @@ import {
 } from "../../util/http.ts"
 import { isPubliclyRoutableHostname } from "../../util/host-gate.ts"
 import { boundText, log, redactValues } from "../../util/log.ts"
+import { cookieHeader, mergeSetCookie } from "./cookie-jar.ts"
 import type { DeepLink, NewsResult } from "./bing-serp.ts"
 import { parseSerp } from "./bing-serp.ts"
 import { decodeTextResponse, extractPlainText } from "./html-text.ts"
@@ -73,6 +100,24 @@ const TAVILY_SEARCH_URL = "https://api.tavily.com/search"
  * the en-US ranking the Accept-Language header alone does not always buy.
  */
 const BING_SEARCH_URL = "https://www.bing.com/search?mkt=zh-CN&setlang=zh-Hans"
+
+/**
+ * How recent a result must be, when a caller asks for recency at all.
+ *
+ * Bing ranks by relevance and its index reaches back years, so a query about
+ * what is happening now is answered with whatever matched the words best — a
+ * search for today's trending news returned a single page about an award, which
+ * reads to a reader as the search being broken rather than as the query being
+ * ambiguous about time. `filters=ex1:"ez5"` is the parameter the date filter in
+ * the UI sets for "past month"; the narrower windows exist too, but a month is
+ * the one that still returns a full page of rows for a niche query while cutting
+ * the years-old matches that cause the drift.
+ *
+ * Opt-in per call rather than always on: pinning every search to a month would
+ * hide the documentation, reference and background pages that are the right
+ * answer to most questions, and those have no date at all.
+ */
+const BING_RECENT_FILTER = 'filters=ex1:"ez5"'
 
 /**
  * Per-request timeout.
@@ -270,6 +315,28 @@ export interface SearchDeps {
 	tavilyApiKey?: string
 	/** Test seam: override the Bing endpoint so a test can serve locally. */
 	bingEndpoint?: string
+	/**
+	 * Restrict results to the recent past.
+	 *
+	 * For questions about what is happening now, where a relevance-ranked index
+	 * reaching back years is the wrong corpus. Both backends honour it in their own
+	 * way; neither is asked to when it is absent, because most questions are better
+	 * answered by an undated reference page than by whatever was published lately.
+	 */
+	recentOnly?: boolean
+	/**
+	 * Operator-supplied starting cookie for the scraped backend.
+	 *
+	 * Raises the floor rather than the ceiling. A cookie-less request to the search
+	 * host is occasionally answered by a page that ignores the query outright — a
+	 * coffee query came back as an airline home page — and carrying cookies removes
+	 * that. It does not improve ranking: the host's habit of honouring only the
+	 * first query term is identical with no cookie, with a real browser's cookies,
+	 * and with forged ones. See `cookie-jar.ts` for the measurements.
+	 *
+	 * Unused by the API backend, which authenticates with a key.
+	 */
+	searchCookie?: string
 }
 
 /**
@@ -672,6 +739,9 @@ export async function searchTavily(
 		max_results: wanted,
 		search_depth: "basic",
 		include_answer: true,
+		// Tavily's own recency window, in days. Sent only when the caller asked for
+		// recent results; its default corpus is the whole index, exactly as Bing's is.
+		...(deps.recentOnly ? { days: 30, topic: "news" } : {}),
 	})
 	let res: Response
 	try {
@@ -760,15 +830,31 @@ function isSameSearchService(from: string, to: string): boolean {
  * backend unusable from most of the world while looking indistinguishable from
  * being blocked. Each hop is re-checked against the service it started at, and
  * the budget is small.
+ *
+ * Cookies are sent on every hop and absorbed from every hop. Absorbing on the
+ * redirect matters more than on the final response: the search host mints its
+ * identity cookies on the first request, which is the 302, so a jar filled only
+ * from the last response would stay empty exactly when it is needed.
  */
 async function fetchSearchPage(url: string, deps: SearchDeps): Promise<Response> {
 	let current = url
 	for (let hop = 0;; hop++) {
+		const cookie = cookieHeader(deps.searchCookie)
 		const res = await request(
 			current,
-			{ headers: { ...BING_BROWSER_HEADERS }, signal: deps.signal, redirect: "manual" },
+			{
+				headers: {
+					...BING_BROWSER_HEADERS,
+					// Omitted entirely rather than sent empty: an empty `Cookie` header is
+					// not the same request as one with no cookie at all.
+					...(cookie ? { cookie } : {}),
+				},
+				signal: deps.signal,
+				redirect: "manual",
+			},
 			deps,
 		)
+		mergeSetCookie(res.headers)
 		if (!REDIRECT_STATUSES.has(res.status)) return res
 		await drain(res)
 		const location = res.headers.get("location")
@@ -799,7 +885,10 @@ export async function searchBing(query: string, deps: SearchDeps = {}): Promise<
 	throwIfAborted(deps.signal)
 	const endpoint = deps.bingEndpoint ?? BING_SEARCH_URL
 	const separator = endpoint.includes("?") ? "&" : "?"
-	const url = `${endpoint}${separator}q=${encodeURIComponent(text)}&count=${wanted}`
+	// `filters` is appended rather than merged into the endpoint constant so the
+	// test seam keeps working and an unfiltered search stays the default shape.
+	const recent = deps.recentOnly ? `&${BING_RECENT_FILTER}` : ""
+	const url = `${endpoint}${separator}q=${encodeURIComponent(text)}&count=${wanted}${recent}`
 
 	let res: Response
 	try {

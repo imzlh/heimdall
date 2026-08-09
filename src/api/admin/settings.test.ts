@@ -493,3 +493,113 @@ Deno.test({
 		}
 	},
 })
+
+Deno.test({
+	name: "the search cookie is stored, masked on read, and cleared only on purpose",
+	permissions: { env: true, read: true, write: true },
+	fn: async () => {
+		const kv = await Deno.openKv(":memory:")
+		setKvForTesting(kv)
+		try {
+			const app = createSettingsApp()
+
+			// Nothing configured: the console needs to distinguish this from a mask.
+			const before = await (await app.request("/")).json()
+			assertEquals(before.settings.searchCookieConfigured, false)
+			assertEquals(before.settings.searchCookie, undefined)
+
+			const saved = await app.request("/search-cookie", {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ cookie: "  MUID=abc; SRCHD=AF=QBRE  " }),
+			})
+			assertEquals(saved.status, 200)
+			const savedBody = await saved.json()
+			// The cookie is a session credential: the write response must not echo it,
+			// and neither must a later read.
+			assertNotEquals(savedBody.settings.searchCookie, "MUID=abc; SRCHD=AF=QBRE")
+			assertEquals(savedBody.settings.searchCookieConfigured, true)
+			assertEquals((await getSettings()).searchCookie, "MUID=abc; SRCHD=AF=QBRE")
+
+			const read = await (await app.request("/")).json()
+			assertEquals(read.settings.searchCookieConfigured, true)
+			assertNotEquals(read.settings.searchCookie, "MUID=abc; SRCHD=AF=QBRE")
+			assert(
+				!JSON.stringify(read).includes("SRCHD=AF=QBRE"),
+				"the stored cookie must never appear in a settings read",
+			)
+
+			// The console resends every field it owns on each save. A masked value
+			// arriving back means "unchanged", never "clear it".
+			const mask = read.settings.searchCookie
+			assert(typeof mask === "string" && mask.length > 0)
+			const resaved = await app.request("/", {
+				method: "PUT",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ searchCookie: mask, logMaxMb: 42 }),
+			})
+			assertEquals(resaved.status, 200)
+			assertEquals((await getSettings()).searchCookie, "MUID=abc; SRCHD=AF=QBRE")
+			assertEquals((await getSettings()).logMaxMb, 42)
+
+			// An empty string on the ordinary save path is also "unchanged": an older
+			// console build that sends "" for an untouched field must not wipe it.
+			await app.request("/", {
+				method: "PUT",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ searchCookie: "   " }),
+			})
+			assertEquals((await getSettings()).searchCookie, "MUID=abc; SRCHD=AF=QBRE")
+
+			// Clearing is a deliberate act with its own route.
+			const cleared = await app.request("/search-cookie", { method: "DELETE" })
+			assertEquals(cleared.status, 200)
+			assertEquals((await cleared.json()).settings.searchCookieConfigured, false)
+			assertEquals((await getSettings()).searchCookie, "")
+			// Idempotent: clearing an unset value is a success, not a 404.
+			assertEquals((await app.request("/search-cookie", { method: "DELETE" })).status, 200)
+		} finally {
+			closeKv()
+		}
+	},
+})
+
+Deno.test({
+	name: "the search cookie route rejects a missing, empty or oversized value",
+	permissions: { env: true, read: true, write: true },
+	fn: async () => {
+		const kv = await Deno.openKv(":memory:")
+		setKvForTesting(kv)
+		try {
+			const app = createSettingsApp()
+			const post = (body: unknown) =>
+				app.request("/search-cookie", {
+					method: "POST",
+					headers: { "content-type": "application/json" },
+					body: JSON.stringify(body),
+				})
+
+			assertEquals((await post({})).status, 400)
+			assertEquals((await post({ cookie: 123 })).status, 400)
+			// Empty is refused rather than treated as a clear, so "set" and "unset"
+			// stay two different requests.
+			const empty = await post({ cookie: "   " })
+			assertEquals(empty.status, 400)
+			assert((await empty.json()).error.message.includes("DELETE"))
+			assertEquals((await post({ cookie: "A=".padEnd(9_000, "x") })).status, 400)
+			// The PUT path enforces the same ceiling, so neither route can be used to
+			// grow the single settings record past what the store accepts.
+			const viaPut = await app.request("/", {
+				method: "PUT",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ searchCookie: "A=".padEnd(9_000, "x") }),
+			})
+			assertEquals(viaPut.status, 400)
+
+			// None of the refusals wrote anything.
+			assertEquals((await getSettings()).searchCookie, undefined)
+		} finally {
+			closeKv()
+		}
+	},
+})

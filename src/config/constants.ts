@@ -90,6 +90,18 @@ export const MAX_TOTAL_ATTEMPTS = 20
  * delay in `Retry-After` for the caller to schedule.
  */
 export const MAX_RATE_LIMIT_WAIT_MS = 10_000
+/**
+ * How long to wait out a 429 that named no delay.
+ *
+ * `Retry-After` is optional and plenty of relays omit it, so requiring one meant
+ * the wait almost never happened: the common shape is a bare 429 on a
+ * single-channel pool, which returned instantly and read as the gateway refusing
+ * to try. Guessing a delay is better than that — a short pause costs the client
+ * a second and usually clears a per-minute bucket — but it stays well under
+ * `MAX_RATE_LIMIT_WAIT_MS`, because a guess deserves less patience than an
+ * instruction.
+ */
+export const DEFAULT_RATE_LIMIT_WAIT_MS = 2_000
 
 // ---------------------------------------------------------------------------
 // Timeouts
@@ -133,6 +145,20 @@ export const MAX_CHAT_ASSET_BYTES = 25 * 1024 * 1024
  * screenshot at native resolution while keeping repeated edit requests bounded.
  */
 export const MAX_IMAGE_EDIT_SOURCE_BYTES = 6 * 1024 * 1024
+/**
+ * Images one `generate_image` call may request.
+ *
+ * Two, not the whole per-run allowance. A call asking for several variants is a
+ * real request — "给我几个方案" — but the images are billed per picture, so a
+ * single call permitted to spend the entire run budget makes one misread argument
+ * as expensive as four deliberate ones. Two variants is the common case; a model
+ * that genuinely wants four sends a second call, which it can already do in the
+ * same round.
+ *
+ * The per-run total stays where it was: this bounds one call, not the reply. The
+ * run cap still applies on top, so a call is clamped to whatever remains.
+ */
+export const MAX_IMAGES_PER_IMAGE_CALL = 2
 /** Maximum attachments accepted in one chat turn. */
 export const MAX_CHAT_ASSETS_PER_MESSAGE = 8
 /** Maximum combined attachment bytes accepted in one chat turn. */
@@ -224,6 +250,34 @@ export const MAX_CHAT_JSON_REQUEST_BYTES = 256 * 1024
 export const MAX_CHAT_WS_MESSAGE_CHARS = 256 * 1024
 
 /**
+ * Ceiling on one assembled chat-completion body sent to an upstream.
+ *
+ * A backstop, not the thing that shapes a request: the context-window budget is
+ * what decides how much history a model is given, and it is measured in tokens
+ * against that model's own limit. This bound exists because token accounting
+ * cannot see the one payload that is not text — an inlined image is base64 in
+ * the JSON body, so four history images plus four generated sources can carry
+ * hundreds of megabytes past a budget that counted them as a short marker.
+ *
+ * Providers enforce a transport limit well below their context window and answer
+ * with an opaque 413 (`Request size limit exceeded` from one observed upstream),
+ * which the reader sees as a failed reply.
+ *
+ * 10 MiB is the one value that satisfies both constraints on it. The observed 413
+ * carried two ~4 MB photographs, which inline to 10.5 MiB of base64; a single one
+ * of them is 5.3 MiB and was accepted. And a maximal editable upload —
+ * `MAX_IMAGE_EDIT_SOURCE_BYTES`, 6 MiB — inlines to exactly 8.0 MiB, which must
+ * still fit, because such an image is viewable even when it is too large to edit
+ * and a ceiling below that would hide it from the model entirely. So: above 8.0 to
+ * keep one full-size picture, below 10.5 to catch the body that was refused.
+ *
+ * Reaching it therefore means more than one large image is present, which is what
+ * makes shedding images the right response rather than dropping the conversation
+ * the reader asked about. No plausible text transcript comes close to this size.
+ */
+export const MAX_UPSTREAM_CHAT_BODY_BYTES = 10 * 1024 * 1024
+
+/**
  * `ask_user` question and answer bounds.
  *
  * Shared rather than local to the orchestrator because three layers enforce
@@ -267,15 +321,36 @@ export const MAX_WEB_SEARCH_RESULTS = 5
 export const MAX_FETCH_URL_CHARS = 2_048
 
 /**
- * Searches one reply may issue.
+ * Searches allowed in ONE ROUND, when the backend charges per query.
  *
- * A search is billed by whoever answers it, and the tool-round cap alone permits
- * four per round across three rounds — twelve paid lookups for one message, on a
- * question the reader expected to cost one or two. Three is enough for a model to
- * check a claim, follow it up, and confirm a detail, and it bounds the bill
- * whatever the model decides to do with the rounds it has.
+ * Deliberately one. A paid search is a real bill and a round can request several
+ * calls at once, so this is the tightest useful limit: the model may search
+ * again, but only after seeing what the last one returned, which is also how a
+ * query gets refined rather than shotgunned.
+ *
+ * Per round rather than per reply, because a per-reply total is what produced the
+ * reported failure: the tool vanished mid-plan and the run ended with no answer.
+ * A round budget refills, so the ceiling on a reply is the round cap and the run
+ * deadline instead of a number the model cannot see coming.
  */
-export const MAX_WEB_SEARCHES_PER_RUN = 3
+export const MAX_PAID_SEARCHES_PER_ROUND = 1
+
+/**
+ * Searches allowed in one round when the backend is the scraped fallback.
+ *
+ * Nothing is billed here — no key is configured, so the request is an ordinary
+ * HTTP GET of a public results page. The old shared limit of three per REPLY was
+ * written for the paid API ("a search is billed by whoever answers it") and
+ * applied to this backend by accident, which cut off a model checking its
+ * results at the third query on a deployment where searching costs nothing.
+ *
+ * Three per round, with no per-reply total. What still bounds a reply is the
+ * round cap and the run deadline. The remaining risk is not money but Bing's own
+ * tolerance: a reply firing dozens of requests invites the bot challenge that
+ * makes search stop working altogether, so the per-round shape keeps bursts
+ * small while letting a long investigation continue.
+ */
+export const MAX_SCRAPED_SEARCHES_PER_ROUND = 3
 
 /**
  * Pages one reply may read.

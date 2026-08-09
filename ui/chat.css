@@ -119,6 +119,81 @@ body {
 	animation: spin 0.8s linear infinite;
 }
 
+.runtime-fallback {
+	position: fixed;
+	inset: 0;
+	z-index: 1200;
+	display: none;
+	padding: 32px;
+	place-content: center;
+	justify-items: center;
+	gap: 12px;
+	background: var(--bg);
+	color: var(--text);
+	text-align: center;
+}
+
+.chat-runtime-failed .runtime-fallback,
+.runtime-fallback-noscript {
+	display: grid;
+}
+
+.chat-runtime-failed .loading-overlay {
+	display: none !important;
+}
+
+.runtime-fallback-mark {
+	display: grid;
+	width: 48px;
+	height: 48px;
+	place-items: center;
+	border-radius: 15px;
+	background: var(--error-bg);
+	color: var(--error-text);
+	font-size: 24px;
+	font-weight: 750;
+}
+
+.runtime-fallback h1 {
+	font-size: clamp(22px, 4vw, 30px);
+	line-height: 1.2;
+	letter-spacing: -0.025em;
+}
+
+.runtime-fallback p {
+	max-width: 46ch;
+	color: var(--text-secondary);
+	font-size: 14px;
+}
+
+.runtime-fallback-actions {
+	display: flex;
+	flex-wrap: wrap;
+	justify-content: center;
+	gap: 8px;
+	margin-top: 8px;
+}
+
+.runtime-fallback-actions a {
+	display: inline-flex;
+	min-height: 42px;
+	padding: 0 16px;
+	align-items: center;
+	justify-content: center;
+	border: 1px solid var(--border);
+	border-radius: 12px;
+	background: var(--surface);
+	color: var(--text);
+	font-weight: 650;
+	text-decoration: none;
+}
+
+.runtime-fallback-actions .runtime-fallback-primary {
+	border-color: var(--accent);
+	background: var(--accent);
+	color: #ffffff;
+}
+
 @keyframes spin {
 	to {
 		transform: rotate(360deg);
@@ -413,6 +488,10 @@ body[x-data="chat()"] .sidebar.collapsed {
 	color: var(--text);
 }
 
+.sidebar-scrim {
+	display: none;
+}
+
 .model-select {
 	flex: 1 1 auto;
 	min-width: 0;
@@ -445,10 +524,11 @@ body[x-data="chat()"] .sidebar.collapsed {
 	box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.18);
 }
 
-.sys-toggle {
+.settings-toggle {
 	display: flex;
 	align-items: center;
-	gap: 6px;
+	justify-content: center;
+	gap: 7px;
 	min-height: 42px;
 	padding: 0 16px;
 	background: var(--surface-2);
@@ -458,14 +538,19 @@ body[x-data="chat()"] .sidebar.collapsed {
 	font-size: 13.5px;
 	font-weight: 600;
 	cursor: pointer;
-	transition: all 0.2s ease;
+	white-space: nowrap;
+	transition: background 0.2s ease, color 0.2s ease, transform 0.2s ease;
 	box-shadow: 0 2px 8px rgba(0, 0, 0, 0.04);
 }
 
-.sys-toggle:hover,
-.sys-toggle.active {
+.settings-toggle:hover,
+.settings-toggle.active {
 	background: var(--border);
 	color: var(--text);
+}
+
+.settings-toggle:active {
+	transform: translateY(1px);
 }
 
 .top-actions {
@@ -476,38 +561,131 @@ body[x-data="chat()"] .sidebar.collapsed {
 	min-width: 0;
 }
 
-.save-btn {
+.settings-popover-control {
+	position: relative;
+	flex: 0 0 auto;
+}
+
+/* ── Conversation Settings ────────────────────────────────────────────────── */
+
+.settings-status {
+	display: inline-flex;
+	min-width: 82px;
+	align-items: center;
+	justify-content: flex-end;
+	gap: 7px;
+	color: var(--text-muted);
+	font-size: 12px;
+	font-weight: 600;
+	font-variant-numeric: tabular-nums;
+}
+
+.settings-status-dot {
+	width: 7px;
+	height: 7px;
+	border-radius: 50%;
+	background: currentColor;
+}
+
+.settings-status.is-saving {
+	color: var(--accent);
+}
+
+.settings-status.is-saving .settings-status-dot {
+	animation: settingsStatusPulse 1s ease-in-out infinite;
+}
+
+.settings-status.is-saved {
+	color: var(--ok);
+}
+
+.settings-status.is-error {
+	color: var(--danger);
+}
+
+@keyframes settingsStatusPulse {
+	50% {
+		opacity: 0.35;
+		transform: scale(0.76);
+	}
+}
+
+.conversation-settings {
+	position: absolute;
+	top: calc(100% + 10px);
+	right: 0;
+	z-index: 50;
+	display: grid;
+	width: min(400px, calc(100vw - 32px));
+	max-height: calc(100dvh - 88px);
+	gap: 16px;
+	padding: 18px;
+	overflow-x: hidden;
+	overflow-y: auto;
+	border: 1px solid color-mix(in srgb, var(--border) 76%, transparent);
+	border-radius: 18px;
+	background: var(--surface);
+	box-shadow: 0 18px 48px rgba(0, 0, 0, 0.24);
+}
+
+.settings-panel-head {
 	display: flex;
 	align-items: center;
-	justify-content: center;
-	width: 42px;
-	height: 42px;
-	background: var(--surface-2);
-	border: none;
-	border-radius: var(--radius-sm);
+	justify-content: space-between;
+	gap: 16px;
+}
+
+.settings-popover-enter,
+.settings-popover-leave {
+	transform-origin: top right;
+	transition: opacity 150ms ease, transform 210ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.settings-popover-enter-start,
+.settings-popover-leave-end {
+	opacity: 0;
+	transform: translateY(-5px) scale(0.97);
+}
+
+.settings-popover-enter-end,
+.settings-popover-leave-start {
+	opacity: 1;
+	transform: translateY(0) scale(1);
+}
+
+.settings-panel-title {
+	font-size: 14px;
+	font-weight: 700;
+	line-height: 1.35;
+}
+
+.settings-panel-note,
+.settings-help {
+	color: var(--text-muted);
+	font-size: 12px;
+	line-height: 1.5;
+}
+
+.settings-field {
+	display: grid;
+	min-width: 0;
+	align-content: start;
+	gap: 8px;
+	margin: 0;
+	padding: 0;
+	border: 0;
+}
+
+.settings-label {
 	color: var(--text-secondary);
-	cursor: pointer;
-	transition: all 0.2s ease;
-	box-shadow: 0 2px 8px rgba(0, 0, 0, 0.04);
+	font-size: 12px;
+	font-weight: 700;
 }
 
-.save-btn:hover {
-	background: var(--border);
-	color: var(--text);
-}
-
-/* ── System Prompt Panel ───────────────────────────────────────────────────── */
-
-.sys-panel {
-	padding: 2px 28px 12px;
-	background: transparent;
-	flex-shrink: 0;
-}
-
-.sys-panel textarea {
+.conversation-settings textarea {
 	width: 100%;
-	min-height: 110px;
-	padding: 16px;
+	min-height: 104px;
+	padding: 12px 14px;
 	background: var(--surface);
 	border: 1px solid var(--border);
 	border-radius: var(--radius);
@@ -516,13 +694,26 @@ body[x-data="chat()"] .sidebar.collapsed {
 	font-family: inherit;
 	resize: vertical;
 	line-height: 1.6;
-	box-shadow: var(--shadow);
-	transition: all 0.2s ease;
+	box-shadow: none;
+	transition: border-color 0.2s ease, box-shadow 0.2s ease;
 }
 
-.sys-panel textarea:focus {
+.conversation-settings textarea:focus {
 	border-color: var(--accent);
 	box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.18);
+}
+
+.settings-retry {
+	min-height: 36px;
+	padding: 0 12px;
+	border: 1px solid color-mix(in srgb, var(--danger) 32%, transparent);
+	border-radius: 10px;
+	background: var(--error-bg);
+	color: var(--error-text);
+	font: inherit;
+	font-size: 12px;
+	font-weight: 700;
+	cursor: pointer;
 }
 
 /* ── Messages ──────────────────────────────────────────────────────────────── */
@@ -588,6 +779,31 @@ body[x-data="chat()"] .sidebar.collapsed {
 	font-weight: 750;
 	letter-spacing: -0.03em;
 	color: var(--text);
+}
+
+.empty-model-error {
+	display: grid;
+	justify-items: center;
+	gap: 10px;
+}
+
+.empty-retry {
+	min-height: 40px;
+	padding: 0 16px;
+	border: 1px solid var(--border);
+	border-radius: 12px;
+	background: var(--surface);
+	color: var(--text);
+	font: inherit;
+	font-weight: 600;
+	cursor: pointer;
+	transition: background 180ms ease, border-color 180ms ease, transform 180ms ease;
+}
+
+.empty-retry:hover {
+	border-color: color-mix(in srgb, var(--accent) 38%, var(--border));
+	background: var(--surface-hover);
+	transform: translateY(-1px);
 }
 
 .empty-sub {
@@ -1618,6 +1834,7 @@ body[x-data="chat()"] .sidebar.collapsed {
 	padding: 18px 20px 20px;
 	border: 0;
 	background: transparent;
+	outline: none;
 }
 
 .ask-user-question + .ask-user-question {
@@ -1943,6 +2160,7 @@ body[x-data="chat()"] .sidebar.collapsed {
 .composer-island {
 	--island-duration: 0.42s;
 	--island-ease: cubic-bezier(0.32, 0.72, 0, 1);
+	position: relative;
 	display: block;
 	width: min(860px, 100%);
 	margin: 0 auto;
@@ -2008,27 +2226,29 @@ body[x-data="chat()"] .sidebar.collapsed {
 		transform var(--island-duration) var(--island-ease);
 }
 
-/* Closed content remains mounted during the leave phase, fading as the grid row
-   folds back into the input. */
+/* Closed content remains mounted during the leave phase so the floating panel
+   can fade without changing the composer's geometry. */
 .composer-island:not(.is-asking) .ask-user-dock {
 	opacity: 0;
 	transform: translateY(8px);
 }
 
-/* Clip the animated row without turning it into a scroll container. A scrollport
-   gives the row a definite height and prevents 0fr/1fr interpolation. */
+/* The question surface is anchored above the composer and never participates in
+   its grid/flex layout. */
 .composer-island > .ask-user-dock-slot {
-	position: relative;
-	display: grid;
-	min-height: 0;
-	grid-template-rows: 0fr;
-	border-radius: 24px 24px 0 0;
-	overflow: clip;
-	transition: grid-template-rows var(--island-duration) var(--island-ease);
+	position: absolute;
+	right: 0;
+	bottom: calc(100% + 10px);
+	left: 0;
+	z-index: 35;
+	display: block;
+	max-height: min(60dvh, 640px);
+	border-radius: 20px;
+	pointer-events: none;
 }
 
-.composer-island.is-asking > .ask-user-dock-slot {
-	grid-template-rows: 1fr;
+.composer-island > .ask-user-dock-slot > * {
+	pointer-events: auto;
 }
 
 .ask-user-swap-outgoing {
@@ -2062,8 +2282,8 @@ body[x-data="chat()"] .sidebar.collapsed {
 	}
 }
 
-/* The outer grid handles opening and closing. During question-to-question swaps
-   it remains at 1fr, so JS briefly supplies pixel heights for this transition. */
+/* JS briefly supplies pixel heights only while swapping one floating question
+   for another. Since the slot is absolute, the transition cannot move messages. */
 .ask-user-dock-slot.is-resizing {
 	transition: height var(--island-duration) var(--island-ease);
 }
@@ -2581,18 +2801,25 @@ body[x-data="chat()"] .sidebar.collapsed {
 /* ── Error Banner ──────────────────────────────────────────────────────────── */
 
 .error-banner {
+	position: fixed;
+	left: 50%;
+	bottom: 24px;
+	z-index: 90;
 	display: flex;
 	align-items: center;
 	justify-content: space-between;
 	gap: 12px;
 	padding: 12px 18px;
-	margin: 8px 28px 0;
+	width: min(520px, calc(100vw - 24px));
+	margin: 0;
 	background: var(--error-bg);
 	border: 1px solid rgba(239, 68, 68, 0.2);
 	border-radius: var(--radius);
 	color: var(--error-text);
 	font-size: 14px;
 	font-weight: 600;
+	transform: translateX(-50%);
+	box-shadow: 0 16px 48px rgba(0, 0, 0, 0.24);
 }
 
 .error-banner button {
@@ -2619,11 +2846,90 @@ body[x-data="chat()"] .sidebar.collapsed {
 /* ── Input Area ────────────────────────────────────────────────────────────── */
 
 .input-area {
+	position: relative;
 	padding: 14px 28px 28px;
 	/* 原先是写死的 rgba(8,11,16,...) 深色渐变，亮色主题下会在输入区上方糊一道
 	   灰黑带。改用主题令牌纯色（refresh.css 也是 var(--chat-canvas)）。 */
 	background: var(--bg);
 	flex-shrink: 0;
+}
+
+.composer-assets-control {
+	position: relative;
+	flex: 0 0 auto;
+}
+
+.composer-assets-popover {
+	position: absolute;
+	bottom: calc(100% + 10px);
+	left: 0;
+	z-index: 40;
+	display: grid;
+	width: min(360px, calc(100vw - 24px));
+	max-height: min(52dvh, 420px);
+	gap: 10px;
+	padding: 12px;
+	overflow-y: auto;
+	border: 1px solid color-mix(in srgb, var(--border) 72%, transparent);
+	border-radius: 16px;
+	background: var(--surface);
+	box-shadow: 0 16px 48px rgba(0, 0, 0, 0.24);
+}
+
+.composer-assets-popover .asset-strip {
+	margin: 0;
+}
+
+.composer-assets-popover .reference-assets {
+	display: grid;
+	grid-template-columns: 1fr;
+}
+
+.composer-assets-btn {
+	position: relative;
+}
+
+.composer-tool-badge {
+	position: absolute;
+	top: -4px;
+	right: -4px;
+	display: grid;
+	min-width: 15px;
+	height: 15px;
+	padding: 0 4px;
+	place-items: center;
+	border: 2px solid var(--input-bg);
+	border-radius: 999px;
+	background: var(--accent);
+	color: #fff;
+	font-size: 9px;
+	font-weight: 750;
+	line-height: 1;
+}
+
+.composer-assets-btn.error .composer-tool-badge {
+	background: var(--danger);
+}
+
+.asset-chip.is-error {
+	border-color: color-mix(in srgb, var(--danger) 28%, transparent);
+	background: var(--error-bg);
+	color: var(--error-text);
+}
+
+.jump-latest {
+	bottom: 92px;
+	display: grid;
+	width: 36px;
+	height: 36px;
+	padding: 0;
+	place-items: center;
+	cursor: pointer;
+}
+
+.jump-latest svg {
+	width: 17px;
+	height: 17px;
 }
 
 .asset-strip {
@@ -2636,68 +2942,6 @@ body[x-data="chat()"] .sidebar.collapsed {
 
 .input-area > .asset-strip.ui-collapse > .asset-chip {
 	animation: composer-asset-in 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
-}
-
-.reference-strip-slot {
-	position: relative;
-	height: 0;
-	margin-bottom: 0;
-	overflow: clip;
-	transition: height 240ms cubic-bezier(0.4, 0, 0.2, 1),
-		margin-bottom 240ms cubic-bezier(0.4, 0, 0.2, 1);
-}
-
-.reference-strip-slot.is-open {
-	margin-bottom: 8px;
-}
-
-.reference-strip-slot > .reference-strip {
-	position: relative;
-}
-
-.reference-strip {
-	max-width: 880px;
-	min-height: 0;
-	margin: 0 auto;
-	padding: 0 4px;
-	border: 0;
-	background: transparent;
-	overflow: clip;
-}
-
-.reference-strip-enter,
-.reference-strip-leave {
-	transition: opacity 180ms ease, transform 240ms cubic-bezier(0.22, 1, 0.36, 1);
-}
-
-.reference-strip-enter-start,
-.reference-strip-leave-end {
-	opacity: 0;
-	transform: translateY(6px) scale(0.985);
-}
-
-.reference-strip-enter-end,
-.reference-strip-leave-start {
-	opacity: 1;
-	transform: translateY(0) scale(1);
-}
-
-.reference-strip-label {
-	display: flex;
-	align-items: baseline;
-	gap: 8px;
-	margin-bottom: 8px;
-	color: var(--text);
-	font-size: 12px;
-}
-
-.reference-strip-label span {
-	color: var(--text-muted);
-}
-
-.reference-strip .asset-strip {
-	max-width: none;
-	margin: 0;
 }
 
 .reference-asset-chip small {
@@ -2765,6 +3009,171 @@ body[x-data="chat()"] .sidebar.collapsed {
 
 .input-box:focus-within {
 	box-shadow: var(--shadow-lg);
+}
+
+.web-search-btn {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	width: 30px;
+	min-width: 30px;
+	height: 30px;
+	padding: 0;
+	border: 0;
+	border-radius: 10px;
+	background: transparent;
+	color: var(--text-muted);
+	font: inherit;
+	font-size: 12px;
+	font-weight: 600;
+	cursor: pointer;
+	transition: color 180ms ease, background 180ms ease, transform 180ms ease;
+}
+
+.web-search-btn svg {
+	width: 16px;
+	height: 16px;
+	flex: 0 0 auto;
+}
+
+.web-search-btn.active {
+	background: color-mix(in srgb, var(--accent) 15%, transparent);
+	color: var(--accent);
+}
+
+.web-search-btn:active:not(:disabled) {
+	transform: scale(0.96);
+}
+
+.web-search-btn:disabled {
+	opacity: 0.42;
+	cursor: not-allowed;
+}
+
+/* Generating temporarily locks the switch, but it does not revoke permission.
+   Keep an authorized control fully lit so disabled never reads as "off". */
+.web-search-btn.active:disabled {
+	opacity: 1;
+}
+
+.reasoning-control {
+	position: relative;
+	flex: 0 0 auto;
+}
+
+.reasoning-btn {
+	position: relative;
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	width: auto;
+	min-width: 30px;
+	height: 30px;
+	gap: 6px;
+	padding: 0 9px;
+	border: 0;
+	border-radius: 10px;
+	background: transparent;
+	color: var(--text-muted);
+	cursor: pointer;
+	transition: color 180ms ease, background 180ms ease, transform 180ms ease;
+}
+
+.reasoning-btn .reasoning-level-icon {
+	position: relative;
+	width: 16px;
+	height: 16px;
+	flex: 0 0 16px;
+}
+
+.reasoning-btn:hover:not(:disabled),
+.reasoning-btn.active {
+	background: color-mix(in srgb, var(--surface-2) 72%, transparent);
+	color: var(--text);
+}
+
+.reasoning-btn:active:not(:disabled) {
+	transform: scale(0.96);
+}
+
+.reasoning-menu {
+	position: absolute;
+	left: 0;
+	bottom: calc(100% + 10px);
+	z-index: 30;
+	display: grid;
+	width: 172px;
+	padding: 6px;
+	border: 1px solid color-mix(in srgb, var(--border) 72%, transparent);
+	border-radius: 14px;
+	background: var(--surface);
+	box-shadow: 0 14px 40px rgba(0, 0, 0, 0.24);
+}
+
+.reasoning-menu-enter,
+.reasoning-menu-leave {
+	transform-origin: bottom left;
+	transition: opacity 150ms ease, transform 210ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.reasoning-menu-enter-start,
+.reasoning-menu-leave-end {
+	opacity: 0;
+	transform: translateY(5px) scale(0.96);
+}
+
+.reasoning-menu-enter-end,
+.reasoning-menu-leave-start {
+	opacity: 1;
+	transform: translateY(0) scale(1);
+}
+
+.reasoning-menu button {
+	display: flex;
+	align-items: center;
+	gap: 10px;
+	width: 100%;
+	padding: 9px 10px;
+	border: 0;
+	border-radius: 9px;
+	background: transparent;
+	color: var(--text-secondary);
+	font: inherit;
+	text-align: left;
+	cursor: pointer;
+}
+
+.reasoning-menu button:hover,
+.reasoning-menu button.selected {
+	background: var(--surface-2);
+	color: var(--text);
+}
+
+.reasoning-menu button.selected svg {
+	color: var(--accent);
+}
+
+.reasoning-menu svg {
+	width: 18px;
+	height: 18px;
+	flex: 0 0 auto;
+}
+
+.reasoning-menu button span {
+	display: flex;
+	align-items: baseline;
+	justify-content: space-between;
+	gap: 12px;
+	width: 100%;
+}
+
+.reasoning-menu strong {
+	font-size: 14px;
+}
+
+.reasoning-menu small {
+	color: var(--text-muted);
+	font-size: 11px;
 }
 
 .input-box textarea {
@@ -2846,137 +3255,6 @@ body[x-data="chat()"] .sidebar.collapsed {
 	animation: spin 800ms linear infinite;
 }
 
-.reasoning-control {
-	position: relative;
-	flex: 0 0 auto;
-}
-
-.reasoning-btn {
-	position: relative;
-	display: flex;
-	align-items: center;
-	justify-content: center;
-	width: 38px;
-	height: 38px;
-	padding: 0;
-	border: 0;
-	border-radius: 50%;
-	background: transparent;
-	color: var(--text-secondary);
-	cursor: pointer;
-	transition: background 0.2s ease, color 0.2s ease;
-}
-
-.reasoning-btn .reasoning-level-icon {
-	position: absolute;
-	inset: 50% auto auto 50%;
-	transform: translate(-50%, -50%);
-}
-
-.reasoning-btn .reasoning-level-icon.level-icon-enter,
-.reasoning-btn .reasoning-level-icon.level-icon-leave {
-	transition: opacity 130ms ease, transform 210ms cubic-bezier(0.22, 1, 0.36, 1);
-}
-
-.reasoning-btn .reasoning-level-icon.level-icon-enter-start,
-.reasoning-btn .reasoning-level-icon.level-icon-leave-end {
-	opacity: 0;
-	transform: translate(-50%, -50%) scale(0.72) rotate(-10deg);
-}
-
-.reasoning-btn .reasoning-level-icon.level-icon-enter-end,
-.reasoning-btn .reasoning-level-icon.level-icon-leave-start {
-	opacity: 1;
-	transform: translate(-50%, -50%) scale(1) rotate(0);
-}
-
-.reasoning-btn:hover,
-.reasoning-btn.active {
-	background: var(--border);
-	color: var(--text);
-}
-
-.reasoning-btn svg,
-.reasoning-menu svg {
-	width: 18px;
-	height: 18px;
-	flex: 0 0 auto;
-}
-
-.reasoning-menu {
-	position: absolute;
-	left: 0;
-	bottom: calc(100% + 10px);
-	z-index: 30;
-	display: grid;
-	width: 172px;
-	padding: 6px;
-	border: 0;
-	border-radius: 14px;
-	background: var(--surface);
-	box-shadow: 0 14px 40px rgba(0, 0, 0, 0.24);
-}
-
-.reasoning-menu-enter,
-.reasoning-menu-leave {
-	transform-origin: bottom left;
-	transition: opacity 150ms ease, transform 210ms cubic-bezier(0.22, 1, 0.36, 1);
-}
-
-.reasoning-menu-enter-start,
-.reasoning-menu-leave-end {
-	opacity: 0;
-	transform: translateY(5px) scale(0.96);
-}
-
-.reasoning-menu-enter-end,
-.reasoning-menu-leave-start {
-	opacity: 1;
-	transform: translateY(0) scale(1);
-}
-
-.reasoning-menu button {
-	display: flex;
-	align-items: center;
-	gap: 10px;
-	width: 100%;
-	padding: 9px 10px;
-	border: 0;
-	border-radius: 9px;
-	background: transparent;
-	color: var(--text-secondary);
-	font: inherit;
-	text-align: left;
-	cursor: pointer;
-}
-
-.reasoning-menu button:hover,
-.reasoning-menu button.selected {
-	background: var(--surface-2);
-	color: var(--text);
-}
-
-.reasoning-menu button.selected svg {
-	color: var(--accent);
-}
-
-.reasoning-menu button span {
-	display: flex;
-	align-items: baseline;
-	justify-content: space-between;
-	gap: 12px;
-	width: 100%;
-}
-
-.reasoning-menu strong {
-	font-size: 14px;
-}
-
-.reasoning-menu small {
-	color: var(--text-muted);
-	font-size: 11px;
-}
-
 .send-btn {
 	width: 38px;
 	height: 38px;
@@ -3002,14 +3280,6 @@ body[x-data="chat()"] .sidebar.collapsed {
 	opacity: 0.4;
 	cursor: not-allowed;
 	box-shadow: none;
-}
-
-.input-hint {
-	text-align: center;
-	margin-top: 10px;
-	font-size: 11px;
-	color: var(--text-muted);
-	letter-spacing: 0.03em;
 }
 
 /* ── Toast ─────────────────────────────────────────────────────────────────── */
@@ -3234,33 +3504,6 @@ html.image-preview-open {
 	transform: translateY(0) scale(1);
 }
 
-.composer-status-slot {
-	display: inline-grid;
-	vertical-align: baseline;
-}
-
-.composer-status-slot > span {
-	grid-area: 1 / 1;
-	white-space: nowrap;
-}
-
-.status-text-enter,
-.status-text-leave {
-	transition: opacity 150ms ease, transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
-}
-
-.status-text-enter-start,
-.status-text-leave-end {
-	opacity: 0;
-	transform: translateY(3px);
-}
-
-.status-text-enter-end,
-.status-text-leave-start {
-	opacity: 1;
-	transform: translateY(0);
-}
-
 .editor-modal-head {
 	display: flex;
 	justify-content: space-between;
@@ -3391,7 +3634,7 @@ html {
 .conv-list,
 .md-content table,
 .code-block pre,
-.sys-panel textarea,
+.conversation-settings textarea,
 .editor-modal textarea {
 	scrollbar-width: thin;
 	scrollbar-color: var(--border) transparent;
@@ -3446,6 +3689,19 @@ html {
 		display: none;
 	}
 
+	.sidebar-scrim {
+		position: fixed;
+		inset: 0;
+		z-index: 60;
+		display: block;
+		width: 100%;
+		height: 100%;
+		border: 0;
+		background: rgba(0, 0, 0, 0.44);
+		cursor: default;
+		-webkit-tap-highlight-color: transparent;
+	}
+
 	.top-bar {
 		padding: 16px 16px 8px;
 	}
@@ -3454,7 +3710,7 @@ html {
 		display: inline-flex;
 	}
 
-	.sys-toggle {
+	.settings-toggle {
 		white-space: nowrap;
 	}
 
@@ -3482,7 +3738,8 @@ html {
 	/* 已删除此处的 .empty-shortcuts 排版：refresh.css 已将其 display:none */
 
 	.error-banner {
-		margin: 6px 16px 0;
+		max-width: calc(100vw - 32px);
+		margin: 0;
 	}
 
 	.input-area {
@@ -3496,23 +3753,21 @@ html {
 
 @media (max-width: 640px) {
 	.model-select select,
-	.sys-toggle,
-	.save-btn {
+	.settings-toggle {
 		min-height: 42px;
 	}
 
 	/* 已删除 .sys-label { display: none }：chat.html 里没有 .sys-label 元素。 */
 
-	.sys-toggle {
+	.settings-toggle {
 		width: 42px;
 		padding: 0;
 		gap: 0;
 		justify-content: center;
 	}
 
-	.save-btn {
-		width: 42px;
-		height: 42px;
+	.settings-toggle > span {
+		display: none;
 	}
 
 	/* 小屏没有 hover，操作条常驻显示（触屏用户无从"悬停"） */
@@ -3554,8 +3809,10 @@ html {
 		padding: 10px;
 	}
 
-	.sys-panel {
-		padding: 0 10px 10px;
+	.conversation-settings {
+		width: min(400px, calc(100vw - 20px));
+		max-height: calc(100dvh - 72px);
+		padding: 16px;
 	}
 
 	.msg-row {
@@ -3628,7 +3885,7 @@ textarea:focus-visible,
    box-shadow 会被它们压掉。放在文件末尾靠"同特异度后来者胜"拿回控制权，
    焦点环(outline)本身不受影响，这里只是让键盘焦点的强调更一致。 */
 .model-select select:focus-visible,
-.sys-panel textarea:focus-visible,
+.conversation-settings textarea:focus-visible,
 .editor-modal textarea:focus-visible {
 	border-color: var(--accent);
 	box-shadow: 0 0 0 4px rgba(59, 130, 246, 0.22);
@@ -3675,20 +3932,9 @@ textarea:focus-visible,
 	font-size: 0.85em;
 }
 
-/* ── 缺口补齐 2/2：.starter-icon.idea ──────────────────────────────────────────
-   refresh.css 定义了 .starter-icon 以及 .code / .image 两个变体，唯独漏了
-   chat.html 里实际使用的 .idea，导致"梳理想法"卡片图标与默认态无差别。
-   补一个紫色系变体与另两张卡区分；用双类选择器 (0,2,0) 压过
-   refresh.css 的 .starter-icon (0,1,0)。 */
 .starter-icon.idea {
-	background: rgba(139, 92, 246, 0.14);
-	color: #8b5cf6;
-}
-
-[data-theme="light"] .starter-icon.idea {
-	/* 亮色主题下加深，保证图标描边在淡紫底上足够清晰 */
-	background: rgba(109, 40, 217, 0.1);
-	color: #6d28d9;
+	background: var(--accent-soft);
+	color: var(--accent);
 }
 
 /* ── 生成中 / 加载中（aria-busy）──────────────────────────────────────────────
@@ -3745,7 +3991,6 @@ textarea:focus-visible,
 .asset-chip button[aria-disabled="true"],
 .asset-chip[aria-disabled="true"],
 .attach-btn[aria-disabled="true"],
-.reasoning-btn[aria-disabled="true"],
 .send-btn[aria-disabled="true"],
 .editor-primary[aria-disabled="true"],
 button:disabled {
@@ -3759,16 +4004,14 @@ button:disabled {
    同特异度但位置更靠后，写在这里也争不过，靠上面的 opacity 表达禁用即可。） */
 .msg-actions button[aria-disabled="true"]:hover,
 .attach-btn[aria-disabled="true"]:hover,
-.attach-btn:disabled:hover,
-.reasoning-btn:disabled:hover {
+.attach-btn:disabled:hover {
 	background: transparent;
 	color: var(--text-muted);
 	transform: none;
 }
 
 .attach-btn:disabled,
-.attach-btn[aria-disabled="true"],
-.reasoning-btn:disabled {
+.attach-btn[aria-disabled="true"] {
 	/* refresh.css 把 .attach-btn 背景改成 transparent 且没写禁用态，这里补上 */
 	opacity: 0.45;
 	cursor: not-allowed;
@@ -3780,14 +4023,7 @@ button:disabled {
 	opacity: 0.75;
 }
 
-/* ── 可读性微调 ────────────────────────────────────────────────────────────────
-   refresh.css 把若干辅助文案压到 10px，中文在该字号下笔画粘连、难读。
-   用更高特异度小幅回调，不动布局。 */
-.input-area .input-hint {
-	font-size: 11px;
-	line-height: 1.6;
-}
-
+/* ── 可读性微调 ──────────────────────────────────────────────────────────────── */
 .starter-prompt .starter-copy small {
 	font-size: 11.5px;
 	line-height: 1.45;
@@ -3827,7 +4063,6 @@ button:disabled {
 	}
 
 	.input-box .attach-btn,
-	.input-box .reasoning-btn,
 	.input-box .send-btn {
 		width: 40px;
 		min-width: 40px;
@@ -3835,8 +4070,7 @@ button:disabled {
 	}
 
 	.top-bar .mobile-sidebar-btn,
-	.top-bar .sys-toggle,
-	.top-bar .save-btn {
+	.top-bar .settings-toggle {
 		width: 40px;
 		min-width: 40px;
 		height: 40px;
@@ -3905,21 +4139,6 @@ button:disabled {
 	   纯 CSS 无法"点遮罩关闭抽屉"，所以必须保证关闭入口浮在遮罩之上：
 	   .sidebar(z 100) / .sidebar-toggle(z 90) / 下面把 .top-bar 提到 z 70，
 	   遮罩本身 z 60。任一宽度下都至少有一个可点的关闭按钮，不会形成死锁。 */
-	.sidebar:not(.collapsed) ~ .chat-main::before {
-		content: "";
-		position: absolute;
-		inset: 0;
-		z-index: 60;
-		background: rgba(0, 0, 0, 0.38);
-	}
-
-	/* 顶栏（含"打开会话列表"按钮）必须浮在遮罩之上，否则 ≤640px 时
-	   .sidebar-toggle 已 display:none，用户将无法关闭抽屉。 */
-	.chat-main .top-bar {
-		position: relative;
-		z-index: 70;
-	}
-
 	/* 消息气泡宽度：.msg-content 的 max-width 已用 min(...,100%) 封顶，
 	   窄屏无需再写一遍（避免制造新的冗余规则）。 */
 

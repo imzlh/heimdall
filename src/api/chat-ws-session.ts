@@ -91,7 +91,7 @@ export function validateChatWsClientEvent(payload: unknown): ChatWsClientEvent {
 			conversationId: optionalString(record, "conversationId"),
 		}
 	}
-	if (record.type === "regenerate") {
+	if (record.type === "regenerate" || record.type === "continue") {
 		const model = normalizeModelId(record.model)
 		if (!model) {
 			throw new Error("model is required and must be at most 512 characters")
@@ -104,13 +104,19 @@ export function validateChatWsClientEvent(payload: unknown): ChatWsClientEvent {
 		if (effort !== undefined && !["low", "medium", "high"].includes(effort)) {
 			throw new Error("reasoningEffort must be low, medium, or high")
 		}
+		if (record.webSearch !== undefined && typeof record.webSearch !== "boolean") {
+			throw new Error("webSearch must be a boolean")
+		}
 		return {
-			type: "regenerate",
+			type: record.type,
 			conversationId,
 			messageId,
 			model,
 			systemPrompt: optionalString(record, "systemPrompt"),
 			reasoningEffort: effort as "low" | "medium" | "high" | undefined,
+			...(record.type === "regenerate"
+				? { webSearch: record.webSearch as boolean | undefined }
+				: {}),
 		}
 	}
 	if (record.type !== "send") throw new Error("unsupported websocket event")
@@ -131,6 +137,9 @@ export function validateChatWsClientEvent(payload: unknown): ChatWsClientEvent {
 	if (reasoningEffort !== undefined && !["low", "medium", "high"].includes(reasoningEffort)) {
 		throw new Error("reasoningEffort must be low, medium, or high")
 	}
+	if (record.webSearch !== undefined && typeof record.webSearch !== "boolean") {
+		throw new Error("webSearch must be a boolean")
+	}
 	const editMessageId = optionalString(record, "editMessageId")?.trim()
 	if (editMessageId !== undefined && (!editMessageId || editMessageId.length > 200)) {
 		throw new Error("editMessageId is invalid")
@@ -141,6 +150,7 @@ export function validateChatWsClientEvent(payload: unknown): ChatWsClientEvent {
 		conversationId: optionalString(record, "conversationId"),
 		systemPrompt: optionalString(record, "systemPrompt"),
 		reasoningEffort: reasoningEffort as "low" | "medium" | "high" | undefined,
+		webSearch: record.webSearch as boolean | undefined,
 		text: optionalString(record, "text"),
 		assetIds: assetIds as string[] | undefined,
 		askResponse: optionalAskResponse(record),
@@ -237,7 +247,16 @@ export class ChatWsSession {
 				model: payload.model,
 				systemPrompt: payload.systemPrompt,
 				reasoningEffort: payload.reasoningEffort,
+				webSearch: payload.webSearch,
 				regenerateMessageId: payload.messageId,
+			}
+			: payload.type === "continue"
+			? {
+				conversationId,
+				model: payload.model,
+				systemPrompt: payload.systemPrompt,
+				reasoningEffort: payload.reasoningEffort,
+				continueMessageId: payload.messageId,
 			}
 			: { ...payload, conversationId }
 		const priorConversationRun = conversationId

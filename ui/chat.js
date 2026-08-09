@@ -265,9 +265,17 @@ function upstreamRefusalText(detail) {
 		return "所有渠道都已触发限流"
 	}
 	if (detail.includes("the only upstream is rate limited")) {
-		return "唯一可用渠道已触发限流。这个模型只配了一个渠道，没有别的渠道可切换"
+		return "唯一可用渠道已触发限流，等待后重试仍被拒绝。这个模型只配了一个渠道，没有别的渠道可切换"
 	}
 	return ""
+}
+
+/** Match both new machine-coded failures and rate-limit rows saved by older builds. */
+function isRateLimitMessage(message) {
+	const text = String(message || "").trim().toLowerCase()
+	return /rate[_ -]?limit/.test(text) || text.includes("too many requests") ||
+		/quota (?:is )?(?:exceeded|exhausted)/.test(text) || text.includes("限流") ||
+		text.includes("请求过于频繁") || text.includes("额度已用尽")
 }
 
 /** Translate transport failures into actionable Chinese copy. */
@@ -459,11 +467,14 @@ function chat() {
 		systemPrompt: "",
 		reasoningEffort: "medium",
 		showReasoningMenu: false,
+		showMoreMenu: false,
+		webSearch: true,
 		input: "",
 		selectedAssets: [],
 		uploadingAssets: false,
 		uploadFailures: [],
 		modelList: [],
+		modelsFailed: false,
 		loading: true,
 		conversationLoading: false,
 		askPresentationPart: null,
@@ -474,7 +485,8 @@ function chat() {
 		streaming: false,
 		sidebarCollapsed: window.matchMedia("(max-width: 980px)").matches ||
 			readPref("hm_chat_sidebar") === "1",
-		showSys: readPref("hm_chat_showsys") === "1",
+		showSettings: readPref("hm_chat_settings", readPref("hm_chat_showsys", "0")) === "1",
+		settingsStatus: "idle",
 		error: "",
 		toastMsg: "",
 		toastTimer: null,
@@ -509,17 +521,22 @@ function chat() {
 		badFrames: 0,
 		badFrameNotifiedAt: 0,
 		settingsSaveQueues: {},
+		settingsSaveTimer: null,
+		settingsStatusTimer: null,
+		settingsRevision: 0,
 		askDrafts: {},
-		referenceStripResizeTimer: null,
 		editorResetTimer: null,
 
 		async init() {
+			document.documentElement.dataset.chatRuntime = "ready"
+			document.documentElement.classList.remove("chat-runtime-failed")
 			this.theme = readPref("hm_theme", "dark") === "light" ? "light" : "dark"
 			this.model = readPref("hm_model", "")
 			this.systemPrompt = ""
 			removePref("hm_chat_mode")
 			removePref("hm_image_model")
 			removePref("hm_sys")
+			removePref("hm_chat_showsys")
 			this.applyTheme()
 			try {
 				await this.loadModels()
@@ -530,23 +547,19 @@ function chat() {
 			}
 			this.$watch("model", (v) => writePref("hm_model", v))
 			this.$watch("sidebarCollapsed", (v) => writePref("hm_chat_sidebar", v ? "1" : "0"))
-			this.$watch("showSys", (v) => writePref("hm_chat_showsys", v ? "1" : "0"))
+			this.$watch("showSettings", (v) => writePref("hm_chat_settings", v ? "1" : "0"))
 			this.$watch("pendingAskPart", (part) => this.syncAskPresentation(part))
-			this.$watch("selectedAssets.length", () => this.syncReferenceStripHeight())
 			this.syncAskPresentation(this.pendingAskPart)
 			this.$nextTick(() => {
 				this.bindScrollTracking()
-				this.syncReferenceStripHeight(true)
 			})
 			globalThis.addEventListener("online", () => {
 				if (this.connection === "failed") this.retryConnection()
 			})
-			globalThis.addEventListener("resize", () => this.syncReferenceStripHeight(true), {
-				passive: true,
-			})
 		},
 
 		async loadModels() {
+			this.modelsFailed = false
 			try {
 				const data = await apiChat("/api/chat/models")
 				this.modelList = Array.isArray(data.data)
@@ -555,12 +568,61 @@ function chat() {
 				this.reconcileSelectedModel()
 			} catch {
 				this.modelList = []
+				this.modelsFailed = true
 			}
+		},
+
+		async reloadModels() {
+			await this.loadModels()
+			if (!this.modelsFailed) {
+				this.reconcileSelectedModel()
+				this.toast(this.modelList.length > 0 ? "模型列表已更新" : "仍未发现可用模型")
+			}
+		},
+
+		closeMobileSidebar({ restoreFocus = true } = {}) {
+			if (globalThis.innerWidth > 980 || this.sidebarCollapsed) return false
+			this.sidebarCollapsed = true
+			if (restoreFocus) this.$nextTick(() => this.$refs.mobileSidebarButton?.focus())
+			return true
+		},
+
+		handleGlobalEscape() {
+			if (this.imagePreview.open) {
+				this.closeImagePreview()
+				return
+			}
+			if (this.editor.open) {
+				this.closeMessageEditor()
+				return
+			}
+			if (this.showMoreMenu) {
+				this.showMoreMenu = false
+				this.$nextTick(() => this.$refs.moreButton?.focus())
+				return
+			}
+			if (this.showReasoningMenu) {
+				this.showReasoningMenu = false
+				this.$nextTick(() => this.$refs.reasoningButton?.focus())
+				return
+			}
+			if (this.showSettings) {
+				this.showSettings = false
+				return
+			}
+			this.closeMobileSidebar()
 		},
 
 		reconcileSelectedModel() {
 			const available = new Set(this.modelList.map((item) => item.id))
-			if (!available.has(this.model)) this.model = this.modelList[0]?.id || ""
+			const conversationModel = this.currentConv?.model || ""
+			const preferred = conversationModel || this.model
+			const next = available.has(preferred) ? preferred : (this.modelList[0]?.id || "")
+			this.model = next
+			// A removed model needs an explicit, durable fallback. When the list merely
+			// recovered after a transient failure, `next` equals the conversation's
+			// stored model and no write is necessary.
+			if (this.currentConv && next !== conversationModel) this.scheduleSettingsSave(0)
 		},
 
 		/** Load the conversation list; a failure is retryable, not terminal. */
@@ -597,7 +659,11 @@ function chat() {
 			}
 			if (this.currentId) {
 				this.saveDraft(this.currentId)
-				await this.saveSettings()
+				if (!(await this.flushSettingsSave())) {
+					this.showSettings = true
+					this.toast("对话设置保存失败，请重试后再新建对话")
+					return false
+				}
 			}
 			try {
 				const data = await apiChat("/api/chat/conversations", {
@@ -634,7 +700,10 @@ function chat() {
 			}
 			if (!skipCurrentSave && this.currentId && this.currentId !== id) {
 				this.saveDraft(this.currentId)
-				await this.saveSettings()
+				if (!(await this.flushSettingsSave())) {
+					this.toast("当前对话的设置尚未保存，请重试后再切换")
+					return false
+				}
 			}
 			// Drop any in-flight detail request for the conversation we are leaving.
 			this.convAbort?.abort()
@@ -669,15 +738,13 @@ function chat() {
 				if (generation !== this.convGeneration) return
 				this.currentConv = normalizeConversation(data.conversation)
 				const conversationModel = this.currentConv.model || ""
-				this.model = this.modelList.some((item) => item.id === conversationModel)
-					? conversationModel
-					: (this.modelList[0]?.id || "")
+				const modelChanged = !this.modelList.some((item) => item.id === conversationModel)
+				this.model = !modelChanged ? conversationModel : (this.modelList[0]?.id || "")
 				this.systemPrompt = this.currentConv.systemPrompt || ""
 				this.reasoningEffort = this.currentConv.reasoningEffort || "medium"
-				const hasPendingDraft = this.animateListRemoval(
-					this.$refs.referenceStrip,
-					() => this.restoreDraft(id),
-				)
+				this.resetSettingsStatus()
+				if (modelChanged && this.model) this.scheduleSettingsSave(0)
+				const hasPendingDraft = this.restoreDraft(id)
 				this.upsertConversation(this.currentConv)
 				if (hasPendingDraft) void this.resyncCurrentConversation()
 				await nextPaint()
@@ -753,10 +820,67 @@ function chat() {
 			}
 		},
 
+		scheduleSettingsSave(delayMs = 550) {
+			if (!this.currentConv || this.streaming || this.pendingComposer || this.pendingAskPart) return
+			globalThis.clearTimeout(this.settingsSaveTimer)
+			globalThis.clearTimeout(this.settingsStatusTimer)
+			this.settingsRevision++
+			this.settingsStatus = "saving"
+			this.settingsSaveTimer = globalThis.setTimeout(() => {
+				this.settingsSaveTimer = null
+				void this.saveSettings()
+			}, Math.max(0, delayMs))
+		},
+
+		async flushSettingsSave() {
+			if (!this.currentConv) return true
+			const hadScheduledSave = Boolean(this.settingsSaveTimer)
+			if (hadScheduledSave) {
+				globalThis.clearTimeout(this.settingsSaveTimer)
+				this.settingsSaveTimer = null
+			}
+			// A scheduled save represents edits newer than any in-flight request and
+			// must enqueue its own snapshot. Without one, simply wait for the request
+			// already carrying the current revision instead of issuing a duplicate PUT.
+			if (hadScheduledSave) return await this.saveSettings()
+			const queued = this.settingsSaveQueues[this.currentConv.id]
+			if (queued) {
+				try {
+					await queued
+					return true
+				} catch {
+					return false
+				}
+			}
+			if (this.settingsStatus === "idle" || this.settingsStatus === "saved") return true
+			return await this.saveSettings()
+		},
+
+		resetSettingsStatus() {
+			globalThis.clearTimeout(this.settingsSaveTimer)
+			globalThis.clearTimeout(this.settingsStatusTimer)
+			this.settingsSaveTimer = null
+			this.settingsStatusTimer = null
+			this.settingsStatus = "idle"
+			this.settingsRevision++
+		},
+
+		settingsStatusLabel() {
+			if (this.settingsStatus === "saving") return "保存中"
+			if (this.settingsStatus === "saved") return "已保存"
+			if (this.settingsStatus === "error") return "保存失败"
+			return "自动保存"
+		},
+
 		async saveSettings() {
-			if (this.streaming || this.pendingComposer || this.pendingAskPart) return
-			if (!this.currentConv) return
+			if (this.streaming || this.pendingComposer || this.pendingAskPart) return false
+			if (!this.currentConv) return true
+			globalThis.clearTimeout(this.settingsSaveTimer)
+			globalThis.clearTimeout(this.settingsStatusTimer)
+			this.settingsSaveTimer = null
 			const id = this.currentConv.id
+			const revision = this.settingsRevision
+			this.settingsStatus = "saving"
 			const settings = {
 				model: this.model,
 				systemPrompt: this.systemPrompt,
@@ -776,8 +900,23 @@ function chat() {
 			try {
 				const data = await request
 				this.upsertConversation(data.conversation)
+				if (this.currentId === id && this.settingsRevision === revision) {
+					this.settingsStatus = "saved"
+					this.settingsStatusTimer = globalThis.setTimeout(() => {
+						if (this.currentId === id && this.settingsRevision === revision) {
+							this.settingsStatus = "idle"
+						}
+					}, 2200)
+				}
+				return true
 			} catch (err) {
-				if (!isAbortError(err)) this.error = `保存设置失败：${err.message}`
+				if (
+					!isAbortError(err) && this.currentId === id &&
+					this.settingsRevision === revision
+				) {
+					this.settingsStatus = "error"
+				}
+				return false
 			} finally {
 				if (this.settingsSaveQueues[id] === request) delete this.settingsSaveQueues[id]
 			}
@@ -794,7 +933,7 @@ function chat() {
 			) return
 			this.reasoningEffort = value
 			this.showReasoningMenu = false
-			void this.saveSettings()
+			this.scheduleSettingsSave(0)
 			this.$nextTick(() => this.$refs.inputEl?.focus())
 		},
 
@@ -811,8 +950,9 @@ function chat() {
 			const draft = {
 				input: this.input,
 				selectedAssets: this.selectedAssets,
+				webSearch: this.webSearch,
 			}
-			if (!draft.input && draft.selectedAssets.length === 0) {
+			if (!draft.input && draft.selectedAssets.length === 0 && draft.webSearch) {
 				removePref(this.draftKey(id))
 				return
 			}
@@ -824,11 +964,13 @@ function chat() {
 		restoreDraft(id) {
 			this.input = ""
 			this.selectedAssets = []
+			this.webSearch = true
 			try {
 				const draft = JSON.parse(readPref(this.draftKey(id), "null"))
 				if (draft && typeof draft === "object") {
 					this.input = typeof draft.input === "string" ? draft.input : ""
 					this.selectedAssets = normalizeComposerAssets(draft.selectedAssets)
+					this.webSearch = draft.webSearch !== false
 				}
 			} catch {
 				removePref(this.draftKey(id))
@@ -855,7 +997,13 @@ function chat() {
 						)),
 					].slice(0, 200)
 					: []
-				this.pendingComposer = { conversationId: id, text, assets, knownUserMessageIds }
+				this.pendingComposer = {
+					conversationId: id,
+					text,
+					assets,
+					knownUserMessageIds,
+					webSearch: stored.webSearch === true,
+				}
 				// A reload may happen after persistence but before the WS acknowledgement.
 				// If REST already contains the turn, it is confirmed and must not reappear.
 				if (this.acknowledgePendingComposer(this.currentMessages)) return false
@@ -939,6 +1087,19 @@ function chat() {
 					part.type === "ask_user" && part.status === "pending"
 				),
 			)
+		},
+
+		isRateLimitedMessage(message) {
+			if (message?.role !== "assistant" || message.status !== "error") return false
+			const terminal = message.content?.at(-1)
+			return terminal?.type === "error" &&
+				(terminal.code === "rate_limit" || isRateLimitMessage(terminal.message))
+		},
+
+		continuableMessage(index) {
+			if (!this.isPresentationLatest(index)) return null
+			const message = this.currentMessages[this.presentationTailIndex(index)]
+			return this.isRateLimitedMessage(message) ? message : null
 		},
 
 		askPresentationSlot() {
@@ -1309,8 +1470,10 @@ function chat() {
 					model: this.model,
 					systemPrompt: this.systemPrompt,
 					reasoningEffort: this.reasoningEffort,
+					webSearch: this.webSearch,
 					askResponse: { requestId: part.requestId, answers },
 				}))
+				this.saveDraft()
 				this.setConnection("online")
 			} catch {
 				this.streaming = false
@@ -1475,39 +1638,6 @@ function chat() {
 			})
 		},
 
-		syncReferenceStripHeight(immediate = false) {
-			const slot = this.$refs.referenceStripSlot
-			if (!slot) return
-			clearTimeout(this.referenceStripResizeTimer)
-			this.$nextTick(() => {
-				const measure = () => {
-					const content = slot.querySelector(".reference-strip")
-					const target = this.selectedAssets.length ? (content?.scrollHeight || 0) : 0
-					if (
-						immediate ||
-						globalThis.matchMedia?.("(prefers-reduced-motion: reduce)").matches
-					) {
-						slot.style.transition = "none"
-						slot.style.height = `${target}px`
-						void slot.offsetHeight
-						slot.style.transition = ""
-						return
-					}
-					const start = slot.getBoundingClientRect().height
-					slot.style.height = `${start}px`
-					void slot.offsetHeight
-					slot.style.height = `${target}px`
-					this.referenceStripResizeTimer = setTimeout(() => {
-						this.referenceStripResizeTimer = null
-					}, 240)
-				}
-				// Alpine applies `x-show` after the same reactive flush as this watcher.
-				// One paint is required before a newly opened strip has measurable content.
-				if (this.selectedAssets.length) requestAnimationFrame(measure)
-				else measure()
-			})
-		},
-
 		/**
 		 * Reuse one image already present in the transcript as input to the next
 		 * turn. The wire format stays the ordinary `assetIds` list: a vision model
@@ -1656,6 +1786,23 @@ function chat() {
 			void this.send()
 		},
 
+		/**
+		 * Turn retrieval on or off for this conversation.
+		 *
+		 * Sticky, not per-message. The button carries an `active` class and reads as a
+		 * switch, and it used to clear itself the moment a message was sent: a reader
+		 * who searched and then wrote "继续" got a run with no tools at all, and the
+		 * model — correctly describing what it had been given — answered "我目前没有
+		 * 联网搜索的工具", contradicting the three pages it had just read. Following up
+		 * on a search is the common case, so the state persists until it is switched
+		 * off, and `saveDraft` keeps it across a reload.
+		 */
+		toggleWebSearch() {
+			if (this.streaming || this.pendingComposer || this.uploadingAssets) return
+			this.webSearch = !this.webSearch
+			this.saveDraft()
+		},
+
 		async send() {
 			const text = this.input.trim()
 			if (
@@ -1671,16 +1818,24 @@ function chat() {
 			// Snapshot before newConversation(): switching into the newly-created
 			// conversation restores its (empty) draft and clears the visible composer.
 			const selectedAssets = this.selectedAssets.slice()
+			const webSearch = this.webSearch
 			// Establish the conversation before clearing the composer. If creation
 			// fails, the user's text and selected images remain exactly where they are.
 			if (!this.currentConv && !(await this.newConversation())) return
 			if (!this.currentConv || !this.currentId) return
+			// Creating the first conversation restores its empty draft. Put the user's
+			// captured authorization back immediately so the active highlight matches
+			// the request just sent and remains on until they explicitly switch it off.
+			this.webSearch = webSearch
+			if (!(await this.flushSettingsSave())) {
+				this.showSettings = true
+				this.toast("对话设置保存失败，请重试后再发送")
+				return
+			}
 			const draftConversationId = this.currentId
 			const assetIds = selectedAssets.map((a) => a.id)
 			this.input = ""
-			this.animateListRemoval(this.$refs.referenceStrip, () => {
-				this.selectedAssets = []
-			})
+			this.selectedAssets = []
 			this.saveDraft()
 			// Sending is an explicit intent to follow the newest output.
 			this.stickToBottom()
@@ -1690,11 +1845,12 @@ function chat() {
 				conversationId: draftConversationId,
 				text,
 				assets: selectedAssets,
+				webSearch,
 				knownUserMessageIds: this.currentMessages
 					.filter((message) => message.role === "user" && message.id)
 					.map((message) => message.id),
 			})
-			const sent = await this.sendToCurrent(text, assetIds)
+			const sent = await this.sendToCurrent(text, assetIds, "", webSearch)
 			if (!sent) this.restorePendingComposer()
 		},
 
@@ -1737,12 +1893,18 @@ function chat() {
 			const pending = this.pendingComposer
 			if (!pending) return
 			this.clearPendingComposer()
-			this.restoreUnsentComposer(pending.conversationId, pending.text, pending.assets)
+			this.restoreUnsentComposer(
+				pending.conversationId,
+				pending.text,
+				pending.assets,
+				pending.webSearch === true,
+			)
 		},
 
-		restoreUnsentComposer(conversationId, text, assets) {
+		restoreUnsentComposer(conversationId, text, assets, webSearch = false) {
 			const restoredAssets = normalizeComposerAssets(assets)
 			if (this.currentId === conversationId) {
+				this.webSearch ||= webSearch
 				if (text && !this.input.trim()) this.input = text
 				else if (text && !this.input.includes(text)) this.input = `${text}\n${this.input}`.trim()
 				this.selectedAssets = normalizeComposerAssets([
@@ -1764,6 +1926,7 @@ function chat() {
 				JSON.stringify({
 					input: text,
 					selectedAssets: restoredAssets,
+					webSearch,
 				}),
 			)
 		},
@@ -1775,7 +1938,7 @@ function chat() {
 		 * instead of appended, which is how editing branches in place: the original
 		 * wording stays on its own branch of this same conversation.
 		 */
-		async sendToCurrent(text, assetIds = [], editMessageId = "") {
+		async sendToCurrent(text, assetIds = [], editMessageId = "", webSearch = this.webSearch) {
 			if (this.streaming || (!text.trim() && assetIds.length === 0)) return false
 			if (!this.model) {
 				this.error = "没有可用模型，请先配置并启用至少一个渠道"
@@ -1783,6 +1946,11 @@ function chat() {
 			}
 			if (!this.currentConv && !(await this.newConversation())) return false
 			if (!this.currentConv) return false
+			if (!(await this.flushSettingsSave())) {
+				this.showSettings = true
+				this.toast("对话设置保存失败，请重试后再生成")
+				return false
+			}
 			this.error = ""
 			this.lastNotice = ""
 			this.cancelReconnect()
@@ -1795,6 +1963,7 @@ function chat() {
 				model: this.model,
 				systemPrompt: this.systemPrompt,
 				reasoningEffort: this.reasoningEffort,
+				webSearch,
 				text: text.trim(),
 				assetIds,
 			}
@@ -1811,6 +1980,7 @@ function chat() {
 			this.streaming = true
 			try {
 				this.ws.send(JSON.stringify(payload))
+				this.saveDraft()
 			} catch {
 				this.streaming = false
 				this.setNotice("消息未发送，请检查连接后重试")
@@ -1836,6 +2006,11 @@ function chat() {
 				this.error = "没有可用模型，请先配置并启用至少一个渠道"
 				return false
 			}
+			if (!(await this.flushSettingsSave())) {
+				this.showSettings = true
+				this.toast("对话设置保存失败，请重试后再生成")
+				return false
+			}
 			this.error = ""
 			this.lastNotice = ""
 			this.cancelReconnect()
@@ -1849,6 +2024,7 @@ function chat() {
 				model: this.model,
 				systemPrompt: this.systemPrompt,
 				reasoningEffort: this.reasoningEffort,
+				webSearch: this.webSearch,
 			}
 			if (!(await this.openSocketWithRetry(seq))) return false
 			// Stop (or a newer send) may have superseded this attempt while we
@@ -1862,12 +2038,58 @@ function chat() {
 			this.streaming = true
 			try {
 				this.ws.send(JSON.stringify(payload))
+				this.saveDraft()
 			} catch {
 				this.streaming = false
 				this.setNotice("重试未发送，请检查连接后重试")
 				return false
 			}
 			this.setConnection("online")
+			return true
+		},
+
+		/** Resume one rate-limited assistant row without adding a user message or branch. */
+		async continueMessage(message) {
+			if (this.streaming || this.pendingComposer || !this.currentConv || !message?.id) return false
+			if (!this.isRateLimitedMessage(message)) return false
+			if (!this.model) {
+				this.error = "没有可用模型，请先配置并启用至少一个渠道"
+				return false
+			}
+			if (!(await this.flushSettingsSave())) {
+				this.showSettings = true
+				this.toast("对话设置保存失败，请重试后再继续")
+				return false
+			}
+			this.error = ""
+			this.lastNotice = ""
+			this.cancelReconnect()
+			this.wsIntentionalClose = false
+			const seq = ++this.sendSeq
+			this.streaming = true
+			const payload = {
+				type: "continue",
+				conversationId: this.currentConv.id,
+				messageId: message.id,
+				model: this.model,
+				systemPrompt: this.systemPrompt,
+				reasoningEffort: this.reasoningEffort,
+			}
+			if (!(await this.openSocketWithRetry(seq))) return false
+			if (this.sendSeq !== seq || !this.ws || this.ws.readyState !== WebSocket.OPEN) {
+				this.streaming = false
+				return false
+			}
+			this.streaming = true
+			try {
+				this.ws.send(JSON.stringify(payload))
+			} catch {
+				this.streaming = false
+				this.setNotice("继续请求未发送，请检查连接后重试")
+				return false
+			}
+			this.setConnection("online")
+			this.stickToBottom()
 			return true
 		},
 
@@ -2701,8 +2923,6 @@ function chat() {
 				return mutate()
 			}
 			const parent = element.parentElement
-			const containedReferenceStrip = element.classList.contains("reference-strip") &&
-				parent?.classList.contains("reference-strip-slot")
 			const siblings = parent
 				? [...parent.children].filter((item) => item !== element).map((item) => ({
 					element: item,
@@ -2715,30 +2935,16 @@ function chat() {
 			ghost.setAttribute("aria-hidden", "true")
 			ghost.setAttribute("inert", "")
 			ghost.classList.add("ui-removal-ghost")
-			Object.assign(
-				ghost.style,
-				containedReferenceStrip
-					? {
-						position: "absolute",
-						left: "0",
-						top: "0",
-						width: "100%",
-						height: `${rect.height}px`,
-						margin: "0",
-						zIndex: "1",
-						background: "var(--chat-canvas, var(--bg))",
-					}
-					: {
-						position: "fixed",
-						left: `${rect.left}px`,
-						top: `${rect.top}px`,
-						width: `${rect.width}px`,
-						height: `${rect.height}px`,
-						margin: "0",
-						zIndex: "40",
-					},
-			)
-			;(containedReferenceStrip ? parent : document.body).append(ghost)
+			Object.assign(ghost.style, {
+				position: "fixed",
+				left: `${rect.left}px`,
+				top: `${rect.top}px`,
+				width: `${rect.width}px`,
+				height: `${rect.height}px`,
+				margin: "0",
+				zIndex: "40",
+			})
+			document.body.append(ghost)
 			const result = mutate()
 			ghost.animate(
 				[
@@ -2746,7 +2952,7 @@ function chat() {
 					{ opacity: 0, transform: "translateY(-5px) scale(.97)" },
 				],
 				{
-					duration: containedReferenceStrip ? 240 : 180,
+					duration: 180,
 					easing: "cubic-bezier(.4,0,.2,1)",
 					fill: "forwards",
 				},

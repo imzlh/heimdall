@@ -27,6 +27,14 @@ const KEY_MASK = "••••••••"
  */
 const MAX_PROXY_KEY_CHARS = 4_096
 const MAX_MODEL_ID_CHARS = 512
+/**
+ * Ceiling on the pasted search cookie.
+ *
+ * A real jar for the scraped backend is around a kilobyte; this is slack for an
+ * unusually long one and still far inside the record limit. The jar bounds what it
+ * actually sends independently, so this only has to keep the stored record sane.
+ */
+const MAX_SEARCH_COOKIE_CHARS = 8_192
 const MAX_EMAIL_HOST_CHARS = 253
 const MAX_EMAIL_ADDRESS_CHARS = 320
 const MAX_EMAIL_PASS_CHARS = 1_024
@@ -78,6 +86,12 @@ function settingsInputError(value: unknown): string | null {
 	for (const key of ["webSearchEnabled", "fetchUrlEnabled", "memoryEnabled"] as const) {
 		if (value[key] !== undefined && typeof value[key] !== "boolean") {
 			return `${key} must be a boolean`
+		}
+	}
+	if (value.searchCookie !== undefined) {
+		if (typeof value.searchCookie !== "string") return "searchCookie must be a string"
+		if (value.searchCookie.length > MAX_SEARCH_COOKIE_CHARS) {
+			return `searchCookie must be at most ${MAX_SEARCH_COOKIE_CHARS} characters`
 		}
 	}
 	if (value.email !== undefined) {
@@ -139,6 +153,7 @@ const SETTINGS_KEYS = [
 	"imageGenerationModel",
 	"imageGenerationEnabled",
 	"webSearchEnabled",
+	"searchCookie",
 	"fetchUrlEnabled",
 	"memoryEnabled",
 	"email",
@@ -198,6 +213,9 @@ function redact(settings: Settings): Settings {
 	const out: Settings = {
 		...settings,
 		proxyApiKey: settings.proxyApiKey ? KEY_MASK : undefined,
+		// A session credential, so it is never returned. Only its presence is, which
+		// is all the console needs to show "configured" and offer a clear button.
+		searchCookie: settings.searchCookie ? KEY_MASK : undefined,
 	}
 	if (settings.email) {
 		out.email = { ...settings.email, pass: settings.email.pass ? PASS_MASK : undefined }
@@ -209,10 +227,16 @@ function redact(settings: Settings): Settings {
  * Settings as the console needs to render them. Search is intentionally
  * tri-state in storage: absent follows the presence of TAVILY_API_KEY. Expose
  * the effective value and whether it is automatic without exposing the key.
+ *
+ * `searchCookieConfigured` exists for the same reason in miniature: the cookie is
+ * masked on read, and a mask is indistinguishable from a real value to a client
+ * deciding whether to offer "clear". A boolean says exactly what the console needs
+ * and carries none of the credential.
  */
 function present(settings: Settings): Settings & {
 	webSearchEffective: boolean
 	webSearchAutomatic: boolean
+	searchCookieConfigured: boolean
 } {
 	let hasSearchKey = false
 	try {
@@ -225,6 +249,7 @@ function present(settings: Settings): Settings & {
 		...redact(settings),
 		webSearchEffective: settings.webSearchEnabled ?? hasSearchKey,
 		webSearchAutomatic: settings.webSearchEnabled === undefined,
+		searchCookieConfigured: Boolean(settings.searchCookie?.trim()),
 	}
 }
 
@@ -264,6 +289,52 @@ export function createSettingsApp(): Hono {
 		const proxyApiKey = newProxyApiKey()
 		const updated = await updateSettings({ proxyApiKey })
 		return c.json({ proxyApiKey, settings: present(updated) })
+	})
+
+	/**
+	 * Seed the scraped search backend's cookie.
+	 *
+	 * A route of its own rather than a field on `PUT /settings`, because this is an
+	 * action taken once with a value pasted out of a browser, not a preference
+	 * anyone edits in place. Two things follow from that: the write is a distinct
+	 * audit-log line, and the value never has to be rendered into a form — the
+	 * console shows only whether one is configured, and `GET /settings` masks it.
+	 *
+	 * The response deliberately does not echo the cookie back. Nothing needs it, and
+	 * a credential that is never returned cannot be read out of a settings poll.
+	 */
+	app.post("/search-cookie", async (c) => {
+		const raw = await c.req.json<unknown>().catch(() => null)
+		if (!isRecord(raw) || typeof raw.cookie !== "string") {
+			return c.json({
+				error: { message: "cookie must be a string", type: "invalid_request_error" },
+			}, 400)
+		}
+		const cookie = raw.cookie.trim()
+		if (!cookie) {
+			return c.json({
+				error: {
+					message: "cookie must not be empty; use DELETE to clear it",
+					type: "invalid_request_error",
+				},
+			}, 400)
+		}
+		if (cookie.length > MAX_SEARCH_COOKIE_CHARS) {
+			return c.json({
+				error: {
+					message: `cookie must be at most ${MAX_SEARCH_COOKIE_CHARS} characters`,
+					type: "invalid_request_error",
+				},
+			}, 400)
+		}
+		const updated = await updateSettings({ searchCookie: cookie })
+		return c.json({ settings: present(updated) })
+	})
+
+	/** Clear the seeded cookie. Idempotent: clearing an unset value is a success. */
+	app.delete("/search-cookie", async (c) => {
+		const updated = await updateSettings({ searchCookie: "" })
+		return c.json({ settings: present(updated) })
 	})
 
 	app.put("/", async (c) => {
@@ -379,6 +450,17 @@ export function createSettingsApp(): Hono {
 			patch.proxyApiKey === undefined || patch.proxyApiKey === KEY_MASK || patch.proxyApiKey === ""
 		) {
 			delete patch.proxyApiKey
+		}
+
+		// Same rule for the search cookie, for the same reason: the console resends
+		// every field it knows about on every save, so a masked value arriving back
+		// must mean "unchanged" rather than "clear it". Clearing is a deliberate act
+		// with its own route.
+		if (
+			patch.searchCookie === undefined || patch.searchCookie === KEY_MASK ||
+			patch.searchCookie.trim() === ""
+		) {
+			delete patch.searchCookie
 		}
 
 		// Measured on the merged record, after the backfills above: what matters is

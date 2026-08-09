@@ -26,9 +26,10 @@ Deno.test("chat composer textarea stays borderless when focused", async () => {
 	const htmlResponse = await createStaticApp().request("http://localhost/ui/chat.html")
 	assertEquals(htmlResponse.status, 200)
 	const html = await htmlResponse.text()
-	assertStringIncludes(html, "/ui/chat.css?v=20260807-2")
-	assertStringIncludes(html, "/ui/refresh.css?v=20260807-2")
-	assertStringIncludes(html, "/ui/chat.js?v=20260807-3")
+	assertStringIncludes(html, "/ui/chat.css?v=20260809-5")
+	assertStringIncludes(html, "/ui/refresh.css?v=20260809-3")
+	assertStringIncludes(html, "/ui/chat.js?v=20260809-2")
+	assertStringIncludes(html, "/ui/chat-boot.js?v=20260808-1")
 })
 
 Deno.test("admin channel layout keeps long fields full-width and mobile controls in flow", async () => {
@@ -44,7 +45,7 @@ Deno.test("admin channel layout keeps long fields full-width and mobile controls
 	])
 	assertStringIncludes(html, "/ui/style.css?v=20260805-25")
 	assertStringIncludes(html, "/ui/refresh.css?v=20260804-8")
-	assertStringIncludes(html, "/ui/app.js?v=20260807-1")
+	assertStringIncludes(html, "/ui/app.js?v=20260808-1")
 	assertEquals(html.match(/channel-connection-field/g)?.length, 3)
 	assertStringIncludes(style, ".channel-manual-panel > .channel-connection-field,")
 	assertStringIncludes(style, ".settings-switch {")
@@ -148,11 +149,27 @@ Deno.test("chat UI renders a compact durable ask-user interaction", async () => 
 	assertStringIncludes(html, 'class="ask-user-dock-slot"')
 	assertStringIncludes(html, "'is-asking': askPresentationVisible")
 	assertStringIncludes(cssNoComments, ".composer-island.is-asking")
-	// One surface has three intentional widths: resting, focused and asking. The
-	// largest state gives the question room without detaching it from the composer.
+	// Preserve the deliberately compact resting field and its smooth expansion.
+	// Floating secondary surfaces must not flatten these three visual states.
 	assertStringIncludes(refresh, "width: min(480px, 100%)")
 	assertStringIncludes(refresh, "width: min(720px, 100%)")
 	assertStringIncludes(refresh, "width: min(860px, 100%)")
+	assertStringIncludes(
+		refresh,
+		"width var(--island-duration, 420ms) var(--island-ease, cubic-bezier(0.32, 0.72, 0, 1))",
+	)
+	assertStringIncludes(
+		refresh,
+		"transition: height var(--island-duration, 420ms)",
+	)
+	assertStringIncludes(refresh, "width: 28px")
+	assertStringIncludes(refresh, "width: 34px")
+	assertStringIncludes(html, 'class="sidebar-scrim"')
+	assertStringIncludes(html, "modelsFailed ? '模型加载失败'")
+	assertStringIncludes(js, "async reloadModels()")
+	assertStringIncludes(js, "closeMobileSidebar")
+	assertStringIncludes(html, 'class="runtime-fallback"')
+	assertStringIncludes(js, 'dataset.chatRuntime = "ready"')
 	assertStringIncludes(refresh, "scrollbar-width: none !important")
 	assertStringIncludes(refresh, "@keyframes chat-message-in")
 	assertStringIncludes(refresh, ".msg-row.is-latest")
@@ -209,21 +226,21 @@ Deno.test("chat UI renders a compact durable ask-user interaction", async () => 
 	assertStringIncludes(css, ".image-preview-stage img")
 	assertStringIncludes(refresh, "@keyframes composer-send-ready")
 	assertStringIncludes(refresh, "@keyframes composer-asset-in")
-	assertStringIncludes(html, 'class="reference-strip"')
-	assertStringIncludes(html, 'class="reference-strip-slot"')
-	assertStringIncludes(html, 'x-ref="referenceStripSlot"')
-	assertStringIncludes(html, 'x-ref="referenceStrip"')
+	assertEquals(html.includes('class="reference-strip"'), false)
+	assertEquals(html.includes('class="reference-strip-slot"'), false)
+	assertStringIncludes(html, 'class="composer-assets-popover"')
 	assertStringIncludes(html, "removeSelectedAsset(asset.id, $el.closest('.asset-chip'))")
 	assertStringIncludes(html, 'class="composer-action-slot"')
 	assertStringIncludes(html, 'x-transition:enter="composer-action-enter"')
 	assertStringIncludes(html, 'x-transition:enter="ui-collapse-enter"')
 	assertStringIncludes(html, 'x-transition:enter="toast-motion-enter"')
 	assertStringIncludes(html, 'x-transition:enter="loading-overlay-enter"')
-	assertStringIncludes(html, 'x-transition:enter="reasoning-menu-enter"')
+	assertStringIncludes(html, 'class="settings-status"')
+	assertEquals(html.includes('class="reasoning-options"'), false)
 	assertStringIncludes(html, 'x-transition:enter="editor-modal-enter"')
-	assertStringIncludes(html, 'class="composer-status-slot"')
+	assertEquals(html.includes('class="composer-status-slot"'), false)
+	assertEquals(html.includes('class="input-hint composer-shortcuts"'), false)
 	assertStringIncludes(html, 'class="attach-icon-slot"')
-	assertStringIncludes(html, 'x-transition:enter="attach-icon-enter"')
 	assertStringIncludes(refresh, ".ui-collapse-enter")
 	assertStringIncludes(refresh, ".composer-action-enter-start")
 	assertStringIncludes(refresh, ".toast-motion-enter-start")
@@ -233,9 +250,6 @@ Deno.test("chat UI renders a compact durable ask-user interaction", async () => 
 	assertStringIncludes(js, "await nextPaint()")
 	assertStringIncludes(js, "shouldAnimateSwap ? waitForConversationExit()")
 	assertStringIncludes(css, ".toggle-icon-enter-start")
-	assertStringIncludes(css, ".level-icon-enter-start")
-	assertStringIncludes(css, ".reasoning-menu-enter-start")
-	assertStringIncludes(css, ".status-text-enter-start")
 	assertStringIncludes(css, ".attach-icon-enter-start")
 	assertStringIncludes(css, ".editor-primary-label")
 	assertStringIncludes(css, ".cursor::after")
@@ -243,8 +257,6 @@ Deno.test("chat UI renders a compact durable ask-user interaction", async () => 
 	assertStringIncludes(js, "messageVisualState(msg)")
 	assertStringIncludes(css, ".message-content-outgoing")
 	assertStringIncludes(js, "animateListRemoval(element, mutate)")
-	assertStringIncludes(js, "containedReferenceStrip")
-	assertStringIncludes(js, "syncReferenceStripHeight()")
 	assertStringIncludes(js, "textRenderTimers")
 	assertStringIncludes(html, 'x-transition:enter="message-actions-enter"')
 	assertStringIncludes(css, ".msg-actions.message-actions-enter-start")
@@ -253,33 +265,20 @@ Deno.test("chat UI renders a compact durable ask-user interaction", async () => 
 	assertStringIncludes(js, "askPresentationSlot()")
 	assertStringIncludes(js, "this.$refs.askDockSlot || null")
 	assertStringIncludes(css, ".ask-user-dock-slot.is-resizing")
-	assertStringIncludes(css, ".reference-strip-slot.is-open")
 	assertEquals(js.includes("ensureJumpButton()"), false)
 	assertEquals(js.includes("syncJumpButton()"), false)
-	const shortcutRule = refresh.match(/\.input-area \.composer-shortcuts\s*\{([^}]*)\}/)?.[1] ?? ""
-	assertStringIncludes(shortcutRule, "display: none !important")
-	// The island owns both the open/close shape and opacity, so the question unfolds
-	// from the fixed composer rather than appearing as a card in the transcript.
+	// The question is a popover; it must never open a grid row in the composer.
 	assertStringIncludes(css, "--island-duration:")
 	assertStringIncludes(css, "--island-ease:")
 	assertEquals(css.includes("@keyframes ask-user-rise"), false)
-	assertStringIncludes(css, "grid-template-rows: 0fr")
-	assertStringIncludes(css, "grid-template-rows: 1fr")
 	assertStringIncludes(html, 'class="ask-user-dock-slot"')
 	assertStringIncludes(css, ".composer-island > .ask-user-dock-slot")
 	assertEquals(css.includes("clip-path: inset(100% 0 0 round 24px)"), false)
-	// The grid row only clips the reveal; scrolling stays on its inner dock.
-	const slotRule =
-		cssNoComments.match(/\n\.composer-island > \.ask-user-dock-slot \{([^}]*)\}/)?.[1] ?? ""
-	const openSlotRule = cssNoComments.match(
-		/\n\.composer-island\.is-asking > \.ask-user-dock-slot \{([^}]*)\}/,
+	const floatingSlotRule = refresh.match(
+		/\.input-area \.composer-island > \.ask-user-dock-slot \{([^}]*)\}/,
 	)?.[1] ?? ""
-	assertStringIncludes(slotRule, "display: grid")
-	assertStringIncludes(slotRule, "grid-template-rows: 0fr")
-	assertStringIncludes(openSlotRule, "grid-template-rows: 1fr")
-	assertStringIncludes(slotRule, "overflow: clip")
-	assertEquals(/overflow-y:\s*auto/.test(slotRule), false)
-	assertEquals(slotRule.includes("max-height"), false)
+	assertStringIncludes(floatingSlotRule, "position: absolute")
+	assertStringIncludes(floatingSlotRule, "bottom: calc(100% + 10px)")
 	const dockRule = cssNoComments.match(/\n\.ask-user-dock \{([^}]*)\}/)?.[1] ?? ""
 	assertStringIncludes(dockRule, "max-height: min(60dvh, 640px)")
 	assertStringIncludes(dockRule, "overflow-y: auto")
@@ -303,14 +302,52 @@ Deno.test("chat UI renders a compact durable ask-user interaction", async () => 
 	assertStringIncludes(js, "const measured = el.scrollHeight")
 	assertStringIncludes(refresh, ".input-area .composer-island:not(.is-asking):focus-within")
 	assertStringIncludes(refresh, ".input-area .composer-island.is-asking:focus-within")
-	// The island must NOT clip its overflow. The reasoning-effort menu is absolutely
-	// positioned above the composer, so `overflow: hidden` here silently cut it off
-	// entirely — the button toggled its state and nothing was ever painted. The dock's
-	// slot does the clipping the height animation actually needs.
+	// The island must not clip the ask-user reveal or the composer's focus treatment.
+	// The dock slot owns the clipping needed by its height animation.
 	const composerIslandRule = cssNoComments.match(/\n\.composer-island \{([^}]*)\}/)?.[1] ?? ""
 	assertEquals(composerIslandRule.includes("grid-template-rows"), false)
 	assertEquals(/\boverflow[^;]*:\s*hidden/.test(composerIslandRule), false)
+	assertStringIncludes(html, 'class="reasoning-control"')
+	assertStringIncludes(html, 'class="reasoning-menu"')
+	assertEquals(html.includes('class="reasoning-btn-label"'), false)
+	assertStringIncludes(html, 'class="web-search-btn composer-tool-btn"')
+	assertStringIncludes(html, `:aria-pressed="webSearch ? 'true' : 'false'"`)
+	assertStringIncludes(html, 'class="composer-assets-popover"')
+	assertEquals((html.match(/id="reasoning-menu"/g) || []).length, 1)
+	assertEquals(html.includes('class="save-btn"'), false)
+	for (
+		const staleSelector of [
+			".sys-toggle",
+			".sys-panel",
+			".save-btn",
+		]
+	) {
+		assertEquals(css.includes(staleSelector), false)
+		assertEquals(refresh.includes(staleSelector), false)
+	}
+	assertStringIncludes(css, ".settings-status.is-error")
+	assertStringIncludes(css, ".conversation-settings")
+	assertStringIncludes(css, ".reasoning-control")
+	assertStringIncludes(css, ".reasoning-btn")
 	assertStringIncludes(css, ".reasoning-menu")
+	const assetsRule = cssNoComments.match(/\.composer-assets-popover \{([^}]*)\}/)?.[1] ?? ""
+	assertStringIncludes(assetsRule, "position: absolute")
+	assertStringIncludes(assetsRule, "bottom: calc(100% + 10px)")
+	const errorRule = cssNoComments.match(/\.error-banner \{([^}]*)\}/)?.[1] ?? ""
+	assertStringIncludes(errorRule, "position: fixed")
+	const settingsRule = cssNoComments.match(/\.conversation-settings \{([^}]*)\}/)?.[1] ?? ""
+	assertStringIncludes(settingsRule, "position: absolute")
+	assertStringIncludes(settingsRule, "overflow-y: auto")
+	assertEquals(settingsRule.includes("flex-shrink"), false)
+	assertStringIncludes(html, 'class="settings-popover-control"')
+	assertStringIncludes(html, 'x-transition:enter="settings-popover-enter"')
+	assertStringIncludes(refresh, ".settings-status.is-idle")
+	assertStringIncludes(refresh, 'content: "最近对话"')
+	assertEquals(refresh.includes('content: "RECENT"'), false)
+	assertEquals(css.includes("#8b5cf6"), false)
+	assertStringIncludes(js, "scheduleSettingsSave(delayMs = 550)")
+	assertStringIncludes(js, "async flushSettingsSave()")
+	assertStringIncludes(js, "if (!(await this.flushSettingsSave()))")
 	// A global `transition-duration: 0.01ms !important` for reduced motion flattened
 	// every transition on the page, including the island's expansion — which is why no
 	// amount of curve or duration tuning was visible on a machine with Windows

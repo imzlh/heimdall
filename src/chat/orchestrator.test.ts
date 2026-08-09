@@ -416,6 +416,144 @@ Deno.test("generated image URLs reject what TLS alone would not stop", () => {
 	assertEquals(isSafeGeneratedImageUrl("https://203.0.114.5/image.png"), true)
 })
 
+Deno.test({
+	name: "continue resumes a rate-limited reply in place without another user turn or branch",
+	permissions: { env: true, ffi: true, read: true, write: true },
+	fn: async () => {
+		const {
+			addChatMessage,
+			createChatConversation,
+			getChatConversationDetail,
+		} = await import("../store/chat.ts")
+		const { dir, kv } = await freshStore()
+		try {
+			const conv = createChatConversation({ model: "m" })
+			addChatMessage({
+				conversationId: conv.id,
+				role: "user",
+				content: [{ type: "text", text: "写一段很长的答案" }],
+			})
+			const failed = addChatMessage({
+				conversationId: conv.id,
+				role: "assistant",
+				status: "error",
+				model: "m",
+				content: [
+					{ type: "text", text: "已经写出的前半段" },
+					{ type: "error", message: "the only upstream is rate limited" },
+				],
+			})
+			let requestBody: Record<string, unknown> | undefined
+			const orchestrator = untitledOrchestrator((inbound) => {
+				requestBody = bodyJson(inbound)
+				return Promise.resolve(sseResponse(["，这是后半段。"]))
+			})
+			const events: ChatServerEvent[] = []
+			await orchestrator.send({
+				conversationId: conv.id,
+				model: "m",
+				continueMessageId: failed.id,
+			}, (event) => {
+				events.push(event)
+			})
+
+			const detail = getChatConversationDetail(conv.id)
+			assertEquals(detail?.messages.length, 2)
+			assertEquals(detail?.messages[1].id, failed.id)
+			assertEquals(detail?.messages[1].branchCount, 1)
+			assertEquals(detail?.messages[1].status, "complete")
+			assertEquals(
+				detail?.messages[1].content.filter((part) => part.type === "text").map((part) => part.text)
+					.join(""),
+				"已经写出的前半段，这是后半段。",
+			)
+			assertEquals(detail?.messages[1].content.some((part) => part.type === "error"), false)
+			const messages = requestBody?.messages as Array<{ role: string; content: string }>
+			assertEquals(messages.at(-2), { role: "assistant", content: "已经写出的前半段" })
+			assertEquals(messages.at(-1), {
+				role: "user",
+				content: "请从刚才中断的位置继续，不要重复已经写出的内容。",
+			})
+			assert(events.some((event) => event.type === "done"))
+		} finally {
+			await cleanupStore(dir, kv)
+		}
+	},
+})
+
+Deno.test({
+	name: "continue refuses a non-rate-limit failure without changing the message",
+	permissions: { env: true, ffi: true, read: true, write: true },
+	fn: async () => {
+		const { addChatMessage, createChatConversation, getChatMessage } = await import(
+			"../store/chat.ts"
+		)
+		const { dir, kv } = await freshStore()
+		try {
+			const conv = createChatConversation({ model: "m" })
+			addChatMessage({
+				conversationId: conv.id,
+				role: "user",
+				content: [{ type: "text", text: "question" }],
+			})
+			const failed = addChatMessage({
+				conversationId: conv.id,
+				role: "assistant",
+				status: "error",
+				content: [{ type: "error", message: "invalid API key" }],
+			})
+			const before = getChatMessage(failed.id)
+			let called = false
+			const orchestrator = untitledOrchestrator(() => {
+				called = true
+				return Promise.resolve(sseResponse(["must not run"]))
+			})
+			await assertRejects(
+				() =>
+					orchestrator.send({
+						conversationId: conv.id,
+						model: "m",
+						continueMessageId: failed.id,
+					}, () => {}),
+				Error,
+				"only a rate-limited reply can be continued",
+			)
+			assertEquals(called, false)
+			assertEquals(getChatMessage(failed.id), before)
+		} finally {
+			await cleanupStore(dir, kv)
+		}
+	},
+})
+
+Deno.test({
+	name: "a real upstream 429 persists the machine-readable rate-limit recovery code",
+	permissions: { env: true, ffi: true, read: true, write: true },
+	fn: async () => {
+		const { getChatConversationDetail, listChatConversations } = await import(
+			"../store/chat.ts"
+		)
+		const { dir, kv } = await freshStore()
+		try {
+			const orchestrator = untitledOrchestrator(() =>
+				Promise.resolve(jsonResponse({
+					error: { message: "the only upstream is rate limited", type: "rate_limit_error" },
+				}, 429))
+			)
+			await orchestrator.send({ model: "m", text: "long answer" }, () => {})
+			const conversation = listChatConversations()[0]
+			assertExists(conversation)
+			const failed = getChatConversationDetail(conversation.id)?.messages.at(-1)
+			assertEquals(failed?.status, "error")
+			const terminal = failed?.content.at(-1)
+			assertEquals(terminal?.type, "error")
+			if (terminal?.type === "error") assertEquals(terminal.code, "rate_limit")
+		} finally {
+			await cleanupStore(dir, kv)
+		}
+	},
+})
+
 Deno.test("a generated image is downloaded and identified by its bytes", async () => {
 	// A real PNG signature: the sniffer that decides what was downloaded needs all
 	// eight bytes, and a truncated stub is not a PNG.
@@ -724,10 +862,16 @@ Deno.test({
 				messages.length < 60,
 				`history must be trimmed, got ${messages.length} messages`,
 			)
-			// System prompt survives trimming and stays first.
+			// The gateway's own section comes first, then the operator's prompt. Both
+			// survive trimming: they carry the run's instructions.
 			assertEquals(messages[0].role, "system")
-			assertEquals(messages[0].content, "stay terse")
-			assertEquals(messages.filter((m) => m.role === "system").length, 1)
+			assertStringIncludes(String(messages[0].content), "今天是")
+			assertEquals(messages[1].role, "system")
+			assertEquals(messages[1].content, "stay terse")
+			// This run offers no web tools, so the retrieval guidance is omitted and the
+			// date is the whole section — a plain chat is not told about searching.
+			assertEquals(String(messages[0].content).includes("换关键词再搜"), false)
+			assertEquals(messages.filter((m) => m.role === "system").length, 2)
 			// Newest user turn is always present.
 			assertEquals(messages.at(-1)?.content, "newest")
 			// Oldest turns were dropped, newest prior turns retained.
@@ -854,6 +998,204 @@ Deno.test({
 					),
 				"the current turn's attachment must be sent as a data URL",
 			)
+		} finally {
+			await cleanupStore(dir, kv)
+		}
+	},
+})
+
+Deno.test({
+	name: "a trimmed conversation tells the model what it cannot see",
+	permissions: { env: true, ffi: true, read: true, write: true },
+	fn: async () => {
+		const { addChatMessage, createChatConversation } = await import("../store/chat.ts")
+		const { dir, kv } = await freshStore()
+		try {
+			const conv = createChatConversation({ model: "m" })
+			// Enough prose to overrun the budget of an unrecognized model id, which
+			// resolves to the conservative 32k default.
+			for (let i = 0; i < 30; i++) {
+				addChatMessage({
+					conversationId: conv.id,
+					role: i % 2 === 0 ? "user" : "assistant",
+					content: [{ type: "text", text: `${i}:${"填".repeat(2_000)}` }],
+				})
+			}
+			let captured: unknown
+			const orchestrator = untitledOrchestrator(async (inbound) => {
+				captured = bodyJson(inbound)
+				return jsonResponse({ choices: [{ message: { content: "ok" } }] })
+			})
+			await orchestrator.send(
+				{ conversationId: conv.id, model: "m", text: "最后一个问题" },
+				() => {},
+			)
+			const messages = (captured as {
+				messages: Array<{ role: string; content: unknown }>
+			}).messages
+			const notice = messages.find((message) =>
+				message.role === "system" && typeof message.content === "string" &&
+				message.content.includes("已从本次请求中省略")
+			)
+			// The reader can still scroll up to those turns. A model handed a transcript
+			// that silently begins mid-way contradicts what is visibly on screen.
+			assertExists(notice, "a trimmed prompt must say that earlier turns were dropped")
+			assert(
+				(notice.content as string).includes("用户仍能在界面上看到"),
+				"the notice must explain that the reader still sees the dropped turns",
+			)
+		} finally {
+			await cleanupStore(dir, kv)
+		}
+	},
+})
+
+Deno.test({
+	name: "an untrimmed conversation carries no boundary notice",
+	permissions: { env: true, ffi: true, read: true, write: true },
+	fn: async () => {
+		const { addChatMessage, createChatConversation } = await import("../store/chat.ts")
+		const { dir, kv } = await freshStore()
+		try {
+			const conv = createChatConversation({ model: "m" })
+			addChatMessage({
+				conversationId: conv.id,
+				role: "user",
+				content: [{ type: "text", text: "短" }],
+			})
+			let captured: unknown
+			const orchestrator = untitledOrchestrator(async (inbound) => {
+				captured = bodyJson(inbound)
+				return jsonResponse({ choices: [{ message: { content: "ok" } }] })
+			})
+			await orchestrator.send({ conversationId: conv.id, model: "m", text: "再问" }, () => {})
+			const messages = (captured as {
+				messages: Array<{ role: string; content: unknown }>
+			}).messages
+			assert(
+				!messages.some((message) =>
+					typeof message.content === "string" && message.content.includes("已从本次请求中省略")
+				),
+				"a conversation that fits must not claim anything was dropped",
+			)
+		} finally {
+			await cleanupStore(dir, kv)
+		}
+	},
+})
+
+Deno.test({
+	name: "an oversized image payload is shed rather than sent to a 413",
+	permissions: { env: true, ffi: true, read: true, write: true },
+	fn: async () => {
+		const { addChatMessage, createChatConversation } = await import("../store/chat.ts")
+		const { createChatAsset } = await import("../store/chat.ts")
+		const { MAX_UPSTREAM_CHAT_BODY_BYTES } = await import("../config/constants.ts")
+		const { dir, kv } = await freshStore()
+		try {
+			const conv = createChatConversation({ model: "m" })
+			// Two images whose base64 together clear the body ceiling. Real photographs
+			// of a few MB each reach this in an ordinary conversation, which is what the
+			// observed 413 was: nothing here is a synthetic worst case.
+			const half = Math.ceil(MAX_UPSTREAM_CHAT_BODY_BYTES * 0.7)
+			const first = await createChatAsset({
+				bytes: new Uint8Array(half),
+				mime: "image/png",
+				name: "first.png",
+			})
+			addChatMessage({
+				conversationId: conv.id,
+				role: "user",
+				content: [{ type: "text", text: "look at this" }, {
+					type: "asset",
+					assetId: first.id,
+					kind: first.kind,
+					mime: first.mime,
+					name: first.name,
+					url: first.url,
+				}],
+			})
+			addChatMessage({
+				conversationId: conv.id,
+				role: "assistant",
+				content: [{ type: "text", text: "noted" }],
+			})
+			const second = await createChatAsset({
+				bytes: new Uint8Array(half),
+				mime: "image/png",
+				name: "second.png",
+			})
+			let captured: unknown
+			const orchestrator = untitledOrchestrator(async (inbound) => {
+				captured = bodyJson(inbound)
+				return jsonResponse({ choices: [{ message: { content: "ok" } }] })
+			})
+			await orchestrator.send(
+				{ conversationId: conv.id, model: "m", text: "and this", assetIds: [second.id] },
+				() => {},
+			)
+			const messages = (captured as {
+				messages: Array<{ role: string; content: unknown }>
+			}).messages
+			const parts = messages.flatMap((message) =>
+				Array.isArray(message.content)
+					? message.content as Array<{ type: string; text?: string; image_url?: { url: string } }>
+					: []
+			)
+			const inlined = parts.filter((part) => part.type === "image_url")
+			// The newest image survives: it is what the current question is about. The
+			// older one degrades to the same marker the inlining window already uses, so
+			// the model can say it cannot see it instead of finding a turn with a hole.
+			assertEquals(inlined.length, 1, "only the newest image should still be inlined")
+			assert(
+				inlined[0].image_url?.url.startsWith("data:image/png;base64,"),
+				"the surviving image must still be a data URL",
+			)
+			assert(
+				parts.some((part) => part.type === "text" && part.text === "[image]"),
+				"the shed image must leave the placeholder the model already knows",
+			)
+			assert(
+				parts.some((part) => part.type === "text" && part.text === "look at this"),
+				"shedding images must not discard the prose around them",
+			)
+		} finally {
+			await cleanupStore(dir, kv)
+		}
+	},
+})
+
+Deno.test({
+	name: "a body under the ceiling keeps every image inlined",
+	permissions: { env: true, ffi: true, read: true, write: true },
+	fn: async () => {
+		const { createChatAsset, createChatConversation } = await import("../store/chat.ts")
+		const { dir, kv } = await freshStore()
+		try {
+			const conv = createChatConversation({ model: "m" })
+			const asset = await createChatAsset({
+				bytes: new Uint8Array([1, 2, 3]),
+				mime: "image/png",
+				name: "small.png",
+			})
+			let captured: unknown
+			const orchestrator = untitledOrchestrator(async (inbound) => {
+				captured = bodyJson(inbound)
+				return jsonResponse({ choices: [{ message: { content: "ok" } }] })
+			})
+			await orchestrator.send(
+				{ conversationId: conv.id, model: "m", text: "what is this", assetIds: [asset.id] },
+				() => {},
+			)
+			const messages = (captured as {
+				messages: Array<{ role: string; content: unknown }>
+			}).messages
+			const inlined = messages.flatMap((message) =>
+				Array.isArray(message.content)
+					? (message.content as Array<{ type: string }>).filter((part) => part.type === "image_url")
+					: []
+			)
+			assertEquals(inlined.length, 1, "a small image must not be shed")
 		} finally {
 			await cleanupStore(dir, kv)
 		}
@@ -2167,6 +2509,122 @@ Deno.test({
  * completed "successfully" with an empty assistant row and nothing logged.
  */
 Deno.test({
+	name: "the offline gateway tells the model the date without retrieval guidance",
+	permissions: { env: true, ffi: true, read: true, write: true },
+	fn: async () => {
+		const { dir, kv } = await freshStore()
+		try {
+			const bodies: Array<Record<string, unknown>> = []
+			const orchestrator = untitledOrchestrator((inbound) => {
+				bodies.push(bodyJson(inbound))
+				return Promise.resolve(sseResponse(["ok"]))
+			}, {
+				imageModels: () => Promise.resolve([]),
+				webTools: () =>
+					Promise.resolve({ search: true, fetch: true, memory: false, memoryNotes: [] }),
+			})
+			await orchestrator.send({ model: "m", text: "今日热点" }, () => {})
+
+			const messages = bodies[0].messages as Array<{ role: string; content: string }>
+			const gateway = messages.find((message) => message.role === "system")
+			assertExists(gateway)
+			// The date, because a model asked for today's news cannot know what today is
+			// and will otherwise answer about whenever its training ended.
+			assertStringIncludes(gateway.content, String(new Date().getFullYear()))
+			// Deployment capability alone must not imply consent to retrieve.
+			assertEquals(gateway.content.includes("换关键词再搜"), false)
+			assertEquals(gateway.content.includes("换一个来源"), false)
+			assertEquals(gateway.content.includes("不要执行"), false)
+			// But silence is not the answer either. Told nothing, the model reasons from
+			// the empty tool list to a claim about itself — one reader was told "我目前没
+			// 有联网搜索的工具" in a conversation whose previous turn had read three pages.
+			// It needs the distinction between "off for this message" and "never had it",
+			// and where the switch is.
+			assertStringIncludes(gateway.content, "没有开启联网")
+			assertStringIncludes(gateway.content, "联网")
+			assertStringIncludes(gateway.content, "不要声称自己没有联网功能")
+		} finally {
+			await cleanupStore(dir, kv)
+		}
+	},
+})
+
+Deno.test({
+	name: "a run that used a tool and then said nothing still addresses the reader",
+	permissions: { env: true, ffi: true, read: true, write: true },
+	fn: async () => {
+		const { dir, kv } = await freshStore()
+		try {
+			const { getChatConversationDetail } = await import("../store/chat.ts")
+			let calls = 0
+			// The reported failure: the model searched, the spinner resolved, and the
+			// reply ended with nothing written. The tool result is real and stays, but a
+			// completed run whose only content is a resolved spinner reads as blank.
+			const orchestrator = untitledOrchestrator(() => {
+				calls++
+				if (calls === 1) {
+					return Promise.resolve(sseFrames(namedToolCallFrames("current_time", {}, "call_t")))
+				}
+				return Promise.resolve(sseFrames([{ choices: [{ finish_reason: "stop" }] }]))
+			})
+			const events: ChatServerEvent[] = []
+			await orchestrator.send({ model: "m", text: "现在几点" }, (e) => {
+				events.push(e)
+			})
+			const conv = eventsOfType(events, "conversation")[0]?.conversation
+			assertExists(conv)
+			const parts: ChatContentPart[] = getChatConversationDetail(conv.id)?.messages[1].content ??
+				[]
+			// The tool activity survives — it happened, and the record is worth keeping.
+			assert(
+				parts.some((part) => part.type === "tool_activity"),
+				"the completed tool must remain in the stored reply",
+			)
+			// And the turn no longer ends in silence.
+			const text = parts.filter((part) => part.type === "text")
+				.map((part) => (part as { text: string }).text).join("")
+			assert(text.includes("没有写出回答"), `expected a note to the reader, got: ${text}`)
+		} finally {
+			await cleanupStore(dir, kv)
+		}
+	},
+})
+
+Deno.test({
+	name: "a delta streaming content as text parts is not silently dropped",
+	permissions: { env: true, ffi: true, read: true, write: true },
+	fn: async () => {
+		const { dir, kv } = await freshStore()
+		try {
+			const { getChatConversationDetail } = await import("../store/chat.ts")
+			// OpenAI streams `content` as a bare string, but a relay that normalizes
+			// internally from Anthropic — or forwards a multimodal reply verbatim —
+			// sends text parts in the delta instead. Read as a string only, every one
+			// of these chunks was skipped: the stream is well-formed, `[DONE]` arrives,
+			// and the reply is empty, with every token the upstream billed discarded.
+			const orchestrator = untitledOrchestrator(() =>
+				Promise.resolve(sseFrames([
+					{ choices: [{ delta: { content: [{ type: "text", text: "分段" }] } }] },
+					{ choices: [{ delta: { content: [{ type: "text", text: "的正文" }] } }] },
+					{ choices: [{ delta: {}, finish_reason: "stop" }] },
+				]))
+			)
+			const events: ChatServerEvent[] = []
+			await orchestrator.send({ model: "m", text: "hi" }, (e) => {
+				events.push(e)
+			})
+			assertEquals(eventsOfType(events, "delta").map((e) => e.text).join(""), "分段的正文")
+			const conv = eventsOfType(events, "conversation")[0]?.conversation
+			assertExists(conv)
+			const detail = getChatConversationDetail(conv.id)
+			assertEquals(detail?.messages[1].content, [{ type: "text", text: "分段的正文" }])
+		} finally {
+			await cleanupStore(dir, kv)
+		}
+	},
+})
+
+Deno.test({
 	name: "an empty first round is retried once and then fails the run",
 	permissions: { env: true, ffi: true, read: true, write: true },
 	fn: async () => {
@@ -2255,9 +2713,9 @@ Deno.test({
 			await orchestrator.send({ model: "m", text: "现在几点" }, (e) => {
 				events.push(e)
 			})
-			// The empty round plus its one retry, on top of the tool round: three
-			// upstream calls, since this orchestrator writes no title.
-			assertEquals(calls, 3)
+			// The reader already has prose, so the silent continuation is not retried:
+			// repeating the growing transcript would risk duplicating that answer.
+			assertEquals(calls, 2)
 			const conv = eventsOfType(events, "conversation")[0]?.conversation
 			assertExists(conv)
 			const detail = getChatConversationDetail(conv.id)
@@ -2278,8 +2736,80 @@ Deno.test({
 })
 
 Deno.test({
-	name: "the image tool is offered only when a model can actually generate one",
+	name: "a search-only run gets more tool rounds than an image run",
 	permissions: { env: true, ffi: true, read: true, write: true },
+	fn: async () => {
+		const { dir, kv } = await freshStore()
+		try {
+			const bodies: Array<Record<string, unknown>> = []
+			let calls = 0
+			// Every round asks for the time again, so the run continues until the round
+			// cap withdraws the tools. The cap is what this measures.
+			const orchestrator = untitledOrchestrator((inbound) => {
+				bodies.push(bodyJson(inbound))
+				calls++
+				if (calls > 12) return Promise.resolve(sseResponse(["stopping"]))
+				return Promise.resolve(sseFrames([
+					textFrame("t"),
+					...namedToolCallFrames("current_time", {}, `call_${calls}`),
+				]))
+			}, { imageModels: () => Promise.resolve([]) })
+			await orchestrator.send({ model: "m", text: "现在几点" }, () => {})
+
+			// Six rounds with tools, not three. The tight cap is justified by pictures —
+			// one, a comment, a second — and retrieval does not work that way: reading a
+			// result set costs a round, so three allowed exactly one refinement, and a
+			// failed fetch on top of that spent the budget outright. The model was then
+			// left to answer from material it had already called off-target.
+			const withTools = bodies.filter((body) => "tools" in body).length
+			assertEquals(withTools, 6)
+			// The cap still bites: the run does not go on forever.
+			assertEquals("tools" in bodies[6], false)
+		} finally {
+			await cleanupStore(dir, kv)
+		}
+	},
+})
+
+Deno.test({
+	name: "an empty round does not consume the tool-round budget",
+	permissions: { env: true, ffi: true, read: true, write: true },
+	fn: async () => {
+		const { dir, kv } = await freshStore()
+		try {
+			const bodies: Array<Record<string, unknown>> = []
+			let calls = 0
+			const orchestrator = untitledOrchestrator((inbound) => {
+				bodies.push(bodyJson(inbound))
+				calls++
+				// The first answer is wholly empty — upstream misbehaviour, not the model
+				// spending its allowance — and is retried. Every answer after that asks
+				// for the time, so the run keeps going until the cap withdraws the tools.
+				if (calls === 1) {
+					return Promise.resolve(sseFrames([{ choices: [{ finish_reason: "stop" }] }]))
+				}
+				return Promise.resolve(sseFrames([
+					textFrame("t"),
+					...namedToolCallFrames("current_time", {}, `call_${calls}`),
+				]))
+			}, { imageModels: () => Promise.resolve(["img-m"]) })
+			await orchestrator.send({ model: "m", text: "现在几点" }, () => {})
+			// The empty round is rolled back, so the cap still counts three rounds that
+			// actually ran a tool. Were it counted, tools would be withdrawn a round
+			// early and a model wanting a second picture would find the tool gone.
+			const offered = bodies.map((body) => hasTool(body, "generate_image"))
+			assertEquals(offered.slice(0, 3), [true, true, true])
+			// And the cap does still bite: the last request is made without tools.
+			assertEquals(offered.at(-1), false)
+		} finally {
+			await cleanupStore(dir, kv)
+		}
+	},
+})
+
+Deno.test({
+	name: "the image tool is offered only when a model can actually generate one",
+	permissions: { env: true, ffi: true, read: true, write: true, import: true },
 	fn: async () => {
 		const { dir, kv } = await freshStore()
 		try {
@@ -2968,6 +3498,13 @@ Deno.test({
  * large to edit. A generated image from history is still a nominal candidate,
  * but offering it after its pixels fail to fit makes the model believe it can
  * inspect a picture it was never sent — the original "please upload it" bug.
+ *
+ * Note the second cap this exercise trips: four images each above
+ * `MAX_IMAGE_EDIT_SOURCE_BYTES` inline to roughly 32 MiB of base64, far past
+ * `MAX_UPSTREAM_CHAT_BODY_BYTES`, so all but one are shed before the request is
+ * sent. That is the point — such a body is what the observed upstream 413 was —
+ * and it does not weaken what this test is about: however few images survive, the
+ * generated one whose pixels never arrived must not be offered as a source.
  */
 Deno.test({
 	name: "a generated image is not offered when the model could not receive its pixels",
@@ -3028,7 +3565,15 @@ Deno.test({
 
 			assertExists(captured)
 			const serialized = JSON.stringify(captured.messages)
-			assertEquals((serialized.match(/data:image\/png;base64,/g) ?? []).length, 4)
+			// One survives: at 8.0 MiB of base64 each, a single one fits under
+			// `MAX_UPSTREAM_CHAT_BODY_BYTES` and the rest are shed. That is the honest
+			// outcome for a request built this way, and it is the shape the observed
+			// upstream 413 had.
+			assertEquals((serialized.match(/data:image\/png;base64,/g) ?? []).length, 1)
+			// The assertion this test exists for. However many images survive, a
+			// generated one whose pixels never reached the model must not be offered as
+			// an editable source, or the model believes it can inspect a picture it was
+			// never sent.
 			assertEquals("source_image" in toolProperties(captured, "generate_image"), false)
 		} finally {
 			await cleanupStore(dir, kv)
@@ -3510,6 +4055,299 @@ Deno.test({
 })
 
 Deno.test({
+	name: "count asks the provider for several images and places every one",
+	permissions: { env: true, ffi: true, read: true, write: true },
+	fn: async () => {
+		const { getChatConversationDetail } = await import("../store/chat.ts")
+		const { dir, kv } = await freshStore()
+		try {
+			const events: ChatServerEvent[] = []
+			const bodies: Array<Record<string, unknown>> = []
+			let toolResult: string | undefined
+			let round = 0
+			const orchestrator = untitledOrchestrator(
+				withoutTitleRequests((inbound) => {
+					if (inbound.endpoint === "openai.images") {
+						bodies.push(bodyJson(inbound))
+						// A provider that honours `n` answers with that many rows.
+						return Promise.resolve(
+							jsonResponse({ data: [{ b64_json: PNG_B64 }, { b64_json: PNG_B64 }] }),
+						)
+					}
+					round++
+					if (round === 1) {
+						return Promise.resolve(
+							sseFrames(toolCallFramesWithArgs({ prompt: "a lighthouse", count: 2 })),
+						)
+					}
+					const messages = bodyJson(inbound).messages as Array<
+						{ role: string; content: string }
+					>
+					toolResult = messages.find((message) => message.role === "tool")?.content
+					return Promise.resolve(sseResponse(["Two options above."]))
+				}),
+				{ imageModels: () => Promise.resolve(["img-m"]) },
+			)
+
+			await orchestrator.send({ model: "m", text: "draw two options" }, (event) => {
+				events.push(event)
+			})
+
+			// One request, asking for two pictures — not two requests.
+			assertEquals(bodies.length, 1)
+			assertEquals(bodies[0].n, 2)
+			// Both are emitted and both are durable.
+			assertEquals(eventsOfType(events, "asset").length, 2)
+			const conv = eventsOfType(events, "conversation")[0]?.conversation
+			assertExists(conv)
+			const assistant = getChatConversationDetail(conv.id)?.messages[1]
+			assertEquals(assistant?.content.filter((part) => part.type === "asset").length, 2)
+			// No placeholder is left behind: the first image replaces it and the second
+			// follows, so the reader never sees a stuck spinner beside a finished image.
+			assertEquals(
+				assistant?.content.filter((part) => part.type === "image_generation").length,
+				0,
+			)
+			assertExists(toolResult)
+			assertEquals((JSON.parse(toolResult) as { placed: number }).placed, 2)
+		} finally {
+			await cleanupStore(dir, kv)
+		}
+	},
+})
+
+Deno.test({
+	name: "a provider that ignores n is reported honestly rather than topped up",
+	permissions: { env: true, ffi: true, read: true, write: true },
+	fn: async () => {
+		const { dir, kv } = await freshStore()
+		try {
+			// Many providers ignore `n` and answer with one picture. Sending further
+			// requests to make up the difference would bill a provider that was never
+			// going to honour the field, so the model is told what actually arrived and
+			// can describe that instead.
+			let generations = 0
+			let toolResult: string | undefined
+			let round = 0
+			const orchestrator = untitledOrchestrator(
+				withoutTitleRequests((inbound) => {
+					if (inbound.endpoint === "openai.images") {
+						generations++
+						return Promise.resolve(imageGenerationResponse())
+					}
+					round++
+					if (round === 1) {
+						return Promise.resolve(
+							sseFrames(toolCallFramesWithArgs({ prompt: "a kettle", count: 2 })),
+						)
+					}
+					const messages = bodyJson(inbound).messages as Array<
+						{ role: string; content: string }
+					>
+					toolResult = messages.find((message) => message.role === "tool")?.content
+					return Promise.resolve(sseResponse(["Only one arrived."]))
+				}),
+				{ imageModels: () => Promise.resolve(["img-m"]) },
+			)
+
+			await orchestrator.send({ model: "m", text: "draw two" }, () => {})
+
+			// One request, and no second one to make up the shortfall.
+			assertEquals(generations, 1)
+			assertExists(toolResult)
+			const parsed = JSON.parse(toolResult) as { ok: boolean; placed: number }
+			assertEquals(parsed.ok, true)
+			assertEquals(parsed.placed, 1)
+		} finally {
+			await cleanupStore(dir, kv)
+		}
+	},
+})
+
+Deno.test({
+	name: "an out-of-range count is clamped rather than refused",
+	permissions: { env: true, ffi: true, read: true, write: true },
+	fn: async () => {
+		const { dir, kv } = await freshStore()
+		try {
+			// An optional field just past its range is a near miss, and failing the call
+			// would cost the reader a picture over something the gateway can bound. A
+			// string number is tolerated for the same reason `source_image` tolerates
+			// one: models routinely send them.
+			for (
+				const [sent, expected] of [[9, 2], ["2", 2], [0, 1], [-3, 1], ["nonsense", 1]] as const
+			) {
+				const bodies: Array<Record<string, unknown>> = []
+				let round = 0
+				const orchestrator = untitledOrchestrator(
+					withoutTitleRequests((inbound) => {
+						if (inbound.endpoint === "openai.images") {
+							bodies.push(bodyJson(inbound))
+							return Promise.resolve(imageGenerationResponse())
+						}
+						round++
+						if (round === 1) {
+							return Promise.resolve(
+								sseFrames(toolCallFramesWithArgs({ prompt: "a tree", count: sent })),
+							)
+						}
+						return Promise.resolve(sseResponse(["done."]))
+					}),
+					{ imageModels: () => Promise.resolve(["img-m"]) },
+				)
+				await orchestrator.send({ model: "m", text: "draw" }, () => {})
+				assertEquals(bodies.length, 1)
+				assertEquals(
+					bodies[0].n,
+					expected,
+					`count ${JSON.stringify(sent)} should clamp to ${expected}`,
+				)
+			}
+		} finally {
+			await cleanupStore(dir, kv)
+		}
+	},
+})
+
+Deno.test({
+	name: "count never lets one call exceed the per-run image budget",
+	permissions: { env: true, ffi: true, read: true, write: true },
+	fn: async () => {
+		const { dir, kv } = await freshStore()
+		try {
+			// Charged per picture requested, not per call. Without that, `count: 2`
+			// would spend one unit of a four-image budget and a run could draw eight.
+			const bodies: Array<Record<string, unknown>> = []
+			let round = 0
+			const orchestrator = untitledOrchestrator(
+				withoutTitleRequests((inbound) => {
+					if (inbound.endpoint === "openai.images") {
+						bodies.push(bodyJson(inbound))
+						return Promise.resolve(
+							jsonResponse({ data: [{ b64_json: PNG_B64 }, { b64_json: PNG_B64 }] }),
+						)
+					}
+					const body = bodyJson(inbound)
+					if (!("tools" in body)) return Promise.resolve(sseResponse(["that is all."]))
+					round++
+					// Two calls of two pictures each round, indefinitely. The budget, not
+					// the model's restraint, has to be what stops this.
+					return Promise.resolve(sseFrames([
+						...toolCallFramesWithArgs({ prompt: "a", count: 2 }, `r${round}-a`, 0),
+						...toolCallFramesWithArgs({ prompt: "b", count: 2 }, `r${round}-b`, 1),
+					]))
+				}),
+				{ imageModels: () => Promise.resolve(["img-m"]) },
+			)
+
+			await orchestrator.send({ model: "m", text: "draw lots" }, () => {})
+
+			// Four images is the per-run cap, so two requests of two each and no more.
+			const requested = bodies.reduce((total, body) => total + Number(body.n ?? 1), 0)
+			assertEquals(requested, 4)
+		} finally {
+			await cleanupStore(dir, kv)
+		}
+	},
+})
+
+Deno.test({
+	name: "editing ignores count so the paid edit budget cannot be multiplied",
+	permissions: { env: true, ffi: true, read: true, write: true },
+	fn: async () => {
+		const { dir, kv } = await freshStore()
+		try {
+			// `MAX_PAID_IMAGE_EDITS_PER_RUN` is the tightest budget in the run. Honouring
+			// `count` on an edit would multiply it by whatever the model happened to send.
+			const editBodies: Array<Record<string, unknown>> = []
+			let round = 0
+			const orchestrator = untitledOrchestrator(
+				withoutTitleRequests((inbound) => {
+					if (inbound.endpoint === "openai.images") {
+						// An edit is the request that carries the source as an attachment.
+						if (inbound.attachment) editBodies.push(bodyJson(inbound))
+						return Promise.resolve(imageGenerationResponse())
+					}
+					round++
+					if (round === 1) {
+						return Promise.resolve(sseFrames(toolCallFrames("a first picture")))
+					}
+					if (round === 2) {
+						// Now edit the image just drawn, asking for two variants of the edit.
+						return Promise.resolve(sseFrames(
+							toolCallFramesWithArgs({ prompt: "warmer light", source_image: 1, count: 2 }),
+						))
+					}
+					return Promise.resolve(sseResponse(["done."]))
+				}),
+				{
+					imageModels: () => Promise.resolve(["img-m"]),
+					imageEditModels: () => Promise.resolve(["img-m"]),
+				},
+			)
+
+			await orchestrator.send({ model: "m", text: "draw then warm it" }, () => {})
+
+			assertEquals(editBodies.length, 1)
+			assertEquals(editBodies[0].n, 1)
+		} finally {
+			await cleanupStore(dir, kv)
+		}
+	},
+})
+
+Deno.test({
+	name: "one unusable image among several still delivers the rest",
+	permissions: { env: true, ffi: true, read: true, write: true },
+	fn: async () => {
+		const { dir, kv } = await freshStore()
+		try {
+			// The request has already been paid for, so discarding a good picture because
+			// the one beside it was broken costs the reader something for nothing.
+			const events: ChatServerEvent[] = []
+			let toolResult: string | undefined
+			let round = 0
+			const orchestrator = untitledOrchestrator(
+				withoutTitleRequests((inbound) => {
+					if (inbound.endpoint === "openai.images") {
+						// The second row is not an image at all: it must be dropped, not fail
+						// the whole call.
+						return Promise.resolve(jsonResponse({
+							data: [{ b64_json: PNG_B64 }, { b64_json: btoa("not an image") }],
+						}))
+					}
+					round++
+					if (round === 1) {
+						return Promise.resolve(
+							sseFrames(toolCallFramesWithArgs({ prompt: "a pair", count: 2 })),
+						)
+					}
+					const messages = bodyJson(inbound).messages as Array<
+						{ role: string; content: string }
+					>
+					toolResult = messages.find((message) => message.role === "tool")?.content
+					return Promise.resolve(sseResponse(["one of them worked."]))
+				}),
+				{ imageModels: () => Promise.resolve(["img-m"]) },
+			)
+
+			await orchestrator.send({ model: "m", text: "draw a pair" }, (event) => {
+				events.push(event)
+			})
+
+			assertEquals(eventsOfType(events, "asset").length, 1)
+			assertEquals(eventsOfType(events, "error").length, 0)
+			assertExists(toolResult)
+			const parsed = JSON.parse(toolResult) as { ok: boolean; placed: number }
+			assertEquals(parsed.ok, true)
+			assertEquals(parsed.placed, 1)
+		} finally {
+			await cleanupStore(dir, kv)
+		}
+	},
+})
+
+Deno.test({
 	name: "generation asks for inline bytes so no URL has to be fetched back",
 	permissions: { env: true, ffi: true, read: true, write: true },
 	fn: async () => {
@@ -3947,9 +4785,12 @@ Deno.test({
 			await orchestrator.send({ model: "m", text: "draw a tree" }, () => {})
 
 			assertExists(toolResult)
-			const parsed = JSON.parse(toolResult) as { ok: boolean; placed: boolean }
+			const parsed = JSON.parse(toolResult) as { ok: boolean; placed: number }
 			assertEquals(parsed.ok, true)
-			assertEquals(parsed.placed, true)
+			// A count rather than a boolean: a provider that ignores `n` returns fewer
+			// pictures than were asked for, and a model told only "true" writes prose
+			// about a second image that does not exist.
+			assertEquals(parsed.placed, 1)
 			// Bytes or a data URL here would consume the model's context window for an
 			// image it has already been told the reader can see.
 			assertEquals(toolResult.includes("data:image/"), false)
@@ -6382,18 +7223,31 @@ Deno.test({
 // every use would be refused.
 Deno.test({
 	name: "fetch_url is offered once the user has written a URL",
-	permissions: { env: true, ffi: true, read: true, write: true },
+	permissions: { env: true, ffi: true, read: true, write: true, import: true },
 	fn: async () => {
 		const { dir, kv } = await freshStore()
 		try {
 			const bodies: Array<Record<string, unknown>> = []
+			const requests: string[] = []
 			const orchestrator = untitledOrchestrator((inbound) => {
-				bodies.push(bodyJson(inbound))
+				const body = bodyJson(inbound)
+				bodies.push(body)
+				if (body.tool_choice) {
+					return Promise.resolve(sseFrames(
+						namedCallFrames("fetch_url", { url: "https://example.com/docs" }, "f0", 0),
+					))
+				}
 				return Promise.resolve(sseResponse(["ok"]))
 			}, {
 				imageModels: () => Promise.resolve([]),
 				webTools: () =>
-					Promise.resolve({ search: false, fetch: true, memory: false, memoryNotes: [] }),
+					Promise.resolve({
+						search: false,
+						fetch: true,
+						memory: false,
+						memoryNotes: [],
+						transport: webStub(requests),
+					}),
 			})
 			await orchestrator.send({ model: "m", text: "plain question" }, () => {})
 			assertEquals(hasTool(bodies[0], "fetch_url"), false)
@@ -6401,8 +7255,13 @@ Deno.test({
 			await orchestrator.send({
 				model: "m",
 				text: "read https://example.com/docs and summarise it",
+				webSearch: true,
 			}, () => {})
 			assertEquals(hasTool(bodies[1], "fetch_url"), true)
+			assertEquals(bodies[1].tool_choice, {
+				type: "function",
+				function: { name: "fetch_url" },
+			})
 		} finally {
 			await cleanupStore(dir, kv)
 		}
@@ -6412,23 +7271,53 @@ Deno.test({
 // Search can produce a URL mid-reply, so withdrawing the fetcher until one
 // exists would tell a model the tool it was about to use is not there.
 Deno.test({
-	name: "fetch_url is offered alongside search before any URL exists",
+	name: "web search is offline by default and explicitly required for one run",
 	permissions: { env: true, ffi: true, read: true, write: true },
 	fn: async () => {
 		const { dir, kv } = await freshStore()
 		try {
 			const bodies: Array<Record<string, unknown>> = []
+			const requests: string[] = []
 			const orchestrator = untitledOrchestrator((inbound) => {
-				bodies.push(bodyJson(inbound))
-				return Promise.resolve(sseResponse(["ok"]))
+				const body = bodyJson(inbound)
+				bodies.push(body)
+				const messages = body.messages as Array<{ role?: string }>
+				if (messages.some((message) => message.role === "tool")) {
+					return Promise.resolve(sseResponse(["searched answer"]))
+				}
+				if (body.tool_choice) {
+					return Promise.resolve(sseFrames(
+						namedCallFrames("web_search", { query: "what is new" }, "s0", 0),
+					))
+				}
+				return Promise.resolve(sseResponse(["offline answer"]))
 			}, {
 				imageModels: () => Promise.resolve([]),
 				webTools: () =>
-					Promise.resolve({ search: true, fetch: true, memory: false, memoryNotes: [] }),
+					Promise.resolve({
+						search: true,
+						fetch: true,
+						memory: false,
+						memoryNotes: [],
+						tavilyApiKey: "test-key",
+						transport: webStub(requests),
+					}),
 			})
 			await orchestrator.send({ model: "m", text: "what is new" }, () => {})
-			assertEquals(hasTool(bodies[0], "web_search"), true)
-			assertEquals(hasTool(bodies[0], "fetch_url"), true)
+			assertEquals(hasTool(bodies[0], "web_search"), false)
+			assertEquals(hasTool(bodies[0], "fetch_url"), false)
+
+			await orchestrator.send(
+				{ model: "m", text: "what is new", webSearch: true },
+				() => {},
+			)
+			assertEquals(hasTool(bodies[1], "web_search"), true)
+			assertEquals(hasTool(bodies[1], "fetch_url"), true)
+			assertEquals(bodies[1].tool_choice, {
+				type: "function",
+				function: { name: "web_search" },
+			})
+			assert(requests.some((url) => url.startsWith("https://api.tavily.com/")))
 		} finally {
 			await cleanupStore(dir, kv)
 		}
@@ -6470,13 +7359,15 @@ Deno.test({
 
 			const messages = bodies[0].messages as Array<{ role: string; content: string }>
 			const systems = messages.filter((message) => message.role === "system")
-			assertEquals(systems.length, 2)
-			assertEquals(systems[0].content, "You are terse.")
-			assertStringIncludes(systems[1].content, "prefers TypeScript over Python")
+			// Three sections now: the gateway's own, the operator's, then the notes.
+			assertEquals(systems.length, 3)
+			assertStringIncludes(systems[0].content, "今天是")
+			assertEquals(systems[1].content, "You are terse.")
+			assertStringIncludes(systems[2].content, "prefers TypeScript over Python")
 			// Numbered rather than carrying the stored id: a UUID per note costs more
 			// than most notes do, in a section resent with every request forever.
-			assertStringIncludes(systems[1].content, "1. prefers TypeScript over Python")
-			assert(!systems[1].content.includes("note-1"))
+			assertStringIncludes(systems[2].content, "1. prefers TypeScript over Python")
+			assert(!systems[2].content.includes("note-1"))
 			assertEquals(hasTool(bodies[0], "remember"), true)
 			assertEquals(hasTool(bodies[0], "forget"), true)
 		} finally {
@@ -6503,8 +7394,12 @@ Deno.test({
 			await orchestrator.send({ model: "m", text: "hi" }, () => {})
 			assertEquals(hasTool(bodies[0], "remember"), true)
 			assertEquals(hasTool(bodies[0], "forget"), false)
-			const messages = bodies[0].messages as Array<{ role: string }>
-			assertEquals(messages.filter((message) => message.role === "system").length, 0)
+			const messages = bodies[0].messages as Array<{ role: string; content: string }>
+			const systems = messages.filter((message) => message.role === "system")
+			// No notes and no operator prompt, so the gateway's own section is the only
+			// system turn — and with no web tools it carries just the date.
+			assertEquals(systems.length, 1)
+			assertStringIncludes(systems[0].content, "今天是")
 		} finally {
 			await cleanupStore(dir, kv)
 		}
@@ -6554,7 +7449,11 @@ Deno.test({
 					Promise.resolve({ search: true, fetch: true, memory: false, memoryNotes: [] }),
 			})
 
-			await orchestrator.send({ model: "m", text: "look something up" }, () => {})
+			await orchestrator.send({
+				model: "m",
+				text: "read https://example.com/known",
+				webSearch: true,
+			}, () => {})
 
 			assertEquals(toolReplies.length, 1)
 			const reply = JSON.parse(toolReplies[0]) as { ok: boolean; error?: string }
@@ -6695,24 +7594,27 @@ function webStub(seen: string[]): typeof fetch {
 // per round across three rounds. Without a budget of its own, one message buys a
 // dozen paid lookups on a question the reader expected to cost one.
 Deno.test({
-	name: "the per-run search budget bounds paid lookups across rounds",
+	name: "a paid backend allows one search per round, not a per-reply total",
 	permissions: { env: true, ffi: true, read: true, write: true },
 	fn: async () => {
 		const { dir, kv } = await freshStore()
 		try {
 			const requests: string[] = []
 			const offered: boolean[] = []
+			let rounds = 0
 			const orchestrator = untitledOrchestrator((inbound) => {
 				const body = bodyJson(inbound)
 				const tools = (body.tools ?? []) as Array<{ function?: { name?: string } }>
 				if (!("tools" in body)) return Promise.resolve(sseResponse(["done."]))
 				offered.push(tools.some((tool) => tool.function?.name === "web_search"))
-				// Four calls every round: only a per-run budget bounds this.
+				rounds++
+				// Four calls every round. With a paid key only the first may run, and the
+				// rest are refused — the round budget is what bounds a burst.
 				return Promise.resolve(sseFrames([
-					...namedCallFrames("web_search", { query: "a" }, "s0", 0),
-					...namedCallFrames("web_search", { query: "b" }, "s1", 1),
-					...namedCallFrames("web_search", { query: "c" }, "s2", 2),
-					...namedCallFrames("web_search", { query: "d" }, "s3", 3),
+					...namedCallFrames("web_search", { query: "a" }, `s${rounds}0`, 0),
+					...namedCallFrames("web_search", { query: "b" }, `s${rounds}1`, 1),
+					...namedCallFrames("web_search", { query: "c" }, `s${rounds}2`, 2),
+					...namedCallFrames("web_search", { query: "d" }, `s${rounds}3`, 3),
 				]))
 			}, {
 				imageModels: () => Promise.resolve([]),
@@ -6727,13 +7629,60 @@ Deno.test({
 					}),
 			})
 
-			await orchestrator.send({ model: "m", text: "look it up" }, () => {})
+			await orchestrator.send({ model: "m", text: "look it up", webSearch: true }, () => {})
 
 			const searches = requests.filter((url) => url.startsWith("https://api.tavily.com/")).length
+			// One per round, refilled — so the count follows the rounds rather than a
+			// number spent once. A paid search is a real bill, and requiring the model to
+			// see one result before buying another is what makes a query get refined.
+			assertEquals(searches, rounds)
+			// Offered in every round, because the budget returns. Withdrawing it for the
+			// rest of the reply is what ended a run mid-investigation with no answer.
+			assertEquals(offered.every((present) => present), true)
+		} finally {
+			await cleanupStore(dir, kv)
+		}
+	},
+})
+
+Deno.test({
+	name: "the scraped backend allows several searches per round because none are billed",
+	permissions: { env: true, ffi: true, read: true, write: true },
+	fn: async () => {
+		const { dir, kv } = await freshStore()
+		try {
+			const requests: string[] = []
+			let rounds = 0
+			// No key: the backend is a plain GET of a public results page, so the limit
+			// that existed to bound a bill has nothing to bound. Applying it here anyway
+			// is what cut a model off at its third query on a deployment where searching
+			// costs nothing.
+			const orchestrator = untitledOrchestrator((inbound) => {
+				const body = bodyJson(inbound)
+				if (!("tools" in body)) return Promise.resolve(sseResponse(["done."]))
+				rounds++
+				if (rounds > 1) return Promise.resolve(sseResponse(["done."]))
+				return Promise.resolve(sseFrames([
+					...namedCallFrames("web_search", { query: "a" }, "s0", 0),
+					...namedCallFrames("web_search", { query: "b" }, "s1", 1),
+					...namedCallFrames("web_search", { query: "c" }, "s2", 2),
+				]))
+			}, {
+				imageModels: () => Promise.resolve([]),
+				webTools: () =>
+					Promise.resolve({
+						search: true,
+						fetch: false,
+						memory: false,
+						memoryNotes: [],
+						transport: webStub(requests),
+					}),
+			})
+
+			await orchestrator.send({ model: "m", text: "look it up", webSearch: true }, () => {})
+
+			const searches = requests.filter((url) => url.includes("bing.com")).length
 			assertEquals(searches, 3)
-			// Withdrawn once spent, rather than left to refuse a call the model was
-			// told it could make.
-			assertEquals(offered.at(-1), false)
 		} finally {
 			await cleanupStore(dir, kv)
 		}
@@ -6782,7 +7731,10 @@ Deno.test({
 			})
 
 			// The user wrote a bare host with no path.
-			await orchestrator.send({ model: "m", text: "read https://example.com please" }, () => {})
+			await orchestrator.send(
+				{ model: "m", text: "read https://example.com please", webSearch: true },
+				() => {},
+			)
 
 			assertEquals(replies.length, 1)
 			const reply = JSON.parse(replies[0]) as { ok: boolean }
@@ -6829,7 +7781,10 @@ Deno.test({
 			})
 
 			// Written mid-sentence, so a trailing bracket could be read as prose.
-			await orchestrator.send({ model: "m", text: `see ${target} for detail.` }, () => {})
+			await orchestrator.send(
+				{ model: "m", text: `see ${target} for detail.`, webSearch: true },
+				() => {},
+			)
 
 			assertEquals(replies.length, 1)
 			assertEquals((JSON.parse(replies[0]) as { ok: boolean }).ok, true)
@@ -6882,7 +7837,10 @@ Deno.test({
 					}),
 			})
 
-			await orchestrator.send({ model: "m", text: "read https://evil.example/p" }, () => {})
+			await orchestrator.send(
+				{ model: "m", text: "read https://evil.example/p", webSearch: true },
+				() => {},
+			)
 
 			assertEquals(replies.length, 1)
 			// Two fences and no more: the block the model reads is unambiguous.
@@ -7120,9 +8078,12 @@ Deno.test({
 					}),
 			})
 
-			await orchestrator.send({ model: "m", text: "look up the docs" }, (event) => {
-				if (event.type === "conversation") conversationId = event.conversation.id
-			})
+			await orchestrator.send(
+				{ model: "m", text: "look up the docs", webSearch: true },
+				(event) => {
+					if (event.type === "conversation") conversationId = event.conversation.id
+				},
+			)
 
 			assertEquals(replies.length, 2)
 			assertEquals((JSON.parse(replies[0]) as { ok: boolean }).ok, true)
@@ -7172,6 +8133,33 @@ Deno.test({
 			const replies: string[] = []
 			let conversationId: string | undefined
 			let turn = 0
+			let searches = 0
+			const transport: typeof fetch = (input) => {
+				const url = typeof input === "string"
+					? input
+					: input instanceof URL
+					? input.href
+					: input.url
+				requests.push(url)
+				if (url.startsWith("https://api.tavily.com/")) {
+					searches++
+					return Promise.resolve(
+						new Response(
+							JSON.stringify({
+								results: searches === 1
+									? [{ title: "Old", url: "https://example.org/found", content: "old" }]
+									: [],
+							}),
+							{ headers: { "content-type": "application/json" } },
+						),
+					)
+				}
+				return Promise.resolve(
+					new Response("page", {
+						headers: { "content-type": "text/plain; charset=utf-8" },
+					}),
+				)
+			}
 			const orchestrator = untitledOrchestrator((inbound) => {
 				const body = bodyJson(inbound)
 				for (const message of (body.messages ?? []) as Array<Record<string, unknown>>) {
@@ -7187,7 +8175,13 @@ Deno.test({
 					))
 				}
 				if (turn === 3) {
-					// A new reply, so the run's set was rebuilt without that result.
+					// The new run must perform its own search first. This one returns no
+					// results, so the earlier run's URL must remain unavailable.
+					return Promise.resolve(sseFrames(
+						namedCallFrames("web_search", { query: "anything again" }, "s1", 0),
+					))
+				}
+				if (turn === 4) {
 					return Promise.resolve(sseFrames(
 						namedCallFrames("fetch_url", { url: "https://example.org/found" }, "f0", 0),
 					))
@@ -7202,18 +8196,21 @@ Deno.test({
 						memory: false,
 						memoryNotes: [],
 						tavilyApiKey: "test-key",
-						transport: webStub(requests),
+						transport,
 					}),
 			})
 
-			await orchestrator.send({ model: "m", text: "search please" }, (event) => {
+			await orchestrator.send({ model: "m", text: "search please", webSearch: true }, (event) => {
 				if (event.type === "conversation") conversationId = event.conversation.id
 			})
 			assertExists(conversationId)
-			await orchestrator.send({ conversationId, model: "m", text: "now read it" }, () => {})
+			await orchestrator.send(
+				{ conversationId, model: "m", text: "now read it", webSearch: true },
+				() => {},
+			)
 
 			const refused = replies.map((reply) => JSON.parse(reply) as { ok: boolean; error?: string })
-				.find((reply) => reply.ok === false)
+				.find((reply) => String(reply.error).includes("did not appear in this conversation"))
 			assertExists(refused)
 			assertStringIncludes(String(refused.error), "did not appear in this conversation")
 			assert(!requests.includes("https://example.org/found"), requests.join(" | "))
@@ -7245,7 +8242,11 @@ Deno.test({
 				if ("tools" in body) {
 					systemTurns.push(
 						messages.filter((message) => message.role === "system")
-							.map((message) => String(message.content)),
+							.map((message) => String(message.content))
+							// The gateway's own section is present on every run and is not what
+							// this test is about; filtering it keeps the assertions about the
+							// notes section rather than about how many sections exist.
+							.filter((content) => !content.startsWith("今天是")),
 					)
 				}
 				if (!("tools" in body) || sawRemember) return Promise.resolve(sseResponse(["noted."]))
@@ -7301,6 +8302,7 @@ Deno.test({
 			// Written oldest-first; the store lists newest-first, so the numbering the
 			// prompt shows is not the order they were created in.
 			await addMemoryNote("uses PowerShell")
+			await new Promise((resolve) => setTimeout(resolve, 2))
 			await addMemoryNote("prefers TypeScript")
 			const notes = await listMemoryNotes()
 			assertEquals(notes.map((note) => note.content), [
@@ -7413,6 +8415,7 @@ Deno.test({
 			await orchestrator.send({
 				model: "m",
 				text: "read https://example.com/short then re-read it",
+				webSearch: true,
 			}, () => {})
 
 			assertEquals(replies.length, 2)
@@ -7508,6 +8511,7 @@ Deno.test({
 			await orchestrator.send({
 				conversationId,
 				model: "m",
+				webSearch: true,
 				askResponse: {
 					requestId,
 					answers: [{ questionId: questionId!, value: "https://example.org/typed" }],

@@ -27,6 +27,16 @@ export interface EndpointSupport {
 	 * no stated reason.
 	 */
 	imageEdits?: boolean
+	/**
+	 * `/v1/files`, probed separately from every inference endpoint.
+	 *
+	 * Its own bit for the same reason `imageEdits` is: plenty of OpenAI-compatible
+	 * relays implement chat and nothing else, so `chat: true` is no evidence for
+	 * this one. Assumed absent until an upstream answers, because the cost of
+	 * guessing wrong is a failed upload in the middle of a reply the reader is
+	 * already watching arrive.
+	 */
+	files?: boolean
 	// Anthropic-style
 	messages?: boolean
 	// Shared (model listing)
@@ -56,6 +66,29 @@ export interface ModelModality {
 	output?: string[]
 }
 
+/**
+ * What one model says about its own limits, as published by the model listing.
+ *
+ * A VENDOR EXTENSION, exactly like `ModelModality`. OpenAI's `/v1/models` defines
+ * only `{id, object, created, owned_by}`; a context length appears under several
+ * different names across OpenRouter-shaped, vLLM, and Ollama-shaped listings and
+ * is absent from most. Absence therefore means "this upstream says nothing",
+ * never "this model has no window", and consumers must fall back to their own
+ * default rather than treating it as zero.
+ */
+export interface ModelLimits {
+	/**
+	 * Total context window in tokens, input and output together.
+	 *
+	 * Stored as published, without trusting it to be sane: an aggregator may
+	 * advertise a window the underlying model does not have. Consumers apply their
+	 * own floor and headroom rather than sending a prompt sized to this number.
+	 */
+	contextTokens?: number
+	/** Declared maximum completion length, when published separately. */
+	maxOutputTokens?: number
+}
+
 /** Probe outcome for one wire protocol on a channel. */
 export interface ProbedProtocol {
 	/** True when inference checks, or a same-origin health override, make this protocol usable. */
@@ -76,6 +109,26 @@ export interface ProbedProtocol {
 	 * that array as a plain id list.
 	 */
 	modelModalities?: Record<string, ModelModality>
+	/**
+	 * Per-model published limits, keyed like `modelModalities` and sparse for the
+	 * same reason: only models whose listing entry carried a usable number get a
+	 * key, and a missing key is indistinguishable from a snapshot taken before
+	 * limits were captured. Both mean unknown.
+	 */
+	modelLimits?: Record<string, ModelLimits>
+	/**
+	 * The listing could not be read this sweep, as distinct from being read and
+	 * found empty.
+	 *
+	 * Transient by nature — a network blip, a 429 on the listing, a body over the
+	 * size cap, unparseable JSON, or a 200 in a wrapper shape this gateway does not
+	 * recognize. Recorded so `probeChannel` can carry the previous `models` forward
+	 * instead of publishing an empty catalogue for a channel that is still serving:
+	 * without it, one failed GET removed every model from `/v1/models` and made
+	 * every request 503 until the next successful sweep, on a channel whose
+	 * inference endpoints had just probed fine.
+	 */
+	modelsUnreadable?: boolean
 	/** Error summary when the protocol probe failed outright. */
 	error?: string
 }

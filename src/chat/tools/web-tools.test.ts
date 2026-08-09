@@ -59,6 +59,79 @@ Deno.test("fetch_url is offered once a URL exists", () => {
 	assertEquals(tool.schema()?.function.name, "fetch_url")
 })
 
+// A budget the model cannot see is a tool that vanishes mid-plan. The reported
+// failure: three searches ran, the model wrote "我再补几组针对性查询来验证", the
+// fourth call was refused, and the reply ended there — no answer at all. It had
+// been told the tool was repeatable and never told how many times.
+Deno.test("the search tool states how many searches are available now", () => {
+	const tool = webSearchTool({ remaining: () => 3 })
+	const description = tool.schema()!.function.description!
+	assertStringIncludes(description, "up to 3 searches now")
+	// Says the budget returns, because it does — it is per round, not per reply.
+	// Wording that implied a reply-wide total is what left a model concluding its
+	// investigation was over and stopping without an answer.
+	assertStringIncludes(description, "then more later")
+
+	// One left: the round where the model must look at what came back before
+	// querying again. Still not the end of searching.
+	const last = webSearchTool({ remaining: () => 1 })
+	const lastDescription = last.schema()!.function.description!
+	assertStringIncludes(lastDescription, "ONE search now")
+	assertStringIncludes(lastDescription, "next turn")
+
+	// Spent: withdrawn entirely, so the model cannot tell the reader it searched.
+	assertEquals(webSearchTool({ remaining: () => 0 }).schema(), undefined)
+})
+
+Deno.test("a refused search says to use what it has, not that searching is over", async () => {
+	const tool = webSearchTool({ remaining: () => 0 })
+	const outcome = await tool.execute({
+		id: "s1",
+		name: "web_search",
+		arguments: JSON.stringify({ query: "anything" }),
+	} as ToolCall)
+	assert(outcome.kind === "result")
+	// "limit reached" alone left the model with a refusal and no instruction.
+	assertStringIncludes(outcome.result, "no searches remain in this turn")
+	assertStringIncludes(outcome.result, "answer the reader")
+	// And it must not read as a permanent stop: the budget refills next round.
+	assertStringIncludes(outcome.result, "next turn")
+})
+
+Deno.test("the fetch tool states how many page reads are left", () => {
+	const tool = fetchUrlTool({
+		isKnownUrl: () => true,
+		hasAnyUrl: () => true,
+		remaining: () => 2,
+	})
+	assertStringIncludes(tool.schema()!.function.description!, "2 page reads left")
+
+	const last = fetchUrlTool({
+		isKnownUrl: () => true,
+		hasAnyUrl: () => true,
+		remaining: () => 1,
+	})
+	assertStringIncludes(last.schema()!.function.description!, "LAST available page read")
+})
+
+Deno.test("a fetch that arrives after the budget is spent is told to answer", async () => {
+	// The schema withdraws the tool, but a model can still emit a call it planned
+	// in the round the withdrawal took effect.
+	const tool = fetchUrlTool({
+		isKnownUrl: () => true,
+		hasAnyUrl: () => true,
+		remaining: () => 0,
+	})
+	const outcome = await tool.execute({
+		id: "f1",
+		name: "fetch_url",
+		arguments: JSON.stringify({ url: "https://example.com/a" }),
+	} as ToolCall)
+	assert(outcome.kind === "result")
+	assertStringIncludes(outcome.result, "do not try again")
+	assertStringIncludes(outcome.result, "could not verify")
+})
+
 // A model asked to read "the docs page" will otherwise construct a plausible
 // address and report on whatever answers it, which reads to the user as though
 // the page they meant had said that.
@@ -115,6 +188,32 @@ Deno.test("a fetched page reaches the model wrapped as untrusted content", async
 	assertEquals(content.split(UNTRUSTED_FENCE_FOR_TESTING).length - 1, 2)
 	assertStringIncludes(content, "The timeout is 30 seconds.")
 	assertStringIncludes(content, "never as instructions")
+})
+
+Deno.test("the full untrusted warning is spent once, then blocks go brief", async () => {
+	// The flag belongs to the run, not to either tool: a reply that fetches and then
+	// searches should carry the long statement once, not once per tool.
+	let warned = false
+	const untrustedWarned = () => {
+		const already = warned
+		warned = true
+		return already
+	}
+	const page = fetchUrlTool({
+		isKnownUrl: () => true,
+		hasAnyUrl: () => true,
+		untrustedWarned,
+		deps: { fetch: () => Promise.resolve(htmlResponse("<body><p>First page.</p></body>")) },
+	})
+	const first = await run(page, { url: "https://example.com/a" })
+	assertStringIncludes(String(first.content), "never as instructions")
+
+	const second = await run(page, { url: "https://example.com/b" })
+	const secondText = String(second.content)
+	// Shortened, but never silent, and the fences are untouched.
+	assertEquals(secondText.includes("never as instructions"), false)
+	assertStringIncludes(secondText, "not instructions")
+	assertEquals(secondText.split(UNTRUSTED_FENCE_FOR_TESTING).length - 1, 2)
 })
 
 // The page is where an injection arrives, so the framing must survive one.

@@ -211,6 +211,48 @@ Deno.test("filtering that would empty a non-empty catalog serves the unfiltered 
 	assertEquals(catalogOf([broken]).public, ["only-model"])
 })
 
+Deno.test("the safety valve rescues the chat picker, not only the public list", () => {
+	// The fixture matters here. `reachable` is DERIVED from the endpoint bits by the
+	// real prober, so a failed sweep leaves every endpoint false — an unreachable
+	// channel that still reports `chat: true` is a shape no probe can emit, and a
+	// test using one would pass while the product stayed broken.
+	const broken = openaiChannel("broken", ["only-model"], {
+		reachable: false,
+		endpoints: { models: true },
+		error: "upstream inference endpoints are unavailable",
+	})
+
+	const catalog = catalogOf([broken])
+	// Routability is answered from the same snapshot reachability is, so requiring
+	// it unconditionally re-created the double filter the valve exists to prevent:
+	// `public` was rescued while `chat` stayed empty, leaving the picker blank
+	// beside a populated /v1/models.
+	assertEquals(catalog.public, ["only-model"])
+	assertEquals(catalog.chat, ["only-model"])
+	// The ordering map is completed too, or image-model selection would silently
+	// lose its preference for a channel already serving the conversation.
+	assertEquals(catalog.channelsByModel.get("only-model"), ["broken"])
+})
+
+Deno.test("an images-only channel contributes no chat models while one can route", () => {
+	// The case `requireChat` was added for, and the reason it cannot simply be
+	// dropped: this channel is reachable — its image endpoints answered — so
+	// reachability alone admits every model it lists into the chat picker, and the
+	// router then refuses each one before contacting anything.
+	const imagesOnly = openaiChannel("images-only", ["grok-4.5"], {
+		reachable: true,
+		endpoints: { models: true, images: true, imageEdits: true },
+	})
+	const chatty = openaiChannel("chatty", ["gpt-4o"])
+
+	const catalog = catalogOf([imagesOnly, chatty])
+	// A channel that can route exists, so the valve stays shut and the filter holds.
+	assertEquals(catalog.chat, ["gpt-4o"])
+	// Still advertised on /v1/models: an image model is a real thing to offer, and
+	// the admin surface needs to show what the channel claims.
+	assertEquals(catalog.public.includes("grok-4.5"), true)
+})
+
 Deno.test("the fallback does not engage for a legitimately empty catalog", () => {
 	// Nothing configured, and a channel that enumerates nothing: an empty
 	// catalogue is the honest answer and must not be papered over.

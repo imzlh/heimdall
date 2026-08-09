@@ -268,6 +268,42 @@ Deno.test("anthropic.messages -> openai.chat: ignores frames after message_stop"
 	assertEquals(events.filter((event) => event.data === "[DONE]").length, 1)
 })
 
+Deno.test("a delta carrying content as text parts converts rather than vanishing", () => {
+	// OpenAI streams `content` as a bare string, but a relay that normalizes
+	// internally from Anthropic and converts back sends text parts in the delta.
+	// Read as a string only, every such chunk was dropped: the client received a
+	// structurally perfect Anthropic stream — message_start, message_stop, correct
+	// usage — containing no text block at all, so the answer was blank while the
+	// upstream had generated and billed the whole thing.
+	const conv = getStreamConverter("openai.chat", "anthropic.messages")!
+	const events = drive(conv, [
+		'data: {"id":"c1","model":"gpt","choices":[{"index":0,"delta":{"content":[{"type":"text","text":"part one"}]}}]}\n\n',
+		'data: {"id":"c1","model":"gpt","choices":[{"index":0,"delta":{"content":[{"type":"text","text":" and two"}]}}]}\n\n',
+		'data: {"id":"c1","model":"gpt","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n',
+		"data: [DONE]\n\n",
+	])
+	const text = events.filter((e) => e.event === "content_block_delta")
+		.map((e) => JSON.parse(e.data).delta)
+		.filter((d) => d.type === "text_delta")
+		.map((d) => d.text)
+		.join("")
+	assertEquals(text, "part one and two")
+	// A non-text part has no prose to contribute and must not become "[object
+	// Object]" in the middle of an answer.
+	const mixed = getStreamConverter("openai.chat", "anthropic.messages")!
+	const mixedEvents = drive(mixed, [
+		'data: {"id":"c2","model":"gpt","choices":[{"index":0,"delta":{"content":[{"type":"text","text":"visible"},{"type":"image_url","image_url":{"url":"https://x/y.png"}}]}}]}\n\n',
+		'data: {"id":"c2","model":"gpt","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n',
+		"data: [DONE]\n\n",
+	])
+	const mixedText = mixedEvents.filter((e) => e.event === "content_block_delta")
+		.map((e) => JSON.parse(e.data).delta)
+		.filter((d) => d.type === "text_delta")
+		.map((d) => d.text)
+		.join("")
+	assertEquals(mixedText, "visible")
+})
+
 Deno.test("streamed reasoning survives conversion in both directions", () => {
 	// A reasoning model streams its chain-of-thought outside `content`, under
 	// `reasoning_content` or `reasoning`. Anthropic's equivalent is a thinking

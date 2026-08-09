@@ -5,7 +5,7 @@
  * uploading, a failed terminal message must never toast "完成", and one failing
  * upload must not discard the successful ones.
  */
-import { assert, assertStringIncludes } from "@std/assert"
+import { assert, assertEquals, assertStringIncludes } from "@std/assert"
 
 Deno.test({
 	name: "ui/chat.js keeps fenced and inline code across marked renderer signatures",
@@ -50,21 +50,36 @@ Deno.test({
 })
 
 Deno.test({
-	name: "chat UI exposes reasoning effort and renders provider reasoning separately",
+	name: "chat UI keeps reasoning effort in the composer and autosaves it",
 	fn: async () => {
 		const [source, html, css] = await Promise.all([
 			Deno.readTextFile(new URL("../../ui/chat.js", import.meta.url)),
 			Deno.readTextFile(new URL("../../ui/chat.html", import.meta.url)),
 			Deno.readTextFile(new URL("../../ui/chat.css", import.meta.url)),
 		])
-		assertStringIncludes(html, 'class="reasoning-control"')
+		assertStringIncludes(html, 'class="conversation-settings"')
+		assertEquals(html.includes('class="conversation-settings ui-collapse"'), false)
+		assertEquals(html.includes('class="reasoning-options"'), false)
 		assertStringIncludes(html, `@click="setReasoningEffort('low')"`)
 		assertStringIncludes(html, `@click="setReasoningEffort('medium')"`)
 		assertStringIncludes(html, `@click="setReasoningEffort('high')"`)
-		assertStringIncludes(html, "<strong>快速</strong><small>低</small>")
-		assertStringIncludes(html, "<strong>默认</strong><small>中</small>")
-		assertStringIncludes(html, "<strong>思考</strong><small>高</small>")
-		assertStringIncludes(css, ".reasoning-menu")
+		assertStringIncludes(html, '@blur="settingsSaveTimer && scheduleSettingsSave(0)"')
+		assertStringIncludes(html, 'class="reasoning-control"')
+		assertStringIncludes(html, 'class="reasoning-menu"')
+		assertEquals(html.includes('class="reasoning-btn-label"'), false)
+		assertStringIncludes(html, `:title="'思考等级：' + reasoningEffortLabel()"`)
+		assertStringIncludes(source, "reasoningEffortLabel(value = this.reasoningEffort)")
+		assertStringIncludes(source, "this.showReasoningMenu = false")
+		assert(!html.includes('class="save-btn"'))
+		assertStringIncludes(source, "scheduleSettingsSave(delayMs = 550)")
+		assertStringIncludes(source, "async flushSettingsSave()")
+		assertStringIncludes(source, "const hadScheduledSave = Boolean(this.settingsSaveTimer)")
+		assertStringIncludes(source, "if (hadScheduledSave) return await this.saveSettings()")
+		assertStringIncludes(source, 'settingsStatus = "error"')
+		assertStringIncludes(source, "const conversationModel = this.currentConv?.model")
+		assertStringIncludes(source, "next !== conversationModel")
+		assertStringIncludes(source, "if (modelChanged && this.model) this.scheduleSettingsSave(0)")
+		assertStringIncludes(source, "对话设置保存失败，请重试后再生成")
 		assertStringIncludes(source, "reasoningEffort: this.reasoningEffort")
 		assertStringIncludes(source, 'event.type === "reasoning_delta"')
 		assertStringIncludes(source, 'this.queueDelta(event.messageId, event.text, "reasoning")')
@@ -82,6 +97,64 @@ Deno.test({
 		assertStringIncludes(css, ".reasoning-disclosure")
 		assertStringIncludes(css, ".reasoning-placeholder")
 		assertStringIncludes(css, "@keyframes reasoning-flow")
+	},
+})
+
+Deno.test({
+	name: "chat UI exposes sticky web-search authorization in the composer",
+	fn: async () => {
+		const [source, html, css, refresh, adminHtml] = await Promise.all([
+			Deno.readTextFile(new URL("../../ui/chat.js", import.meta.url)),
+			Deno.readTextFile(new URL("../../ui/chat.html", import.meta.url)),
+			Deno.readTextFile(new URL("../../ui/chat.css", import.meta.url)),
+			Deno.readTextFile(new URL("../../ui/refresh.css", import.meta.url)),
+			Deno.readTextFile(new URL("../../ui/index.html", import.meta.url)),
+		])
+		assertStringIncludes(html, 'class="web-search-btn composer-tool-btn"')
+		assertStringIncludes(html, `:aria-pressed="webSearch ? 'true' : 'false'"`)
+		assertEquals(html.includes("<span>联网搜索</span>"), false)
+		assertStringIncludes(source, "toggleWebSearch()")
+		assertStringIncludes(source, "webSearch: this.webSearch")
+		assertStringIncludes(source, "webSearch: true")
+		assertStringIncludes(source, "this.webSearch = true")
+		assertStringIncludes(source, "this.webSearch = draft.webSearch !== false")
+		assertStringIncludes(source, "const webSearch = this.webSearch")
+		assertStringIncludes(source, "if (!this.currentConv || !this.currentId) return")
+		assertStringIncludes(source, "this.webSearch = webSearch")
+		// Sticky across sends. The button reads as a switch, and clearing it on send
+		// meant a reader who searched and then wrote "继续" got a run with no tools —
+		// the model then stated it had no search capability at all, in a conversation
+		// where it had just read three pages. The reset belongs to restoreDraft, which
+		// isolates the state per conversation; a send must not carry one.
+		const sendResets = [
+			...source.matchAll(/ws\.send\(JSON\.stringify\([^)]*\)\)\s*\n\s*this\.webSearch/g),
+		]
+		assertEquals(sendResets.length, 0)
+		assertStringIncludes(css, ".web-search-btn.active")
+		assertStringIncludes(css, ".web-search-btn.active:disabled")
+		assertStringIncludes(refresh, ".input-area .composer-island .web-search-btn.active")
+		assertEquals(adminHtml.includes("settings-web-search-enabled"), false)
+		assertEquals(adminHtml.includes("settings-fetch-url-enabled"), false)
+	},
+})
+
+Deno.test({
+	name: "rate-limited assistant replies expose an in-place continue action",
+	permissions: { read: true },
+	fn: async () => {
+		const [html, source, css] = await Promise.all([
+			Deno.readTextFile(new URL("../../ui/chat.html", import.meta.url)),
+			Deno.readTextFile(new URL("../../ui/chat.js", import.meta.url)),
+			Deno.readTextFile(new URL("../../ui/refresh.css", import.meta.url)),
+		])
+		assertStringIncludes(html, 'class="message-recovery"')
+		assertStringIncludes(html, "continuableMessage(i)")
+		assertStringIncludes(html, "continueMessage(continuableMessage(i))")
+		assertStringIncludes(html, "<span>继续</span>")
+		assertStringIncludes(source, 'type: "continue"')
+		assertStringIncludes(source, 'terminal.code === "rate_limit"')
+		assertStringIncludes(source, "isRateLimitMessage(terminal.message)")
+		assertStringIncludes(css, ".message-recovery button")
 	},
 })
 
@@ -187,7 +260,7 @@ Deno.test({
 
 		assertStringIncludes(html, '@click="addReferenceAsset(asset.assetId)"')
 		assertStringIncludes(html, "将图片作为参考图")
-		assertStringIncludes(html, "用于看图或修改")
+		assertStringIncludes(html, 'class="composer-assets-popover"')
 		assertStringIncludes(html, "参考图修改")
 		assertStringIncludes(html, "描述你想分析或修改的内容…")
 	},
@@ -218,7 +291,7 @@ Deno.test({
 			!source.includes('`<small>${escHtml(part.prompt || "")}</small>'),
 			"the loading placeholder must not repeat a potentially long prompt",
 		)
-		assertStringIncludes(html, "<strong>参考图片</strong>")
+		assertStringIncludes(html, 'class="composer-assets-popover"')
 		assert(
 			!html.includes("图生图仅候选最近 4 张"),
 			"technical limits do not belong in the primary composer surface",
@@ -230,9 +303,15 @@ Deno.test({
 	name: "chat UI restores text and reference images when no websocket send occurred",
 	fn: async () => {
 		const source = await Deno.readTextFile(new URL("../../ui/chat.js", import.meta.url))
-		assertStringIncludes(source, "const sent = await this.sendToCurrent(text, assetIds)")
+		assertStringIncludes(
+			source,
+			'const sent = await this.sendToCurrent(text, assetIds, "", webSearch)',
+		)
 		assertStringIncludes(source, "if (!sent) this.restorePendingComposer()")
-		assertStringIncludes(source, "restoreUnsentComposer(conversationId, text, assets)")
+		assertStringIncludes(
+			source,
+			"restoreUnsentComposer(conversationId, text, assets, webSearch = false)",
+		)
 		assertStringIncludes(source, "return true")
 		assertStringIncludes(source, "return false")
 		assertStringIncludes(source, "normalizeComposerAssets(draft.selectedAssets)")

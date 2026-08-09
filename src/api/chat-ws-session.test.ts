@@ -48,9 +48,58 @@ Deno.test("legacy image fields cannot block a text chat send", () => {
 		conversationId: undefined,
 		systemPrompt: undefined,
 		reasoningEffort: undefined,
+		webSearch: undefined,
 		text: undefined,
 		assetIds: undefined,
 		askResponse: undefined,
+	})
+})
+
+Deno.test("web search is an explicit boolean on send and regenerate frames", () => {
+	const send = validateChatWsClientEvent({ type: "send", model: "gpt-4", webSearch: true })
+	assert(send.type === "send")
+	assertEquals(send.webSearch, true)
+
+	const regenerate = validateChatWsClientEvent({
+		type: "regenerate",
+		conversationId: "c1",
+		messageId: "m1",
+		model: "gpt-4",
+		webSearch: false,
+	})
+	assert(regenerate.type === "regenerate")
+	assertEquals(regenerate.webSearch, false)
+
+	assertThrows(() => validateChatWsClientEvent({ type: "send", model: "gpt-4", webSearch: "yes" }))
+})
+
+Deno.test("continue frames carry the failed assistant message through the session", async () => {
+	resetActiveChatWsRunsForTesting()
+	let seen:
+		| {
+			conversationId?: string
+			continueMessageId?: string
+			model?: string
+			systemPrompt?: string
+			reasoningEffort?: "low" | "medium" | "high"
+		}
+		| undefined
+	const session = new ChatWsSession((input) => {
+		seen = input
+		return Promise.resolve()
+	}, () => {})
+	await session.handleFrame(JSON.stringify({
+		type: "continue",
+		conversationId: " c-rate ",
+		messageId: " msg-rate ",
+		model: "gpt-4",
+	}))
+	assertEquals(seen, {
+		conversationId: "c-rate",
+		continueMessageId: "msg-rate",
+		model: "gpt-4",
+		systemPrompt: undefined,
+		reasoningEffort: undefined,
 	})
 })
 
@@ -302,6 +351,28 @@ Deno.test("a conversationId with surrounding whitespace reaches the orchestrator
 	// string it would fail its lookup and silently create a second conversation,
 	// forking the history and bypassing the single-run-per-conversation ordering.
 	assertEquals(seen, "c-trim")
+})
+
+Deno.test("regenerate preserves the one-turn web search request for the orchestrator", async () => {
+	resetActiveChatWsRunsForTesting()
+	let seen: { regenerateMessageId?: string; webSearch?: boolean } | undefined
+	const session = new ChatWsSession((input) => {
+		seen = input
+		return Promise.resolve()
+	}, () => {})
+
+	await session.handleFrame(
+		JSON.stringify({
+			type: "regenerate",
+			conversationId: "c-regenerate",
+			messageId: "m-user",
+			model: "gpt-4",
+			webSearch: true,
+		}),
+	)
+
+	assertEquals(seen?.regenerateMessageId, "m-user")
+	assertEquals(seen?.webSearch, true)
 })
 
 /** A session whose run is parked until its gate is released, like a live generation. */

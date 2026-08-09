@@ -89,7 +89,15 @@ export async function probeOne(
 	// monotonic timestamp gives later starts a strict generation while remaining
 	// usable as the persisted scheduling time.
 	const probeStartedAt = nextProbeStartedAt()
-	const caps = await probe(currentChannel, options)
+	// Read before probing so a sweep that cannot read a model listing can carry the
+	// previous one forward. The authoritative read for the commit's optimistic check
+	// still happens inside the retry loop below; this copy is only ever consulted
+	// for `models`, where a slightly stale value beats an empty catalogue.
+	const previousCaps = await kv.get<ChannelCapabilities>(KV_KEYS.capability(channel.id))
+	const caps = await probe(currentChannel, {
+		...options,
+		previous: options.previous ?? previousCaps.value ?? undefined,
+	})
 	if (options.signal?.aborted) {
 		log.info("discarded cancelled probe result", { channel: currentChannel.id })
 		return null

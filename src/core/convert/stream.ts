@@ -6,7 +6,12 @@ import {
 	providerErrorFromSseEvent,
 	SSE_DONE,
 } from "../../streaming/sse.ts"
-import { anthropicStopToOpenAI, genId, openAIFinishToAnthropic } from "./shared.ts"
+import {
+	anthropicStopToOpenAI,
+	genId,
+	oaiContentToText,
+	openAIFinishToAnthropic,
+} from "./shared.ts"
 import { ResponsesToChatStream } from "./responses.ts"
 
 /**
@@ -238,8 +243,10 @@ class OpenAIToAnthropic implements StreamConverter {
 		// silently dropped on a converted stream — for these models that is most of
 		// what was generated, and the non-streaming path already carries it, so the
 		// same request would return reasoning or not depending only on `stream`.
-		const reasoning = delta.reasoning_content ?? delta.reasoning
-		if (typeof reasoning === "string" && reasoning.length > 0) {
+		const reasoning = oaiContentToText(
+			(delta.reasoning_content ?? delta.reasoning) as Parameters<typeof oaiContentToText>[0],
+		)
+		if (reasoning.length > 0) {
 			if (this.thinkingIndex === null) {
 				this.thinkingIndex = this.nextIndex++
 				this.thinkingOpen = true
@@ -256,8 +263,12 @@ class OpenAIToAnthropic implements StreamConverter {
 			}))
 		}
 
-		const content = delta.content
-		if (typeof content === "string" && content.length > 0) {
+		// A relay may stream `content` as text parts rather than a bare string —
+		// notably one that normalizes internally from Anthropic and converts back.
+		// Read as a string only, those deltas were dropped and the client received a
+		// well-formed stream carrying no text at all.
+		const content = oaiContentToText(delta.content as Parameters<typeof oaiContentToText>[0])
+		if (content.length > 0) {
 			if (this.textIndex === null) {
 				this.textIndex = this.nextIndex++
 				this.textOpen = true

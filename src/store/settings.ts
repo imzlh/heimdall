@@ -43,6 +43,23 @@ export interface Settings {
 	 */
 	webSearchEnabled?: boolean
 	/**
+	 * Starting cookie for the scraped search backend, as an operator pasted it.
+	 *
+	 * SECRET: a session credential, so the admin API masks it on read exactly like
+	 * `proxyApiKey` and there is no route that returns it. It is set through its own
+	 * endpoint rather than as an ordinary form field, because it is seed entropy
+	 * rather than a value anyone edits in place.
+	 *
+	 * What it buys is narrow and worth stating so nobody expects more: a
+	 * cookie-less request to the search host is occasionally answered by a page that
+	 * ignores the query outright, and carrying cookies removes that floor. It does
+	 * NOT improve ranking — see the measurements in
+	 * `src/chat/tools/search-provider.ts`, which record that the host's habit of
+	 * honouring only a query's first term is identical with no cookie, with a real
+	 * browser's cookies, and with forged ones. Unused by the paid API backend.
+	 */
+	searchCookie?: string
+	/**
 	 * Whether a conversational model may read a web page. Defaults to true.
 	 *
 	 * Only ever fetches an address that already reached the conversation, from a
@@ -60,6 +77,26 @@ export interface Settings {
 	 * accept that exposure rather than inherit it.
 	 */
 	memoryEnabled?: boolean
+	/**
+	 * Absolute base URL at which this gateway is reachable from the public internet,
+	 * e.g. `https://gw.example.com`. Empty means "not publicly reachable".
+	 *
+	 * Purely an operator assertion, and unverifiable by design: the gateway cannot
+	 * know from the inside whether a name resolves to it from outside, or whether a
+	 * reverse proxy terminates in front of it. Nothing routes traffic here — it only
+	 * ever becomes a URL handed to an upstream that fetches it.
+	 *
+	 * What it buys is bandwidth. An inlined image is base64 in every request body
+	 * and is re-sent on every round, so a 4 MB photograph costs 5.3 MB of upload
+	 * each time the conversation continues. Given a public base URL, the gateway can
+	 * hand out a link instead and the bytes leave once.
+	 *
+	 * NOT a secret, and deliberately not masked: it is the same hostname anyone
+	 * talking to this gateway already knows. Assets referenced through it carry
+	 * their own expiring signature, so publishing the base URL grants nothing on
+	 * its own.
+	 */
+	publicBaseUrl?: string
 	/** SMTP/email notification config. */
 	email?: {
 		enabled: boolean

@@ -294,43 +294,55 @@ Deno.test("admin UI round-trips scheduler/runtime settings and can disable email
 	assertEquals(disabled.checkinSchedulerEnabled, false)
 })
 
-Deno.test("admin UI exposes and round-trips every optional chat tool switch", async () => {
+Deno.test("admin UI leaves per-message web search to the chat composer", async () => {
 	const { flattenSettings, buildSettingsBody } = await loadAdapters()
-	const automatic = flattenSettings({
+	const settings = flattenSettings({
 		webSearchEffective: true,
 		webSearchAutomatic: true,
 		fetchUrlEnabled: true,
 		memoryEnabled: false,
 	})
-	assertEquals(automatic.webSearchEnabled, true)
-	assertEquals(automatic.webSearchAutomatic, true)
-	assertEquals(automatic.fetchUrlEnabled, true)
-	assertEquals(automatic.memoryEnabled, false)
-	// An untouched automatic search setting must stay absent; absent tells the
-	// server to enable it only when TAVILY_API_KEY is configured.
-	assertEquals(Object.hasOwn(buildSettingsBody(automatic), "webSearchEnabled"), false)
-
-	const enabled = buildSettingsBody({
-		...automatic,
-		webSearchEnabled: true,
-		webSearchAutomatic: false,
-		fetchUrlEnabled: false,
-		memoryEnabled: true,
-	})
-	assertEquals(enabled.webSearchEnabled, true)
-	assertEquals(enabled.fetchUrlEnabled, false)
-	assertEquals(enabled.memoryEnabled, true)
+	assertEquals(Object.hasOwn(settings, "webSearchEnabled"), false)
+	assertEquals(Object.hasOwn(settings, "webSearchAutomatic"), false)
+	assertEquals(Object.hasOwn(settings, "fetchUrlEnabled"), false)
+	const body = buildSettingsBody({ ...settings, memoryEnabled: true })
+	assertEquals(Object.hasOwn(body, "webSearchEnabled"), false)
+	assertEquals(Object.hasOwn(body, "fetchUrlEnabled"), false)
+	assertEquals(body.memoryEnabled, true)
 
 	const html = await Deno.readTextFile(new URL("../../../ui/index.html", import.meta.url))
-	for (
-		const id of [
-			"settings-web-search-enabled",
-			"settings-fetch-url-enabled",
-			"settings-memory-enabled",
-		]
-	) {
-		assertEquals(html.includes(`id="${id}"`), true)
-	}
+	assertEquals(html.includes('id="settings-web-search-enabled"'), false)
+	assertEquals(html.includes('id="settings-fetch-url-enabled"'), false)
+	assertEquals(html.includes('id="settings-memory-enabled"'), true)
+	assertEquals(html.includes("网页搜索由聊天页按每条消息开启"), true)
+})
+
+Deno.test("the scraped-search cookie stays out of the settings form", async () => {
+	const { flattenSettings, buildSettingsBody } = await loadAdapters()
+	// What the server actually sends: a mask plus a presence flag, never the value.
+	const settings = flattenSettings({
+		searchCookie: "••••••••",
+		searchCookieConfigured: true,
+		memoryEnabled: false,
+	})
+	// Both must be stripped. Keeping the mask on the form would make an ordinary
+	// save post it back as though it were the cookie, and the flag is server-derived
+	// state that belongs on the component rather than in the edited record.
+	assertEquals(Object.hasOwn(settings, "searchCookie"), false)
+	assertEquals(Object.hasOwn(settings, "searchCookieConfigured"), false)
+	const body = buildSettingsBody(settings)
+	assertEquals(Object.hasOwn(body, "searchCookie"), false)
+
+	const [html, js] = await Promise.all([
+		Deno.readTextFile(new URL("../../../ui/index.html", import.meta.url)),
+		Deno.readTextFile(new URL("../../../ui/app.js", import.meta.url)),
+	])
+	// Set through its own action rather than as a text field on the form.
+	assertEquals(html.includes('id="settings-search-cookie-init"'), true)
+	assertEquals(html.includes('id="search-cookie-input"'), true)
+	assertEquals(js.includes("/settings/search-cookie"), true)
+	// The console must never claim this improves result quality: it removes a floor.
+	assertEquals(html.includes("不会</strong>提升排序质量"), true)
 })
 
 Deno.test("admin UI lists and manages durable memory with complete states", async () => {

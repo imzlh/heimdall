@@ -185,14 +185,20 @@ Deno.test({
 			)
 		}) as typeof fetch
 		try {
-			assertEquals((await forwardInference(inbound(model))).status, 429)
+			// The wait now runs for a bare 429 too, so the first request absorbs the
+			// throttle itself: one channel, nowhere to fail over to, so a short pause
+			// and a second attempt beats handing the caller a failure for an upstream
+			// that is merely busy. `Retry-After` was absent here — the common shape —
+			// which used to skip the wait entirely and return in a millisecond.
+			assertEquals((await forwardInference(inbound(model))).status, 200)
+			assertEquals(calls, 2)
 			await drainHealthSinkForTesting()
-			// On a single-channel deployment a cooldown has nowhere to divert load,
-			// so refusing locally would turn one throttled request into minutes of
-			// total outage. The next request must still reach the upstream.
+			// And the 429 did not bench the channel: on a single-channel deployment a
+			// cooldown has nowhere to divert load, so refusing locally would turn one
+			// throttled request into minutes of total outage.
 			const second = await forwardInference(inbound(model))
 			assertEquals(second.status, 200)
-			assertEquals(calls, 2)
+			assertEquals(calls, 3)
 		} finally {
 			globalThis.fetch = originalFetch
 			kv.close()
@@ -211,9 +217,14 @@ Deno.test({
 
 		const originalFetch = globalThis.fetch
 		let calls = 0
+		// Each rate-limited request now costs two upstream calls: the attempt, then one
+		// retry after a short wait, because a single-channel pool has nowhere to fail
+		// over to. Nine failing requests is therefore eighteen calls, and the
+		// nineteenth is the one that recovers.
+		const failingCalls = 18
 		globalThis.fetch = (() => {
 			calls++
-			if (calls <= 9) {
+			if (calls <= failingCalls) {
 				return Promise.resolve(new Response("busy", { status: 429 }))
 			}
 			return Promise.resolve(
@@ -237,7 +248,7 @@ Deno.test({
 			// tenth request proves a zero cooldown keeps the actual route alive, not
 			// merely an in-memory status object that routing later excludes.
 			assertEquals((await forwardInference(inbound(model))).status, 200)
-			assertEquals(calls, 10)
+			assertEquals(calls, failingCalls + 1)
 		} finally {
 			globalThis.fetch = originalFetch
 			await drainHealthSinkForTesting()
@@ -468,6 +479,81 @@ Deno.test({
 			assertEquals(calls, 2)
 		} finally {
 			globalThis.fetch = originalFetch
+			kv.close()
+		}
+	},
+})
+
+Deno.test({
+	name: "a 429 with no Retry-After is still waited out on a lone channel",
+	permissions: { env: true, read: true, write: true },
+	fn: async () => {
+		const kv = await Deno.openKv(":memory:")
+		setKvForTesting(kv)
+		const model = "bare-429-model"
+		await upsertChannel(channel("bare-429", model, 1))
+		const originalFetch = globalThis.fetch
+		let calls = 0
+		globalThis.fetch = (() => {
+			calls++
+			// No Retry-After. The header is optional and plenty of relays omit it, which
+			// made this the common shape — and requiring one skipped the wait entirely,
+			// so a rate-limited single-channel pool failed in a millisecond. Every
+			// earlier test set the header, which is why the gap survived.
+			if (calls === 1) return Promise.resolve(new Response("busy", { status: 429 }))
+			return Promise.resolve(
+				Response.json({
+					id: "ok",
+					object: "chat.completion",
+					choices: [{
+						index: 0,
+						message: { role: "assistant", content: "hi" },
+						finish_reason: "stop",
+					}],
+				}),
+			)
+		}) as typeof fetch
+		try {
+			const started = Date.now()
+			const response = await forwardInference(inbound(model))
+			assertEquals(response.status, 200)
+			assertEquals(calls, 2)
+			// A guess, so it is deliberately shorter than the ceiling a named delay may
+			// claim — but it is a real pause, not an immediate re-dial of a pool that
+			// just said no.
+			assert(
+				Date.now() - started >= 1_500,
+				`expected a short wait before retrying, took ${Date.now() - started}ms`,
+			)
+		} finally {
+			globalThis.fetch = originalFetch
+			await drainHealthSinkForTesting()
+			kv.close()
+		}
+	},
+})
+
+Deno.test({
+	name: "a bare 429 that stays limited still advises the client when to come back",
+	permissions: { env: true, read: true, write: true },
+	fn: async () => {
+		const kv = await Deno.openKv(":memory:")
+		setKvForTesting(kv)
+		const model = "bare-429-persistent-model"
+		await upsertChannel(channel("bare-429-persistent", model, 1))
+		const originalFetch = globalThis.fetch
+		globalThis.fetch = (() =>
+			Promise.resolve(new Response("busy", { status: 429 }))) as typeof fetch
+		try {
+			const response = await forwardInference(inbound(model))
+			assertEquals(response.status, 429)
+			// Relaying the upstream's silence left the client to invent an interval,
+			// which in practice means retrying at once against a pool that just refused.
+			assertExists(response.headers.get("retry-after"))
+			await response.body?.cancel()
+		} finally {
+			globalThis.fetch = originalFetch
+			await drainHealthSinkForTesting()
 			kv.close()
 		}
 	},

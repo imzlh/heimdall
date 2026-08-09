@@ -6,6 +6,7 @@ import {
 	MAX_CHAT_STORED_ASSET_BYTES,
 } from "../config/constants.ts"
 import { log } from "../util/log.ts"
+import { isRateLimitErrorMessage } from "../chat/rate-limit.ts"
 import { Database } from "./sqlite.ts"
 import type {
 	ChatAskUserAnswer,
@@ -1730,6 +1731,7 @@ export function startChatTurn(input: {
 	userContent: ChatContentPart[]
 	userModel: string
 	assistantModel: string
+	assistantMetadata?: Record<string, unknown>
 	/**
 	 * Replace this user message rather than appending after it. The new turn is
 	 * inserted as its sibling, so the original stays on disk as another variant and
@@ -1773,6 +1775,7 @@ export function startChatTurn(input: {
 			content: [],
 			status: "streaming",
 			model: input.assistantModel,
+			metadata: input.assistantMetadata,
 		})
 		return { runId, user, assistant }
 	})
@@ -1792,6 +1795,7 @@ export function startChatRegenerateTurn(input: {
 	runModel: string
 	messageId: string
 	assistantModel: string
+	assistantMetadata?: Record<string, unknown>
 }): { runId: string; user: ChatMessage | null; assistant: ChatMessage } {
 	return withTransaction(() => {
 		const target = getChatMessage(input.messageId)
@@ -1807,9 +1811,52 @@ export function startChatRegenerateTurn(input: {
 			content: [],
 			status: "streaming",
 			model: input.assistantModel,
+			metadata: input.assistantMetadata,
 			parentId,
 		})
 		return { runId, user: parentId ? getChatMessage(parentId) : null, assistant }
+	})
+}
+
+/**
+ * Re-open the active failed assistant row in place. Unlike regenerate this does
+ * not create a sibling: the already-visible prefix is the content being resumed.
+ */
+export function startChatContinueTurn(input: {
+	conversationId: string
+	runModel: string
+	messageId: string
+	assistantModel: string
+	assistantMetadata?: Record<string, unknown>
+}): { runId: string; user: null; assistant: ChatMessage; resumeContent: ChatContentPart[] } {
+	return withTransaction(() => {
+		const target = getChatMessage(input.messageId)
+		if (!target || target.conversationId !== input.conversationId) {
+			throw new Error("message to continue not found")
+		}
+		if (target.role !== "assistant" || target.status !== "error") {
+			throw new Error("only a failed assistant message can be continued")
+		}
+		if (activeLeafId(input.conversationId) !== target.id) {
+			throw new Error("only the latest reply can be continued")
+		}
+		const terminal = target.content.at(-1)
+		if (
+			terminal?.type !== "error" ||
+			(terminal.code !== "rate_limit" && !isRateLimitErrorMessage(terminal.message))
+		) {
+			throw new Error("only a rate-limited reply can be continued")
+		}
+		const resumeContent = target.content.slice(0, -1)
+		const runId = createChatRun(input.conversationId, input.runModel)
+		const assistant = updateChatMessage(target.id, {
+			status: "streaming",
+			content: resumeContent,
+			model: input.assistantModel,
+			metadata: { ...(target.metadata ?? {}), ...(input.assistantMetadata ?? {}) },
+		})
+		if (!assistant) throw new Error("message to continue not found")
+		return { runId, user: null, assistant, resumeContent }
 	})
 }
 
@@ -1820,6 +1867,7 @@ export function startChatAskResponseTurn(input: {
 	answers: ChatAskUserAnswer[]
 	userModel: string
 	assistantModel: string
+	assistantMetadata?: Record<string, unknown>
 }): { runId: string; prompt: ChatMessage; user: ChatMessage; assistant: ChatMessage } {
 	return withTransaction(() => {
 		if (hasActiveChatRun(input.conversationId)) {
@@ -1889,6 +1937,7 @@ export function startChatAskResponseTurn(input: {
 			content: [],
 			status: "streaming",
 			model: input.assistantModel,
+			metadata: input.assistantMetadata,
 		})
 		return { runId, prompt, user, assistant }
 	})

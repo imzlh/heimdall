@@ -1,6 +1,6 @@
 import type { Channel } from "../../types/channel.ts"
 import type { WireProtocol } from "../../types/protocol.ts"
-import type { ChannelCapabilities, EndpointSupport } from "../../types/capability.ts"
+import type { ChannelCapabilities, EndpointSupport, ModelLimits } from "../../types/capability.ts"
 import { MODELS_CACHE_TTL_MS, PROXY_CONTROL_PLANE_TIMEOUT_MS } from "../../config/constants.ts"
 import { listChannels } from "../../store/channels.ts"
 import { listCapabilities } from "../../store/capabilities.ts"
@@ -115,12 +115,6 @@ export interface ProtocolFilter {
 	/** Only count protocols exposing this endpoint (e.g. `images`). */
 	requireEndpoint?: keyof EndpointSupport
 	/**
-	 * Only count protocols that can carry a conversation, resolved exactly as the
-	 * router resolves it. Distinct from `requireEndpoint: "chat"`, which asks about
-	 * one upstream route rather than about whether chat is routable at all.
-	 */
-	requireChat?: boolean
-	/**
 	 * Drop individual models the upstream declared incapable of producing this
 	 * output modality (e.g. `image`).
 	 *
@@ -144,7 +138,6 @@ function protocolAllowed(
 		filter.requireEndpoint &&
 		!protocolSupportsEndpoint(channel, protocol, filter.requireEndpoint, caps)
 	) return false
-	if (filter.requireChat && !channelServesChat(channel, protocol, caps)) return false
 	return true
 }
 
@@ -234,6 +227,19 @@ export interface ModelCatalog {
 	imageCandidatesByChannel: Map<string, string[]>
 	/** Channels serving each chat-capable model, for the same purpose. */
 	channelsByModel: Map<string, string[]>
+	/**
+	 * Published limits per model, merged across the channels that serve it.
+	 *
+	 * Sparse: only models whose listing entry carried a usable number appear, and a
+	 * missing key means no upstream said anything — which consumers must read as
+	 * unknown and answer with their own default, never as zero.
+	 *
+	 * When two channels publish different windows for the same model id, the
+	 * SMALLER is kept. Either channel may serve the request, so the catalogue can
+	 * only promise what the least capable of them accepts; taking the larger would
+	 * size a prompt that one of the two routes rejects.
+	 */
+	modelLimits: Map<string, ModelLimits>
 }
 
 /**
@@ -256,6 +262,18 @@ function preferReachable(filtered: Set<string>, unfiltered: Set<string>, scope: 
 	return [...unfiltered].sort()
 }
 
+/**
+ * The smaller of two optional numbers, or whichever one is defined.
+ *
+ * Undefined means "this channel published nothing", which is not a claim that the
+ * limit is small — so it must never win a comparison against a real number.
+ */
+function minDefined(a: number | undefined, b: number | undefined): number | undefined {
+	if (a === undefined) return b
+	if (b === undefined) return a
+	return Math.min(a, b)
+}
+
 /** Assemble the catalog from already-loaded channel + capability records. */
 export function buildModelCatalog(
 	channels: readonly Channel[],
@@ -269,14 +287,50 @@ export function buildModelCatalog(
 	/** Models on a channel whose images/edits endpoint actually answered. */
 	const imageEdits = new Set<string>()
 	const chatCapable = new Set<string>()
+	/**
+	 * The same set without the routability requirement.
+	 *
+	 * Kept so requiring routability can never empty the picker outright. It is the
+	 * chat equivalent of `pubUnfiltered`, and for the same reason: a blank picker
+	 * reads as a broken product, while a listed model whose request fails gives the
+	 * reader an error they can act on.
+	 */
+	const chatCapableUnrouted = new Set<string>()
 	/** Which channel serves each image model, for same-origin preference below. */
 	const imagesByChannel = new Map<string, string[]>()
 	const imageEditsByChannel = new Map<string, string[]>()
 	const imageCandidatesByChannel = new Map<string, string[]>()
 	/** Which channels serve each chat-capable model, for the same reason. */
 	const channelsByModel = new Map<string, string[]>()
+	/** Channels that serve a chat model but cannot route a conversation to it. */
+	const unroutedByModel = new Map<string, string[]>()
+	/** Published limits per model, narrowed to the smallest window on offer. */
+	const modelLimits = new Map<string, ModelLimits>()
 	for (const channel of channels) {
 		const caps = capsMap.get(channel.id)
+		// Read from every channel that lists the model, enabled or not, so a limit is
+		// known as soon as it was published rather than only once routing agrees.
+		for (const protocol of PROTOCOLS) {
+			const published = caps?.[protocol]?.modelLimits
+			if (!published) continue
+			for (const [model, limits] of Object.entries(published)) {
+				const existing = modelLimits.get(model)
+				if (!existing) {
+					modelLimits.set(model, limits)
+					continue
+				}
+				// The smaller of the two, field by field: either channel may take the
+				// request, so the catalogue can only promise what both accept.
+				modelLimits.set(model, {
+					...(minDefined(existing.contextTokens, limits.contextTokens) !== undefined
+						? { contextTokens: minDefined(existing.contextTokens, limits.contextTokens) }
+						: {}),
+					...(minDefined(existing.maxOutputTokens, limits.maxOutputTokens) !== undefined
+						? { maxOutputTokens: minDefined(existing.maxOutputTokens, limits.maxOutputTokens) }
+						: {}),
+				})
+			}
+		}
 		for (const model of channelModels(channel, caps)) {
 			adm.add(model)
 			if (channel.enabled) pubUnfiltered.add(model)
@@ -377,9 +431,18 @@ export function buildModelCatalog(
 		// live but unable to hold a conversation. That case has no honest listing —
 		// the router refuses every request for such a model before contacting
 		// anything, so offering it is offering a certain 503.
+		//
+		// But routability is answered from the same probe snapshot reachability is,
+		// and in the real prober `reachable` is DERIVED from the endpoint bits, so
+		// `reachable: false` implies every endpoint is false, which implies no chat
+		// target resolves. Requiring it unconditionally therefore re-introduced the
+		// double filter the paragraph above rejects, by another name: when a sweep
+		// misfires on every channel, the fallback rescues `public` while this set
+		// stays empty and the picker goes blank anyway. So the unrouted set is
+		// collected alongside, and used only if requiring routability would empty
+		// the picker outright.
 		for (
 			const model of channelModels(channel, caps, {
-				requireChat: true,
 				requireOutputModality: "text",
 			})
 		) {
@@ -398,8 +461,13 @@ export function buildModelCatalog(
 					) === "supported"
 			)
 			if (!textConfirmed && modelIdLooksLikeImageGenerator(upstreamModel)) continue
-			chatCapable.add(model)
-			channelsByModel.set(model, [...(channelsByModel.get(model) ?? []), channel.id])
+			chatCapableUnrouted.add(model)
+			if (PROTOCOLS.some((protocol) => channelServesChat(channel, protocol, caps))) {
+				chatCapable.add(model)
+				channelsByModel.set(model, [...(channelsByModel.get(model) ?? []), channel.id])
+			} else {
+				unroutedByModel.set(model, [...(unroutedByModel.get(model) ?? []), channel.id])
+			}
 		}
 	}
 	// Unlike the legacy gateway we do NOT fabricate a default "gpt-4o" entry when
@@ -411,10 +479,34 @@ export function buildModelCatalog(
 	const imageModels = [...images].filter((model) => servable.has(model)).sort()
 	const candidateModels = [...imageCandidates].filter((model) => servable.has(model)).sort()
 	const editableModels = [...imageEdits].filter((model) => servable.has(model)).sort()
+	// Routability filtered the picker down to nothing while models exist that a
+	// reader could otherwise pick. That is the probe-misfire shape, not an
+	// images-only channel: serve the unrouted set so the page stays usable, and let
+	// the request fail with a routing error the reader can act on.
+	//
+	// `channelsByModel` is completed from the unrouted map in that case, because
+	// image-model ordering reads it to prefer a channel already serving the
+	// conversation; leaving it empty would silently disable that preference for
+	// exactly the models being served through this fallback.
+	const chatFiltered = publicModels.filter((model) => chatCapable.has(model))
+	const chatUnrouted = publicModels.filter((model) => chatCapableUnrouted.has(model))
+	const chatModels = chatFiltered.length > 0 || chatUnrouted.length === 0
+		? chatFiltered
+		: chatUnrouted
+	if (chatModels === chatUnrouted) {
+		log.warn("no channel can route a conversation, serving unrouted chat models", {
+			models: chatUnrouted.length,
+		})
+		for (const model of chatUnrouted) {
+			if (channelsByModel.has(model)) continue
+			const unrouted = unroutedByModel.get(model)
+			if (unrouted) channelsByModel.set(model, unrouted)
+		}
+	}
 	return {
 		public: publicModels,
 		admin: [...adm].sort(),
-		chat: publicModels.filter((model) => chatCapable.has(model)),
+		chat: chatModels,
 		images: imageModels,
 		imageCandidates: candidateModels,
 		imageEdits: editableModels,
@@ -422,6 +514,7 @@ export function buildModelCatalog(
 		imageEditsByChannel,
 		imageCandidatesByChannel,
 		channelsByModel,
+		modelLimits,
 	}
 }
 
@@ -588,6 +681,21 @@ export async function imageEditingAvailable(model?: string): Promise<boolean> {
 /** Call after any channel/capability mutation so the next read recomputes. */
 export function invalidateModelCatalog(): void {
 	catalog.invalidate()
+}
+
+/**
+ * What any upstream published about one model's limits, or undefined for unknown.
+ *
+ * A discovery failure answers undefined rather than throwing: an unknown window
+ * falls back to a family default, so a stalled catalogue costs a slightly
+ * different trim rather than a failed reply.
+ */
+export async function publishedModelLimits(model: string): Promise<ModelLimits | undefined> {
+	try {
+		return (await catalog.get()).modelLimits.get(normalizeModelId(model) ?? model)
+	} catch {
+		return undefined
+	}
 }
 
 /** Format a model list as an OpenAI `/v1/models` response body. */

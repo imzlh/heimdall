@@ -4,6 +4,7 @@ import type { InboundRequest } from "./request.ts"
 import type { AttemptOutcome } from "./attempt.ts"
 import { ENDPOINT_PROTOCOL, type EndpointKind } from "../types/protocol.ts"
 import {
+	DEFAULT_RATE_LIMIT_WAIT_MS,
 	HEALTH_UPDATE_TIMEOUT_MS,
 	MAX_NONSTREAM_RESPONSE_BYTES,
 	MAX_RATE_LIMIT_WAIT_MS,
@@ -1105,9 +1106,14 @@ export async function forwardInference(
 			// the same pool, so neither hazard applies. Requiring an idempotency key
 			// here would disable the wait for every ordinary chat request, which is all
 			// of them.
-			const wait = retryAfterValues.length > 0 ? Math.min(...retryAfterValues) : undefined
+			// `Retry-After` is optional, and a bare 429 is the common case — requiring
+			// one meant the wait almost never ran, which is what makes a rate-limited
+			// single-channel pool fail in a millisecond. A named delay is honoured; an
+			// absent one gets a short guess instead of a refusal to try.
+			const named = retryAfterValues.length > 0 ? Math.min(...retryAfterValues) : undefined
+			const wait = named ?? DEFAULT_RATE_LIMIT_WAIT_MS
 			if (
-				rateLimitWaitSpent || notes.length === 0 || wait === undefined ||
+				rateLimitWaitSpent || notes.length === 0 ||
 				wait > MAX_RATE_LIMIT_WAIT_MS ||
 				failureStatuses.length === 0 || !failureStatuses.every((value) => value === 429) ||
 				// Only when there was genuinely nowhere else to go. With a second channel
@@ -1124,6 +1130,9 @@ export async function forwardInference(
 			log.info("waiting out a rate limit: no other upstream can serve this request", {
 				model: inbound.model,
 				waitMs: wait,
+				// Whether the provider named the delay or the gateway guessed it. The two
+				// warrant different follow-up when this shows up repeatedly in a log.
+				retryAfterNamed: named !== undefined,
 				tried: notes,
 			})
 			// A client that hangs up mid-wait falls through to the 429 rather than being
@@ -1352,13 +1361,16 @@ export async function forwardInference(
 			failureStatuses.every((value) => value === 429)
 		? 429
 		: 503
-	// Prefer an upstream-supplied delay; otherwise give a 503 a small advisory
-	// backoff so clients do not immediately re-dial an exhausted pool.
+	// Prefer an upstream-supplied delay; otherwise advise a backoff of our own so
+	// clients do not immediately re-dial. A 429 needs this as much as a 503: the
+	// header is optional upstream, and relaying its absence leaves a client to
+	// invent an interval — usually by retrying at once, against a pool that just
+	// said no.
 	const retryAfterMs = retryAfterValues.length > 0
 		? Math.min(...retryAfterValues)
 		: status === 503
 		? UNAVAILABLE_RETRY_AFTER_MS
-		: undefined
+		: DEFAULT_RATE_LIMIT_WAIT_MS
 	// Five empty-pool stories must not share one message:
 	//   - matching routes exist but every one is `dead` → benched, redeem or wait
 	//   - the only route was cooling, was tried anyway, and failed → still cooling

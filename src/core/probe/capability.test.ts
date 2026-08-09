@@ -1,5 +1,6 @@
 import { assert, assertEquals, assertLess, assertMatch } from "@std/assert"
 import type { Channel } from "../../types/channel.ts"
+import type { ChannelCapabilities } from "../../types/capability.ts"
 import { effectiveModels, validateChannel } from "../compat.ts"
 import { buildModelCatalog } from "../models/discovery.ts"
 import { MAX_CONCURRENT_DEPLOYMENT_PROBES, probeChannel } from "./capability.ts"
@@ -17,6 +18,229 @@ function testChannel(partial: Partial<Channel> = {}): Channel {
 		...partial,
 	}
 }
+
+Deno.test({
+	name: "an out-of-credits refusal confirms the endpoint instead of hiding it",
+	permissions: { env: true, read: true },
+	fn: async () => {
+		const originalFetch = globalThis.fetch
+		// The live failure. A relay serving grok answered the chat probe with "You
+		// have run out of credits or need a Grok subscription" on an ordinary
+		// rejection status. That is a statement about the wallet and proof the route
+		// is there — the request reached billing, which sits behind routing — but it
+		// read as `unavailable`, so `chat: false` was recorded and every
+		// conversational model the channel served became unroutable. The reader saw
+		// grok-4.5 in the picker and got "matching upstreams serve this model but
+		// expose no endpoint that can carry this request" in a millisecond.
+		//
+		// Distinct from the 401/403 branch, which keeps an exhausted shared pool out
+		// of rotation: there the credential itself was the gate. Here the key was
+		// accepted, and a top-up or a daily reset fixes the balance without changing
+		// what the channel serves — so the endpoint is recorded as present and the
+		// upstream's own words reach the reader on the next request.
+		globalThis.fetch = ((input: string | URL | Request) => {
+			const url = String(input instanceof Request ? input.url : input)
+			if (url.includes("/models")) {
+				return Promise.resolve(Response.json({ data: [{ id: "grok-4.5" }] }))
+			}
+			if (url.includes("/chat/completions")) {
+				return Promise.resolve(Response.json({
+					error: {
+						message: "You have run out of credits or need a Grok subscription. Add credits at " +
+							"https://grok.com/?_s=usage or upgrade at https://grok.com/supergrok.",
+					},
+				}, { status: 400 }))
+			}
+			return Promise.resolve(new Response("not found", { status: 404 }))
+		}) as typeof fetch
+		try {
+			const caps = await probeChannel(testChannel())
+			assertEquals(caps.openai?.endpoints.chat, true)
+			assertEquals(caps.openai?.reachable, true)
+		} finally {
+			globalThis.fetch = originalFetch
+		}
+	},
+})
+
+Deno.test({
+	name: "a spent balance in Chinese is read the same way",
+	permissions: { env: true, read: true },
+	fn: async () => {
+		const originalFetch = globalThis.fetch
+		// This deployment's relays answer in Chinese, so the phrases have to be
+		// matched too — an English-only rule would leave the same outage in place for
+		// every domestic relay.
+		globalThis.fetch = ((input: string | URL | Request) => {
+			const url = String(input instanceof Request ? input.url : input)
+			if (url.includes("/models")) return Promise.resolve(Response.json({ data: [{ id: "m1" }] }))
+			if (url.includes("/chat/completions")) {
+				return Promise.resolve(
+					Response.json({ error: { message: "余额不足，请充值后再试" } }, { status: 402 }),
+				)
+			}
+			return Promise.resolve(new Response("not found", { status: 404 }))
+		}) as typeof fetch
+		try {
+			const caps = await probeChannel(testChannel())
+			assertEquals(caps.openai?.endpoints.chat, true)
+		} finally {
+			globalThis.fetch = originalFetch
+		}
+	},
+})
+
+Deno.test({
+	name: "an Anthropic model listing is requested past its 20-item default page",
+	permissions: { env: true, read: true },
+	fn: async () => {
+		const originalFetch = globalThis.fetch
+		// Anthropic's /v1/models paginates at 20 by default, so a bare GET lost every
+		// model past the twentieth. On an Anthropic-only channel those never entered
+		// the catalogue and no re-probe would ever find them — the listing is not
+		// wrong, just truncated, so nothing looked broken.
+		let listingUrl = ""
+		globalThis.fetch = ((input: RequestInfo | URL) => {
+			const url = String(input instanceof Request ? input.url : input)
+			if (url.includes("/models")) {
+				listingUrl = url
+				return Promise.resolve(Response.json({
+					data: Array.from({ length: 25 }, (_, i) => ({ id: `claude-${i}` })),
+				}))
+			}
+			if (url.includes("/messages")) {
+				return Promise.resolve(
+					Response.json({ error: { message: "max_tokens is required" } }, { status: 400 }),
+				)
+			}
+			return Promise.resolve(new Response("not found", { status: 404 }))
+		}) as typeof fetch
+		try {
+			const caps = await probeChannel(testChannel({
+				compat: { anthropic: { baseUrl: "https://api.anthropic.example" } },
+			}))
+			assertMatch(listingUrl, /[?&]limit=1000\b/)
+			assertEquals(caps.anthropic?.models?.length, 25)
+		} finally {
+			globalThis.fetch = originalFetch
+		}
+	},
+})
+
+Deno.test({
+	name: "a transient /models failure keeps the previous listing instead of blanking it",
+	permissions: { env: true, read: true },
+	fn: async () => {
+		const originalFetch = globalThis.fetch
+		// The outage this guards. `fetchModels` collapsed a network blip, a 429 on the
+		// listing, an oversized body and unparseable JSON alike into "no models", and
+		// the sweep wrote that unconditionally — so a channel whose inference
+		// endpoints had just probed healthy served nothing at all until the next
+		// successful sweep, every request refused before an upstream was contacted.
+		globalThis.fetch = ((input: RequestInfo | URL) => {
+			const url = String(input instanceof Request ? input.url : input)
+			if (url.includes("/models")) return Promise.reject(new TypeError("connection reset"))
+			if (url.includes("/chat/completions")) {
+				return Promise.resolve(
+					Response.json({ error: { message: "messages is required" } }, { status: 400 }),
+				)
+			}
+			return Promise.resolve(new Response("not found", { status: 404 }))
+		}) as typeof fetch
+		try {
+			const previous: ChannelCapabilities = {
+				probedAt: Date.now() - 60_000,
+				openai: {
+					reachable: true,
+					endpoints: { models: true, chat: true },
+					models: ["kept-a", "kept-b"],
+					modelModalities: { "kept-b": { output: ["image"] } },
+				},
+			}
+			const caps = await probeChannel(testChannel(), { previous })
+			// This sweep's own verdicts stand: chat was confirmed, and the listing
+			// endpoint is reported as it answered now, not as it answered before.
+			assertEquals(caps.openai?.endpoints.chat, true)
+			assertEquals(caps.openai?.endpoints.models, false)
+			// But the models are carried forward, because a listing that could not be
+			// read is not an empty listing.
+			assertEquals(caps.openai?.models, ["kept-a", "kept-b"])
+			// Carried together with the ids they key: dropping them would turn
+			// "declared image-only" back into "unknown" and re-admit a generator to the
+			// chat catalogue.
+			assertEquals(caps.openai?.modelModalities, { "kept-b": { output: ["image"] } })
+		} finally {
+			globalThis.fetch = originalFetch
+		}
+	},
+})
+
+Deno.test({
+	name: "a listing shape the gateway cannot read is not treated as an empty catalogue",
+	permissions: { env: true, read: true },
+	fn: async () => {
+		const originalFetch = globalThis.fetch
+		// A 200 in a wrapper no known shape matches — here `{data:{models:[...]}}`,
+		// where `data` is a non-array object so the `??` chain stops before `models`.
+		// Read as "empty" this recurs on every sweep, with no transient component.
+		globalThis.fetch = ((input: RequestInfo | URL) => {
+			const url = String(input instanceof Request ? input.url : input)
+			if (url.includes("/models")) {
+				return Promise.resolve(Response.json({ data: { models: [{ id: "hidden" }] } }))
+			}
+			if (url.includes("/chat/completions")) {
+				return Promise.resolve(
+					Response.json({ error: { message: "messages is required" } }, { status: 400 }),
+				)
+			}
+			return Promise.resolve(new Response("not found", { status: 404 }))
+		}) as typeof fetch
+		try {
+			const previous: ChannelCapabilities = {
+				probedAt: Date.now() - 60_000,
+				openai: { reachable: true, endpoints: { models: true, chat: true }, models: ["kept"] },
+			}
+			const caps = await probeChannel(testChannel(), { previous })
+			// The endpoint answered, so `models: true` is correct here — the shape, not
+			// the route, is what went unrecognized.
+			assertEquals(caps.openai?.endpoints.models, true)
+			assertEquals(caps.openai?.models, ["kept"])
+		} finally {
+			globalThis.fetch = originalFetch
+		}
+	},
+})
+
+Deno.test({
+	name: "a listing that is genuinely empty replaces the previous one",
+	permissions: { env: true, read: true },
+	fn: async () => {
+		const originalFetch = globalThis.fetch
+		// The other side of the distinction: a readable listing that really has no
+		// models must not be overridden by a stale one, or a channel that stopped
+		// serving a model would keep advertising it indefinitely.
+		globalThis.fetch = ((input: RequestInfo | URL) => {
+			const url = String(input instanceof Request ? input.url : input)
+			if (url.includes("/models")) return Promise.resolve(Response.json({ data: [] }))
+			if (url.includes("/chat/completions")) {
+				return Promise.resolve(
+					Response.json({ error: { message: "messages is required" } }, { status: 400 }),
+				)
+			}
+			return Promise.resolve(new Response("not found", { status: 404 }))
+		}) as typeof fetch
+		try {
+			const previous: ChannelCapabilities = {
+				probedAt: Date.now() - 60_000,
+				openai: { reachable: true, endpoints: { models: true, chat: true }, models: ["gone"] },
+			}
+			const caps = await probeChannel(testChannel(), { previous })
+			assertEquals(caps.openai?.models, [])
+		} finally {
+			globalThis.fetch = originalFetch
+		}
+	},
+})
 
 Deno.test({
 	name: "an edit-only OpenAI source is reachable without generation support",
@@ -698,15 +922,18 @@ Deno.test({
 })
 
 Deno.test({
-	name: "a parameter rejection proves an endpoint exists whatever status carries it",
+	name: "a 500 is not proof an endpoint exists, whatever the body says",
 	permissions: { env: true, read: true },
 	fn: async () => {
 		const originalFetch = globalThis.fetch
-		// A relay that serves image generation answered the probe's model-less body
-		// with 500 rather than 400. Judging existence by status alone recorded the
-		// endpoint missing, and because routing consults that bit the channel's
-		// image models were never offered — the source was enrolled and then never
-		// used for the one thing it was added for.
+		// The verdict is a rule about status. A 5xx means nothing demonstrably handled
+		// the request, so it is not evidence — even when the body names a faulted
+		// parameter, which under the old body-reading policy counted as proof.
+		//
+		// That policy is what this test used to assert, and it is gone because it did
+		// not hold: every relay that phrased a refusal a new way took a channel down
+		// until a pattern was added for it. Telling a transient 500 from a retired
+		// route is the health layer's job, not the probe's.
 		globalThis.fetch = ((input: string | URL | Request) => {
 			const url = String(input instanceof Request ? input.url : input)
 			if (url.includes("/models")) {
@@ -727,9 +954,55 @@ Deno.test({
 		}) as typeof fetch
 		try {
 			const caps = await probeChannel(testChannel())
-			assertEquals(caps.openai?.endpoints.images, true)
-			// The route that really is absent stays absent.
+			assertEquals(caps.openai?.endpoints.images, false)
 			assertEquals(caps.openai?.endpoints.imageEdits, false)
+			// The upstream's own words survive for the operator either way.
+			assertMatch(String(caps.openai?.error), /model parameter/)
+		} finally {
+			globalThis.fetch = originalFetch
+		}
+	},
+})
+
+Deno.test({
+	name: "a 4xx that is not 403 or 404 confirms the endpoint",
+	permissions: { env: true, read: true },
+	fn: async () => {
+		const originalFetch = globalThis.fetch
+		// The other half of the rule, and the fix for three separate outages. Each of
+		// these is a true statement made by code sitting behind the route — a missing
+		// field, a model the relay does not dispatch, a spent balance — and each was
+		// previously read as an absent endpoint, which made every model on the channel
+		// answer 503 before anything was contacted.
+		const bodies: Record<string, { status: number; message: string }> = {
+			"/chat/completions": { status: 400, message: "messages is required" },
+			"/completions": { status: 400, message: "unknown provider for model" },
+			"/responses": { status: 402, message: "You have run out of credits" },
+			"/embeddings": { status: 429, message: "too many requests" },
+		}
+		globalThis.fetch = ((input: string | URL | Request) => {
+			const url = String(input instanceof Request ? input.url : input)
+			if (url.includes("/models")) {
+				return Promise.resolve(Response.json({ object: "list", data: [{ id: "m1" }] }))
+			}
+			for (const [path, reply] of Object.entries(bodies)) {
+				if (url.includes(path)) {
+					return Promise.resolve(
+						Response.json({ error: { message: reply.message } }, { status: reply.status }),
+					)
+				}
+			}
+			return Promise.resolve(new Response("not found", { status: 404 }))
+		}) as typeof fetch
+		try {
+			const caps = await probeChannel(testChannel())
+			assertEquals(caps.openai?.endpoints.chat, true)
+			assertEquals(caps.openai?.endpoints.completions, true)
+			assertEquals(caps.openai?.endpoints.responses, true)
+			assertEquals(caps.openai?.endpoints.embeddings, true)
+			// A real 404 still means absent.
+			assertEquals(caps.openai?.endpoints.images, false)
+			assertEquals(caps.openai?.reachable, true)
 		} finally {
 			globalThis.fetch = originalFetch
 		}
@@ -760,7 +1033,7 @@ Deno.test({
 								type: "invalid_request_error",
 								param: "prompt",
 							},
-						}, { status: 500 }),
+						}, { status: 400 }),
 					)
 				}
 				return Promise.resolve(
@@ -1115,9 +1388,11 @@ Deno.test({
 					}),
 				)
 			}
+			// A 5xx: nothing demonstrably handled this, so the endpoint stays
+			// unconfirmed and the upstream's words are what explain it.
 			return Promise.resolve(
 				Response.json({ error: { message: "image generation is disabled for this tier" } }, {
-					status: 402,
+					status: 503,
 				}),
 			)
 		}) as typeof fetch
@@ -1255,14 +1530,19 @@ Deno.test({
 })
 
 Deno.test({
-	name: "a generic invalid_request type is not accepted as proof an endpoint exists",
+	name: "a 405 on a route the relay retired is not proof it exists",
 	permissions: { env: true, read: true },
 	fn: async () => {
 		const originalFetch = globalThis.fetch
-		// `invalid_request_error` is the catch-all an OpenAI-shaped relay returns for
-		// unknown routes and wrong methods as readily as for a faulted field, so
-		// accepting it would enroll endpoints that answer nothing — the false
-		// positive the empty-body probe exists to catch.
+		// The cost of a status-only rule, stated plainly. 405 means the path was
+		// matched and the method refused, so by the rule the endpoint is there — and
+		// this relay is lying about a route it retired.
+		//
+		// Accepted deliberately. Being wrong here spends one request that relays the
+		// upstream's own "no handler for this path" to the reader. Being wrong the
+		// other way — the body-reading policy this replaced — made three separate
+		// relays vanish entirely, every model answering 503 before anything was
+		// contacted, because each phrased its refusal in a way no pattern matched.
 		globalThis.fetch = ((input: string | URL | Request) => {
 			const url = String(input instanceof Request ? input.url : input)
 			if (url.includes("/models")) {
@@ -1275,8 +1555,6 @@ Deno.test({
 					}),
 				)
 			}
-			// A retired route that still answers in OpenAI's shape, on a status that
-			// is not 404.
 			return Promise.resolve(
 				Response.json({
 					error: { message: "no handler for this path", type: "invalid_request_error" },
@@ -1286,8 +1564,10 @@ Deno.test({
 		try {
 			const caps = await probeChannel(testChannel())
 			assertEquals(caps.openai?.endpoints.chat, true)
-			assertEquals(caps.openai?.endpoints.embeddings, false)
-			assertEquals(caps.openai?.endpoints.images, false)
+			// A 405 counts, which is the tradeoff: an endpoint that answers nothing is
+			// recorded present rather than a working one being recorded absent.
+			assertEquals(caps.openai?.endpoints.embeddings, true)
+			assertEquals(caps.openai?.endpoints.images, true)
 		} finally {
 			globalThis.fetch = originalFetch
 		}

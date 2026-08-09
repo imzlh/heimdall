@@ -9,6 +9,7 @@
  */
 import { assert, assertEquals, assertRejects, assertStringIncludes } from "@std/assert"
 
+import { resetCookieJarForTesting } from "./cookie-jar.ts"
 import {
 	parseBingResults,
 	searchBing,
@@ -107,6 +108,52 @@ async function captureWarnings(run: () => Promise<void>): Promise<string[]> {
 	}
 	return lines
 }
+
+Deno.test("a recent search restricts the window; a plain one searches the whole index", async () => {
+	// The reported drift. Bing ranks by relevance over an index reaching back
+	// years, so "今日热点新闻" returned a single page about a statistics award — a
+	// correct match for the words and useless as an answer about today. Nothing in
+	// the request said the query was about now.
+	const urls: string[] = []
+	const serveBing = (url: string | URL | Request) => {
+		urls.push(String(url instanceof Request ? url.url : url))
+		return Promise.resolve(
+			new Response(
+				'<li class="b_algo"><h2><a href="https://example.com/a">t</a></h2><p>s</p></li>',
+				{ headers: { "content-type": "text/html" } },
+			),
+		)
+	}
+
+	await searchBing("今日热点新闻", { fetch: serveBing as typeof fetch, recentOnly: true })
+	// `ez5` is what the UI's own "past month" filter sets. A month rather than a
+	// day: the narrower windows return an empty page for anything niche.
+	assertStringIncludes(urls[0], 'filters=ex1:"ez5"')
+	// The query still travels verbatim and percent-encoded, CJK included.
+	assertStringIncludes(urls[0], encodeURIComponent("今日热点新闻"))
+
+	await searchBing("how does tcp work", { fetch: serveBing as typeof fetch })
+	// Opt-in, not the default: documentation and reference pages are frequently
+	// undated, and a month filter would hide the right answer to most questions.
+	assertEquals(urls[1].includes("filters="), false)
+
+	// Tavily has its own window, and it is sent on the same condition.
+	const bodies: string[] = []
+	const serveTavily = (_url: string | URL | Request, init?: RequestInit) => {
+		bodies.push(String(init?.body ?? ""))
+		return Promise.resolve(
+			Response.json({ results: [{ title: "t", url: "https://example.com/x", content: "c" }] }),
+		)
+	}
+	await searchWeb("今天的新闻", {
+		fetch: serveTavily as typeof fetch,
+		tavilyApiKey: KEY,
+		recentOnly: true,
+	})
+	assertStringIncludes(bodies[0], '"days":30')
+	await searchWeb("tcp handshake", { fetch: serveTavily as typeof fetch, tavilyApiKey: KEY })
+	assertEquals(bodies[1].includes('"days"'), false)
+})
 
 Deno.test("tavily results and answer are parsed", async () => {
 	const stub = stubFetch([[
@@ -572,6 +619,93 @@ Deno.test("bing follows a geographic redirect within its own service", async () 
 	assertEquals(out.provider, "bing")
 	assertEquals(urls.length, 2)
 	assertEquals(new URL(urls[1]).hostname, "cn.bing.com")
+})
+
+Deno.test("the seeded cookie is sent to the scraped backend", async () => {
+	resetCookieJarForTesting()
+	let seen: Headers | undefined
+	const fetchImpl = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+		seen = new Headers(init?.headers)
+		return bingPage(TWO_RESULT_PAGE)
+	}) as typeof fetch
+	await searchBing("deno", { fetch: fetchImpl, searchCookie: "MUID=seeded; SRCHD=AF=QBRE" })
+	const cookie = seen?.get("cookie") ?? ""
+	assertStringIncludes(cookie, "MUID=seeded")
+	assertStringIncludes(cookie, "SRCHD=AF=QBRE")
+})
+
+Deno.test("no cookie header is sent when nothing is configured", async () => {
+	resetCookieJarForTesting()
+	let seen: Headers | undefined
+	const fetchImpl = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+		seen = new Headers(init?.headers)
+		return bingPage(TWO_RESULT_PAGE)
+	}) as typeof fetch
+	await searchBing("deno", { fetch: fetchImpl })
+	// Absent rather than empty: a request carrying `Cookie: ` is not the same
+	// request as one carrying no cookie at all, and this backend's whole value is
+	// looking like an ordinary browser.
+	assertEquals(seen?.has("cookie"), false)
+})
+
+Deno.test("a cookie the host sets is carried into the next search", async () => {
+	resetCookieJarForTesting()
+	const cookies: (string | null)[] = []
+	const fetchImpl = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+		cookies.push(new Headers(init?.headers).get("cookie"))
+		const res = bingPage(TWO_RESULT_PAGE)
+		res.headers.append("set-cookie", "MUID=minted-by-host; Path=/; Secure")
+		return res
+	}) as typeof fetch
+
+	await searchBing("first", { fetch: fetchImpl })
+	await searchBing("second", { fetch: fetchImpl })
+	// The first request had nothing to send; the second carries what the host issued.
+	// That is the entire point of the jar — a per-request jar would be permanently
+	// cold and the header would never appear.
+	assertEquals(cookies[0], null)
+	assertStringIncludes(cookies[1] ?? "", "MUID=minted-by-host")
+})
+
+Deno.test("a cookie set on a redirect hop is absorbed and sent on the next hop", async () => {
+	resetCookieJarForTesting()
+	const cookies: (string | null)[] = []
+	const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
+		cookies.push(new Headers(init?.headers).get("cookie"))
+		if (cookies.length === 1) {
+			// The search host mints its identity cookies on exactly this response — the
+			// 302 that sends a new region to its country subdomain. A jar filled only
+			// from the final response would stay empty precisely when it matters.
+			return new Response(null, {
+				status: 302,
+				headers: {
+					location: "https://cn.bing.com/search?q=deno",
+					"set-cookie": "SRCHUID=V=2&GUID=abc; Path=/",
+				},
+			})
+		}
+		assertStringIncludes(String(input), "cn.bing.com")
+		return bingPage(TWO_RESULT_PAGE)
+	}) as typeof fetch
+
+	const out = await searchBing("deno", { fetch: fetchImpl })
+	assertEquals(out.provider, "bing")
+	assertEquals(cookies.length, 2)
+	assertEquals(cookies[0], null)
+	assertStringIncludes(cookies[1] ?? "", "SRCHUID=V=2&GUID=abc")
+})
+
+Deno.test("the paid backend is never sent the scraped backend's cookie", async () => {
+	resetCookieJarForTesting()
+	let seen: Headers | undefined
+	const stub = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+		seen = new Headers(init?.headers)
+		return tavilyBody({ results: [{ url: "https://a.example/x", title: "T", content: "C" }] })
+	}) as typeof fetch
+	await searchTavily("deno", KEY, { fetch: stub, searchCookie: "MUID=seeded" })
+	// The API authenticates with a key. A cookie here would be an unnecessary
+	// identifier attached to a paid, credentialed request.
+	assertEquals(seen?.has("cookie"), false)
 })
 
 Deno.test("bing refuses a redirect away from its search service", async () => {

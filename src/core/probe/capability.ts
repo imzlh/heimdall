@@ -6,6 +6,7 @@ import {
 import type {
 	ChannelCapabilities,
 	EndpointSupport,
+	ModelLimits,
 	ModelModality,
 	ProbedProtocol,
 } from "../../types/capability.ts"
@@ -43,7 +44,6 @@ type Existence =
 	| "unavailable"
 	| "error"
 
-const PROBE_VALIDATION_STATUSES = new Set([400, 409, 415, 422])
 const MAX_PROBE_ERROR_BYTES = 64 * 1024
 /** Cap on an upstream explanation kept for the admin UI. */
 const MAX_PROBE_MESSAGE_CHARS = 300
@@ -61,6 +61,14 @@ const MAX_NAMED_PROBE_MODELS = 3
 export interface ProbeChannelOptions {
 	signal?: AbortSignal
 	timeoutMs?: number
+	/**
+	 * The channel's last capability snapshot, when one exists.
+	 *
+	 * Consulted only to carry a model listing across a sweep that could not read
+	 * one. Endpoint verdicts are never inherited: those are re-established every
+	 * sweep, and a stale `true` would keep routing to an endpoint that has gone.
+	 */
+	previous?: ChannelCapabilities
 }
 
 function linkedProbeController(parent?: AbortSignal): {
@@ -258,6 +266,28 @@ async function classifyPost(
 		// different model needs to know the rejection was about the model even when
 		// the status alone would have been conclusive.
 		const modelRejected = declaresModelRejection(errorBody)
+		// The verdict is a rule about status, and nothing else.
+		//
+		// 404 and 403 are the failures: the first is the upstream saying the route
+		// does not exist, the second a refusal at the credential. A 5xx is also not
+		// proof — nothing demonstrably handled the request — and telling a transient
+		// outage from a retired relay is the health layer's job, not this one's.
+		//
+		// Everything else means something reached a handler and had an opinion about
+		// the request, which is the only question this probe asks. That includes every
+		// 4xx that is not 403/404: a missing `messages` array, a model the relay does
+		// not dispatch, a spent balance, a rate limit. Each is a true statement made by
+		// code sitting behind the route.
+		//
+		// Reading the body to decide this was the old design, and every relay that
+		// phrased a refusal a new way took a channel down until a pattern was added
+		// for it. Three outages came from exactly that: "unknown provider for model",
+		// then "model grok-imagine-image is only supported on /v1/images/generations",
+		// then "You have run out of credits or need a Grok subscription". All three
+		// proved the request had been handled, and all three were read as an absent
+		// endpoint — which made every model on the channel answer 503 before anything
+		// was contacted. Being wrong the other way costs one failed request that
+		// relays the upstream's own words.
 		if (res.status === 404) return { existence: "missing", message, modelRejected }
 		if (res.status === 401 || res.status === 403) {
 			// A declared quota problem is not a credential problem: the endpoint is
@@ -268,9 +298,15 @@ async function classifyPost(
 				modelRejected,
 			}
 		}
+		// Azure answers an unsupported route with a 200-shaped envelope rather than a
+		// 404, so this body read survives: it is how that platform spells the status
+		// above, not a guess at phrasing.
 		if (azure && errorBody && isAzureUnsupportedError(errorBody)) {
 			return { existence: "missing", message, modelRejected }
 		}
+		// A 2xx whose body is not a completion is the retired-relay shape: it claimed
+		// success while serving nothing, which is the one case where a 200 is not
+		// evidence.
 		if (res.ok) {
 			return {
 				existence: isPlausibleEndpointBody(errorBody, endpoint) ? "exists" : "unavailable",
@@ -278,19 +314,8 @@ async function classifyPost(
 				modelRejected,
 			}
 		}
-		if (PROBE_VALIDATION_STATUSES.has(res.status)) {
-			return { existence: "exists", message, modelRejected }
-		}
-		// An upstream that names the offending parameter has parsed the body and
-		// reached the handler, which is what the probe is trying to establish. The
-		// status it chose for that complaint is not reliable: relays answer a
-		// model-less image request with 402, 405 or 500 as readily as with 400, and
-		// judging by status alone recorded those endpoints missing while the same
-		// relay served them normally.
-		if (declaresParameterRejection(errorBody)) {
-			return { existence: "exists", message, modelRejected }
-		}
-		return { existence: "unavailable", message, modelRejected }
+		if (res.status >= 500) return { existence: "unavailable", message, modelRejected }
+		return { existence: "exists", message, modelRejected }
 	} catch (err) {
 		return {
 			existence: "error",
@@ -300,53 +325,17 @@ async function classifyPost(
 }
 
 /**
- * Whether a non-ok probe rejection declares a problem with a FIELD of the
- * request rather than with the route itself.
- *
- * Deliberately narrower than the 2xx leniency in `isPlausibleEndpointBody`,
- * which accepts any error envelope. Applying that rule here would count every
- * 5xx carrying an error object as proof of existence and would re-admit the
- * retired-route false positive that the empty-body probe exists to catch. Only
- * a named parameter, or a machine-readable validation type, shows the request
- * reached the handler and was understood well enough to be faulted.
- */
-function declaresParameterRejection(body: Uint8Array | undefined): boolean {
-	if (!body || body.length === 0) return false
-	let payload: unknown
-	try {
-		payload = JSON.parse(new TextDecoder().decode(body))
-	} catch {
-		return false
-	}
-	if (!payload || typeof payload !== "object") return false
-	const error = (payload as Record<string, unknown>).error
-	const record = error && typeof error === "object" ? error as Record<string, unknown> : undefined
-	if (!record) return false
-	if (typeof record.param === "string" && record.param.trim()) return true
-	// `invalid_request_error` is deliberately absent. It is OpenAI's catch-all for
-	// unknown routes, wrong methods and malformed input alike, so accepting it
-	// would mark a retired endpoint as present whenever the relay answers with
-	// something other than 404 — the exact false positive the empty-body probe
-	// exists to catch. Only a parameter-specific claim counts.
-	return [record.type, record.code].some((token) =>
-		typeof token === "string" &&
-		/invalid[_-]?param|missing[_-]?param|param[_-]?required|unknown[_-]?param/i.test(token)
-	)
-}
-
-/**
  * Whether a rejection is a complaint about the MODEL rather than about the route.
  *
- * A relay that serves both chat models and dedicated image models answers a chat
- * probe for one of the latter with "this model is only supported on
- * /v1/images/generations". That is a true statement about the model the probe
- * happened to name and says nothing about whether the endpoint exists — but it
- * arrives as an ordinary rejection, so the probe recorded `chat: false` for the
- * whole channel and every conversational model it served became unroutable.
+ * No longer part of the existence verdict — status alone decides that now — but
+ * still what steers the named-model retry: a relay that dispatches by model has
+ * to be asked with a model it serves, and this says whether the last name was
+ * the problem so the walk knows to try the next one rather than stop.
  *
- * Kept narrow: only a claim that names a route the model does belong to, or that
- * the model is unknown/unsupported here. A complaint about the missing `messages`
- * array is about the body and is already proof the endpoint exists.
+ * Kept narrow for that reason: only a claim that names a route the model does
+ * belong to, or that the model is unknown here. A complaint about the missing
+ * `messages` array is about the body, so the next candidate would hear the same
+ * thing and the walk should end.
  */
 function declaresModelRejection(body: Uint8Array | undefined): boolean {
 	if (!body || body.length === 0) return false
@@ -458,35 +447,126 @@ function extractModelModality(entry: unknown): ModelModality | undefined {
 }
 
 /**
- * Parse a models listing into ids plus whatever per-model modality data the
- * upstream volunteered.
+ * Field names a listing may use for a context window, most specific first.
  *
- * Modalities are keyed by the ids that actually survived normalization, so the
- * two halves of the snapshot can never disagree about which models exist.
+ * No standard exists, so every shape this gateway has seen is tried in turn:
+ * OpenRouter publishes `context_length`, vLLM `max_model_len`, Ollama-shaped
+ * relays `context_window`, and several aggregators nest the same number under
+ * `top_provider`. `max_input_tokens` is deliberately last — it describes the
+ * prompt half rather than the whole window, so it is the least precise answer to
+ * the question being asked and must not shadow a real total.
+ */
+const CONTEXT_TOKEN_FIELDS = [
+	"context_length",
+	"context_window",
+	"max_model_len",
+	"max_context_length",
+	"max_context_tokens",
+	"max_input_tokens",
+] as const
+/** Field names for a separately published completion cap. */
+const OUTPUT_TOKEN_FIELDS = ["max_output_tokens", "max_completion_tokens", "max_tokens"] as const
+/**
+ * Bounds on a published limit. The listing is untrusted input persisted into a
+ * capability record and then used to size a prompt, so a nonsense number must be
+ * rejected rather than stored: a window of 10 would trim every conversation to
+ * nothing, and one of 10^12 would defeat the budget it is supposed to inform.
+ */
+const MIN_CREDIBLE_CONTEXT_TOKENS = 1_024
+const MAX_CREDIBLE_CONTEXT_TOKENS = 16_000_000
+
+/**
+ * Read one positive integer token count out of a listing entry.
+ *
+ * Accepts a numeric string as well as a number: several relays publish these
+ * fields as strings, and rejecting those would silently lose the window on
+ * exactly the aggregator-shaped listings that bother to publish it.
+ */
+function extractTokenCount(
+	entry: Record<string, unknown>,
+	fields: readonly string[],
+): number | undefined {
+	for (const field of fields) {
+		const raw = entry[field]
+		const value = typeof raw === "string" ? Number(raw.trim()) : raw
+		if (typeof value !== "number" || !Number.isFinite(value)) continue
+		const tokens = Math.floor(value)
+		if (tokens < MIN_CREDIBLE_CONTEXT_TOKENS || tokens > MAX_CREDIBLE_CONTEXT_TOKENS) continue
+		return tokens
+	}
+	return undefined
+}
+
+/**
+ * Published limits for one listing entry, or undefined when it declares none.
+ *
+ * `top_provider` is consulted as a fallback for the window because
+ * OpenRouter-shaped listings put the authoritative number there when the
+ * top-level field is absent or describes the family rather than the route.
+ */
+function extractModelLimits(entry: unknown): ModelLimits | undefined {
+	if (!entry || typeof entry !== "object") return undefined
+	const record = entry as Record<string, unknown>
+	const nested = record.top_provider && typeof record.top_provider === "object"
+		? record.top_provider as Record<string, unknown>
+		: undefined
+	const contextTokens = extractTokenCount(record, CONTEXT_TOKEN_FIELDS) ??
+		(nested ? extractTokenCount(nested, CONTEXT_TOKEN_FIELDS) : undefined)
+	const maxOutputTokens = extractTokenCount(record, OUTPUT_TOKEN_FIELDS) ??
+		(nested ? extractTokenCount(nested, OUTPUT_TOKEN_FIELDS) : undefined)
+	if (contextTokens === undefined && maxOutputTokens === undefined) return undefined
+	const limits: ModelLimits = {}
+	if (contextTokens !== undefined) limits.contextTokens = contextTokens
+	if (maxOutputTokens !== undefined) limits.maxOutputTokens = maxOutputTokens
+	return limits
+}
+
+/**
+ * Parse a models listing into ids plus whatever per-model data the upstream
+ * volunteered — declared modalities and published limits.
+ *
+ * Both maps are keyed by the ids that actually survived normalization, so no part
+ * of the snapshot can disagree with another about which models exist.
  */
 function extractModelListing(data: unknown): {
 	models?: string[]
 	modelModalities?: Record<string, ModelModality>
+	modelLimits?: Record<string, ModelLimits>
 } {
 	const obj = data as { data?: unknown; models?: unknown } | null
 	const arr = (obj?.data ?? obj?.models ?? data) as unknown
+	// No recognized wrapper held an array. `models` stays undefined, which the
+	// caller reads as "could not be read" — distinct from the empty array below.
 	if (!Array.isArray(arr)) return {}
 	const ids = normalizeModelIds(arr
 		.map((m) => (typeof m === "string" ? m : (m as { id?: unknown })?.id)))
-	if (ids.length === 0) return {}
+	// An array that yielded no usable ids IS an answer: the upstream listed nothing,
+	// or listed only entries this gateway rejected. Returned as an empty array rather
+	// than undefined so it is not mistaken for an unreadable listing — a channel that
+	// stopped serving its models must stop advertising them, and conflating the two
+	// would keep a stale listing alive forever.
+	if (ids.length === 0) return { models: [] }
 	const known = new Set(ids)
 	const modalities: Record<string, ModelModality> = {}
+	const limits: Record<string, ModelLimits> = {}
 	for (const entry of arr) {
 		const id = normalizeModelId(typeof entry === "string" ? entry : (entry as { id?: unknown })?.id)
 		// An id dropped by normalization, or one past the per-channel cap, has no
 		// place in `models`, so carrying modality data for it would describe a
 		// model this snapshot does not claim to serve.
-		if (!id || !known.has(id) || modalities[id]) continue
-		const modality = extractModelModality(entry)
-		if (modality) modalities[id] = modality
+		if (!id || !known.has(id)) continue
+		if (!modalities[id]) {
+			const modality = extractModelModality(entry)
+			if (modality) modalities[id] = modality
+		}
+		if (!limits[id]) {
+			const limit = extractModelLimits(entry)
+			if (limit) limits[id] = limit
+		}
 	}
 	const modelModalities = Object.keys(modalities).length > 0 ? modalities : undefined
-	return { models: ids, modelModalities }
+	const modelLimits = Object.keys(limits).length > 0 ? limits : undefined
+	return { models: ids, modelModalities, modelLimits }
 }
 
 /** Outcome of a models-listing probe. */
@@ -495,6 +575,16 @@ interface ModelsProbe {
 	authorized: boolean
 	models?: string[]
 	modelModalities?: Record<string, ModelModality>
+	modelLimits?: Record<string, ModelLimits>
+	/**
+	 * The listing could not be read, as opposed to being read and found empty.
+	 *
+	 * `models: undefined` alone conflates the two, and the difference decides
+	 * whether the previous listing may be carried forward: a channel whose
+	 * `/models` blipped still serves every model it served a minute ago, while one
+	 * that genuinely stopped listing a model should stop advertising it.
+	 */
+	unreadable?: boolean
 }
 
 /** GET a models listing. Returns existence + parsed ids when reachable. */
@@ -515,11 +605,12 @@ async function fetchModels(
 		}
 		if (res.status === 401 || res.status === 403) {
 			await drain(res)
-			return { exists: true, authorized: false }
+			return { exists: true, authorized: false, unreadable: true }
 		}
 		if (!res.ok) {
 			await drain(res)
-			return { exists: true, authorized: true } // endpoint exists but auth/other error
+			// endpoint exists but auth/other error
+			return { exists: true, authorized: true, unreadable: true }
 		}
 		const bytes = await readResponseBody(
 			res,
@@ -528,9 +619,22 @@ async function fetchModels(
 			signal,
 		)
 		const data = JSON.parse(new TextDecoder().decode(bytes))
-		return { exists: true, authorized: true, ...extractModelListing(data) }
+		const listing = extractModelListing(data)
+		return {
+			exists: true,
+			authorized: true,
+			...listing,
+			// A 200 whose shape yielded no ids is not an empty catalogue: every known
+			// wrapper is tried, so reaching here means the upstream used one that is
+			// not, and its models are still there. Read as "empty" it would blank the
+			// channel on every sweep, with a save-time rejection that says the route
+			// is missing when the route answered fine.
+			...(listing.models === undefined ? { unreadable: true } : {}),
+		}
 	} catch {
-		return { exists: false, authorized: false }
+		// A network failure, a timeout, a body over the size cap, or unparseable
+		// JSON. None of them are evidence about which models the channel serves.
+		return { exists: false, authorized: false, unreadable: true }
 	}
 }
 
@@ -652,6 +756,7 @@ async function probeOpenAI(
 	// `missing` is a statement about the route, `unauthorized` and `exhausted` are
 	// statements about the credential, and `error` means nothing answered at all,
 	// so retrying it only spends another probe timeout.
+	//
 	const worthNaming = (name: EndpointName): boolean =>
 		!supportedAnywhere(name) && endpointState(name).some((result) => result === "unavailable")
 	// A model-less probe is ambiguous on any relay that dispatches by model: it
@@ -793,6 +898,8 @@ async function probeOpenAI(
 		endpoints,
 		models: models.models,
 		modelModalities: models.modelModalities,
+		modelLimits: models.modelLimits,
+		modelsUnreadable: models.unreadable,
 		error: reachable ? undefined : unreachableReason(inference, upstreamMessages),
 	}
 }
@@ -814,6 +921,16 @@ async function probeAnthropic(
 	const modelsTarget = buildUpstreamTarget(channel, "anthropic", {
 		baseUrl: base,
 		endpointPath: "models",
+		// Anthropic's listing is paginated and defaults to 20 items, so the bare GET
+		// read one page and silently lost models 21+: on an Anthropic-only channel
+		// they never entered the catalogue and stayed permanently unroutable, with no
+		// re-probe that could ever find them. 1000 is the documented maximum, and one
+		// page of it covers any listing this gateway would accept — `normalizeModelIds`
+		// caps a channel at MAX_MODELS_PER_CHANNEL anyway.
+		//
+		// A `limit` an upstream does not understand is a stray query parameter, which
+		// OpenAI-shaped relays serving this path ignore.
+		search: "limit=1000",
 		headers: initialHeaders,
 	})
 	const [messages, models] = await Promise.all([
@@ -834,14 +951,62 @@ async function probeAnthropic(
 		endpoints,
 		models: models.models,
 		modelModalities: models.modelModalities,
+		modelLimits: models.modelLimits,
+		modelsUnreadable: models.unreadable,
 		error: reachable
 			? undefined
 			: unreachableReason([messages.existence], messages.message ? [messages.message] : []),
 	}
 }
 
+/**
+ * Keep the previous model listing when this sweep could not read one.
+ *
+ * A listing that could not be read is not an empty listing, and the difference
+ * is an outage: `fetchModels` collapsed a network blip, a 429, an oversized body
+ * and unparseable JSON alike into no models, `probe.ts` wrote that snapshot
+ * unconditionally, and `effectiveModels` then returned nothing — so a channel
+ * whose inference endpoints had just probed healthy served no model at all until
+ * the next successful sweep, up to a full probe interval later. Every request in
+ * that window was refused before an upstream was contacted.
+ *
+ * Only `models` and its per-model sidecars are inherited, and only when this
+ * sweep has none. Endpoint verdicts and reachability are always this sweep's,
+ * because a stale `true` there would route traffic to an endpoint that has since
+ * gone.
+ */
+function carryForwardModels(
+	caps: ChannelCapabilities,
+	previous: ChannelCapabilities | undefined,
+): void {
+	if (!previous) return
+	for (const protocol of ["openai", "anthropic"] as const) {
+		const current = caps[protocol]
+		const before = previous[protocol]
+		if (!current || !before?.models?.length) continue
+		// `unreadable` is the whole test, deliberately without a length check on the
+		// current listing: a readable `[]` is an answer — the channel stopped serving
+		// those models — and inheriting over it would advertise them forever.
+		if (!current.modelsUnreadable) continue
+		current.models = before.models
+		// Carried together: the modalities are keyed by the ids being restored, and
+		// dropping them would silently turn "declared image-only" into "unknown" and
+		// re-admit a generator to the chat catalogue.
+		if (before.modelModalities) current.modelModalities = before.modelModalities
+		// Same reasoning for limits: losing a published window would silently fall the
+		// chat path back to a guessed default for a model whose real one was known.
+		if (before.modelLimits) current.modelLimits = before.modelLimits
+		log.info("kept the previous model listing: this sweep could not read one", {
+			protocol,
+			models: before.models.length,
+		})
+	}
+}
+
 function failedProbe(err: unknown): ProbedProtocol {
-	return { reachable: false, endpoints: {}, error: String(err) }
+	// A probe that never completed says nothing about the model listing either, so
+	// the previous one is still the best available answer.
+	return { reachable: false, endpoints: {}, modelsUnreadable: true, error: String(err) }
 }
 
 function mergeModels(existing: string[] | undefined, discovered: string[]): string[] {
@@ -1016,6 +1181,7 @@ export async function probeChannel(
 	}
 	if (pluginModelsSettled) mergePluginModels(channel, caps, pluginModelsResult)
 	if (pluginHealthSettled) mergePluginHealth(channel, caps, pluginHealthResult)
+	carryForwardModels(caps, options.previous)
 	log.info("probed channel capabilities", {
 		channelId: channel.id,
 		openai: caps.openai?.endpoints,

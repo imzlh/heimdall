@@ -12,7 +12,7 @@
 		<script defer src="https://cdn.jsdelivr.net/npm/alpinejs@3/dist/cdn.min.js"></script>
 		<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.min.js"></script>
 		<script src="/ui/utils.js?v=20260804-8"></script>
-		<script src="/ui/app.js?v=20260807-1"></script>
+		<script src="/ui/app.js?v=20260808-1"></script>
 	</head>
 
 	<body x-data="app()" x-init="init()">
@@ -746,24 +746,29 @@
 
 					<fieldset>
 						<legend>聊天工具</legend>
+						<p class="field-help">网页搜索由聊天页按每条消息开启；这里仅保留服务级工具设置。</p>
 						<div class="form-row">
-							<label for="settings-web-search-enabled">网页搜索</label>
-							<label class="switch settings-switch">
-								<input type="checkbox" id="settings-web-search-enabled"
-									x-model="settings.webSearchEnabled"
-									@change="settings.webSearchAutomatic = false">
-								<span class="slider" aria-hidden="true"></span>
-							</label>
-							<small>向聊天模型提供 <code>web_search</code>。建议配置 <code>TAVILY_API_KEY</code>；没有 key 时启用会使用易受反爬限制的免 key 回退。</small>
-						</div>
-						<div class="form-row">
-							<label for="settings-fetch-url-enabled">读取网页</label>
-							<label class="switch settings-switch">
-								<input type="checkbox" id="settings-fetch-url-enabled"
-									x-model="settings.fetchUrlEnabled">
-								<span class="slider" aria-hidden="true"></span>
-							</label>
-							<small>向聊天模型提供 <code>fetch_url</code>。它只读取用户给出的 URL 或搜索结果 URL；在还没有可用 URL 时不会出现在该轮工具列表中。</small>
+							<label>抓取搜索 Cookie</label>
+							<div class="key-row">
+								<span class="badge" x-text="searchCookieConfigured ? '已配置' : '未配置'"></span>
+								<button type="button" class="btn" id="settings-search-cookie-init"
+									:disabled="searchCookieSaving" :aria-disabled="searchCookieSaving"
+									@click="openSearchCookieDialog()">
+									<i data-lucide="cookie" aria-hidden="true"></i>
+									<span
+										x-text="searchCookieConfigured ? '重新初始化' : '初始化 Bing Cookie'"></span>
+								</button>
+								<button type="button" class="btn danger" x-show="searchCookieConfigured"
+									:disabled="searchCookieSaving" :aria-disabled="searchCookieSaving"
+									@click="clearSearchCookie()">
+								<i data-lucide="trash-2" aria-hidden="true"></i>
+								清除
+							</button>
+							</div>
+							<small>仅用于无 Tavily Key 时的抓取兜底。作为初始熵值写入后不可读回，只显示是否已配置；之后网关会自动吸收上游返回的
+							Set-Cookie 并在后续搜索中回发。它只能消除「完全无视查询」的冷启动情况，<strong>不会</strong>提升排序质量——实测该站点只认查询首个词的行为，在无
+							Cookie、真实浏览器 Cookie、伪造 Cookie 下完全一致。要真正的搜索质量请配置
+							<code>TAVILY_API_KEY</code>。</small>
 						</div>
 						<div class="form-row">
 							<label for="settings-memory-enabled">长期记忆</label>
@@ -779,7 +784,8 @@
 							<div class="memory-manager-head">
 								<div>
 									<h3 id="memory-list-title">已保存的记忆</h3>
-									<span x-text="memoryLimit ? `${memoryCount} / ${memoryLimit}` : `${memoryCount} 条`"></span>
+									<span
+										x-text="memoryLimit ? `${memoryCount} / ${memoryLimit}` : `${memoryCount} 条`"></span>
 									<span class="memory-stale" x-show="hasLoadError('memory')">数据可能已过期</span>
 								</div>
 								<div class="memory-manager-actions">
@@ -795,10 +801,12 @@
 									</button>
 								</div>
 							</div>
-							<div class="memory-skeleton" x-show="memoryLoading && memoryNotes.length === 0" aria-hidden="true">
+							<div class="memory-skeleton" x-show="memoryLoading && memoryNotes.length === 0"
+								aria-hidden="true">
 								<span></span><span></span><span></span>
 							</div>
-							<p class="memory-empty" x-show="!memoryLoading && !hasLoadError('memory') && memoryNotes.length === 0">
+							<p class="memory-empty"
+								x-show="!memoryLoading && !hasLoadError('memory') && memoryNotes.length === 0">
 								还没有长期记忆。模型通过 <code>remember</code> 保存后会显示在这里。
 							</p>
 							<ul class="memory-list" x-show="memoryNotes.length > 0">
@@ -807,7 +815,8 @@
 										<div class="memory-copy">
 											<p x-text="note.content"></p>
 											<time :datetime="memoryTimestamp(note)"
-												:title="fmtTime(note.createdAt)" x-text="fmtRelativeTime(note.createdAt)"></time>
+												:title="fmtTime(note.createdAt)"
+												x-text="fmtRelativeTime(note.createdAt)"></time>
 										</div>
 										<button type="button" class="icon-btn danger" @click="deleteMemory(note)"
 											:disabled="memoryClearing || memoryActionLoading[note.id]"
@@ -910,6 +919,34 @@
 				</form>
 			</div>
 		</main>
+
+		<!-- ── Search Cookie Dialog ── -->
+		<div class="modal-overlay" x-show="searchCookieDialogOpen"
+			@click.self="closeSearchCookieDialog()"
+			@keydown.escape.window="searchCookieDialogOpen && closeSearchCookieDialog()">
+			<div class="modal" x-show="searchCookieDialogOpen" role="dialog" aria-modal="true"
+				aria-labelledby="search-cookie-title">
+				<h3 id="search-cookie-title">输入 Bing Cookie</h3>
+				<form @submit.prevent="saveSearchCookie()" class="form">
+					<div class="form-row">
+						<label for="search-cookie-input">Cookie</label>
+						<textarea id="search-cookie-input" rows="6" x-model="searchCookieDraft"
+							autocomplete="off" spellcheck="false"
+							placeholder="MUID=...; SRCHD=AF=QBRE; SRCHUID=V=2&GUID=..."></textarea>
+						<small>在浏览器打开 <code>cn.bing.com</code> 并搜索一次，从 DevTools → Network →
+							任意请求的 <code>Cookie</code> 请求头整行复制粘贴到这里。保存后立即生效，无需重启。</small>
+					</div>
+					<div class="modal-actions">
+						<button type="button" class="btn outline"
+							@click="closeSearchCookieDialog()">取消</button>
+						<button type="submit" class="btn" :disabled="searchCookieSaving"
+							:aria-disabled="searchCookieSaving">
+							<span x-text="searchCookieSaving ? '保存中…' : '保存'"></span>
+						</button>
+					</div>
+				</form>
+			</div>
+		</div>
 
 		<!-- ── Channel Modal ── -->
 		<div class="modal-overlay" x-show="modal.open" @click.self="requestCloseModal()"

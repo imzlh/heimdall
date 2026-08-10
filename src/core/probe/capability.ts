@@ -638,6 +638,36 @@ async function fetchModels(
 	}
 }
 
+/**
+ * Does a GET-able route exist?
+ *
+ * For endpoints with a read-only form, where an empty POST would either write
+ * something or be rejected for its body rather than for the route. Only existence
+ * is wanted, so any answer that is not a 404 and not a transport failure counts:
+ * a 401 proves the route is there and the credential is not, which is a different
+ * problem from the route being absent.
+ */
+async function classifyGet(
+	url: string,
+	headers: HeadersInit,
+	signal?: AbortSignal,
+): Promise<Existence> {
+	try {
+		const res = await fetchWithTimeout(
+			url,
+			{ method: "GET", headers, redirect: "error", signal },
+			PROBE_TIMEOUT_MS,
+		)
+		await drain(res)
+		if (res.status === 404 || res.status === 405) return "missing"
+		if (res.status === 401 || res.status === 403) return "unauthorized"
+		if (res.status >= 500) return "unavailable"
+		return "exists"
+	} catch {
+		return "error"
+	}
+}
+
 async function probeOpenAI(
 	channel: Channel,
 	base: string,
@@ -653,7 +683,8 @@ async function probeOpenAI(
 	const configuredModels = transportConfiguredModels(channel, "openai")
 	const deployments: Array<string | undefined> = configuredModels ?? [undefined]
 	const azure = channel.compat.openai?.transport?.style === "azure"
-	const [models, deploymentResults] = await Promise.all([
+	const filesTarget = target("files")
+	const [models, files, deploymentResults] = await Promise.all([
 		configuredModels
 			// A configured deployment list is an operator assertion of which models
 			// exist, not a listing the upstream described, so it carries no modality
@@ -667,6 +698,12 @@ async function probeOpenAI(
 				const modelsTarget = target("models")
 				return fetchModels(modelsTarget.url, modelsTarget.headers, signal)
 			})(),
+		// Probed with a GET of the listing rather than a POST of an upload: it is the
+		// only shape that answers "does this route exist" without writing anything
+		// upstream. Every other endpoint here is probed with an empty POST because
+		// there is no read-only form of a completion, but a file upload has one, and a
+		// probe that left a stray file behind on every sweep would be its own problem.
+		classifyGet(filesTarget.url, filesTarget.headers, signal),
 		mapWithConcurrency<string | undefined, DeploymentProbe>(
 			deployments,
 			MAX_CONCURRENT_DEPLOYMENT_PROBES,
@@ -856,6 +893,9 @@ async function probeOpenAI(
 		embeddings: supportedAnywhere("embeddings"),
 		images: supportedAnywhere("images"),
 		imageEdits: supportedAnywhere("imageEdits"),
+		// Not part of `reachable` below: a channel with no Files API serves
+		// conversations perfectly well, it just has to inline its images.
+		files: files === "exists",
 	}
 	const reachable = (
 		["chat", "completions", "responses", "embeddings", "images", "imageEdits"] as const

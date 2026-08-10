@@ -897,6 +897,20 @@
 					</fieldset>
 
 					<fieldset>
+						<legend>公网地址</legend>
+						<div class="form-row">
+							<label for="settings-public-base-url">对外可访问地址</label>
+							<input type="url" id="settings-public-base-url" x-model="settings.publicBaseUrl"
+								autocomplete="off" spellcheck="false" placeholder="https://gateway.example.com">
+							<small>留空表示本网关不可从公网访问，图片将以 base64 内联进每次请求。填写后，聊天里的图片改为以带签名、10
+								分钟过期的链接交给上游自行拉取——一张 4MB 图片原本每轮都要重传约
+								5.3MB，改用链接后只出站一次，多轮对话省下的带宽是成倍的。<strong>这只是运维声明</strong>：网关无法从内部验证该域名是否真的解析到自己，填错的后果是上游拉不到图（自动回落内联），不会造成安全问题。必须是
+								<code>http</code>/<code>https</code> 绝对地址，且不能带账号密码、查询参数或
+								<code>#</code> 片段。</small>
+						</div>
+					</fieldset>
+
+					<fieldset>
 						<legend>速率限制</legend>
 						<div class="form-row">
 							<label for="settings-proxy-rate-limit">代理层 (次/分/IP)</label>

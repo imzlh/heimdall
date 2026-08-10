@@ -475,7 +475,10 @@ Deno.test({
 					"/openai/deployments/prod-gpt/images/generations",
 				],
 			)
-			assertEquals(seen.size, 6)
+			// One more than the inference endpoints above: `/files` is probed too, so a
+			// channel that can take an image upload can be handed a file id instead of
+			// megabytes of base64 in every request body.
+			assertEquals(seen.size, 7)
 		} finally {
 			globalThis.fetch = originalFetch
 		}
@@ -679,9 +682,12 @@ Deno.test({
 			// 16 deployments must not all be in flight at once. The ceiling is the
 			// deployment bound times the endpoints probed per deployment, stated as a
 			// product so adding an endpoint does not read as a concurrency regression.
+			// The `+ 1` is the per-channel `/files` GET: it is issued once alongside the
+			// deployment waves rather than per deployment, so it sits outside the pool
+			// the bound governs and can overlap the first wave.
 			const endpointsPerDeployment = 6
 			assertEquals(
-				peak <= MAX_CONCURRENT_DEPLOYMENT_PROBES * endpointsPerDeployment,
+				peak <= MAX_CONCURRENT_DEPLOYMENT_PROBES * endpointsPerDeployment + 1,
 				true,
 				`peak concurrency ${peak} exceeded the deployment bound`,
 			)
@@ -730,8 +736,10 @@ Deno.test({
 			assertLess(performance.now() - startedAt, 500)
 			// Only the first wave of deployments ever starts: the deadline fires and
 			// the remaining 12 are never dispatched. Stated as a product so probing
-			// one more endpoint does not read as a bound regression.
-			assertEquals(startedRequests, MAX_CONCURRENT_DEPLOYMENT_PROBES * 6)
+			// one more endpoint does not read as a bound regression. The `+ 1` is the
+			// per-channel `/files` GET, which is dispatched once regardless of how many
+			// deployments there are.
+			assertEquals(startedRequests, MAX_CONCURRENT_DEPLOYMENT_PROBES * 6 + 1)
 			assertEquals(signals.every((signal) => signal.aborted), true)
 			assertEquals(caps.openai?.reachable, false)
 			assertEquals(caps.error, "channel capability probe timed out after 20ms")
@@ -770,8 +778,9 @@ Deno.test({
 			})
 			assertLess(performance.now() - startedAt, 500)
 			// One implicit deployment: the model listing plus every inference endpoint,
-			// which now includes `images/edits` alongside `images/generations`.
-			assertEquals(upstreamSignals.length, 7)
+			// which now includes `images/edits` alongside `images/generations`, plus the
+			// `/files` GET that decides whether images can be uploaded by reference.
+			assertEquals(upstreamSignals.length, 8)
 			assertEquals(upstreamSignals.every((signal) => signal.aborted), true)
 			assertEquals(caps.openai?.reachable, false)
 			assertEquals(caps.error, "channel capability probe aborted")

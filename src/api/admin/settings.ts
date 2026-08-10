@@ -35,6 +35,12 @@ const MAX_MODEL_ID_CHARS = 512
  * actually sends independently, so this only has to keep the stored record sane.
  */
 const MAX_SEARCH_COOKIE_CHARS = 8_192
+/**
+ * Ceiling on the operator's public base URL. A hostname plus scheme and an
+ * optional port has no legitimate reason to be long, and this value is prefixed
+ * onto every asset link handed to an upstream.
+ */
+const MAX_PUBLIC_BASE_URL_CHARS = 512
 const MAX_EMAIL_HOST_CHARS = 253
 const MAX_EMAIL_ADDRESS_CHARS = 320
 const MAX_EMAIL_PASS_CHARS = 1_024
@@ -57,6 +63,45 @@ const EMAIL_STRING_LIMITS = {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value)
+}
+
+/**
+ * Why an operator's public base URL cannot be used, or null when it can.
+ *
+ * Empty is always valid and means "not publicly reachable" — that is how the
+ * feature is switched back off.
+ *
+ * The checks are about what this value becomes: a URL handed to a third-party
+ * upstream, which will fetch it. So it must be absolute and http(s) — a
+ * scheme-relative or path-only value would be resolved against the upstream's own
+ * origin, silently pointing it at itself — and it must carry no credentials,
+ * query, or fragment, because the signed asset path is appended to it and any of
+ * those would end up in the middle of the resulting URL.
+ *
+ * Deliberately NOT checked: whether the host actually resolves to this gateway.
+ * That is unknowable from the inside — a reverse proxy, a tunnel, or split-horizon
+ * DNS all make the answer differ by vantage point — so it stays an operator
+ * assertion, and a wrong one degrades to an upstream that cannot fetch the image
+ * rather than to anything unsafe.
+ */
+function publicBaseUrlProblem(raw: string): string | null {
+	const value = raw.trim()
+	if (!value) return null
+	if (value.length > MAX_PUBLIC_BASE_URL_CHARS) {
+		return `publicBaseUrl must be at most ${MAX_PUBLIC_BASE_URL_CHARS} characters`
+	}
+	let url: URL
+	try {
+		url = new URL(value)
+	} catch {
+		return "publicBaseUrl must be an absolute URL, e.g. https://gateway.example.com"
+	}
+	if (url.protocol !== "https:" && url.protocol !== "http:") {
+		return "publicBaseUrl must use http or https"
+	}
+	if (url.username || url.password) return "publicBaseUrl must not contain credentials"
+	if (url.search || url.hash) return "publicBaseUrl must not contain a query or fragment"
+	return null
 }
 
 function settingsInputError(value: unknown): string | null {
@@ -93,6 +138,11 @@ function settingsInputError(value: unknown): string | null {
 		if (value.searchCookie.length > MAX_SEARCH_COOKIE_CHARS) {
 			return `searchCookie must be at most ${MAX_SEARCH_COOKIE_CHARS} characters`
 		}
+	}
+	if (value.publicBaseUrl !== undefined) {
+		if (typeof value.publicBaseUrl !== "string") return "publicBaseUrl must be a string"
+		const invalid = publicBaseUrlProblem(value.publicBaseUrl)
+		if (invalid) return invalid
 	}
 	if (value.email !== undefined) {
 		if (!isRecord(value.email)) return "email must be an object"
@@ -156,6 +206,7 @@ const SETTINGS_KEYS = [
 	"searchCookie",
 	"fetchUrlEnabled",
 	"memoryEnabled",
+	"publicBaseUrl",
 	"email",
 	"checkinSchedulerEnabled",
 	"checkinHour",

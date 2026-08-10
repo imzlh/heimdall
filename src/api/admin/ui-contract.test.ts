@@ -345,6 +345,35 @@ Deno.test("the scraped-search cookie stays out of the settings form", async () =
 	assertEquals(html.includes("不会</strong>提升排序质量"), true)
 })
 
+Deno.test("the public base URL round-trips through the settings form unmasked", async () => {
+	const { flattenSettings, buildSettingsBody } = await loadAdapters()
+	// Unlike the cookie, this is not a secret and the server sends it in full, so it
+	// belongs on the form as an ordinary editable field.
+	const settings = flattenSettings({ publicBaseUrl: "https://gw.example.com" })
+	assertEquals(settings.publicBaseUrl, "https://gw.example.com")
+	assertEquals(buildSettingsBody(settings).publicBaseUrl, "https://gw.example.com")
+
+	// Absent on the wire must become an empty field rather than `undefined`, or the
+	// input binds to nothing and the first keystroke is lost.
+	assertEquals(flattenSettings({}).publicBaseUrl, "")
+	// The empty string is how the operator switches the feature back off, so it has
+	// to survive the round trip rather than being dropped as falsy.
+	assertEquals(buildSettingsBody(flattenSettings({ publicBaseUrl: "" })).publicBaseUrl, "")
+	// Trimmed on the way out: a pasted URL routinely carries whitespace, and the
+	// server rejects what it cannot parse.
+	assertEquals(
+		buildSettingsBody(flattenSettings({ publicBaseUrl: "  https://gw.example.com  " }))
+			.publicBaseUrl,
+		"https://gw.example.com",
+	)
+
+	const html = await Deno.readTextFile(new URL("../../../ui/index.html", import.meta.url))
+	assertEquals(html.includes('id="settings-public-base-url"'), true)
+	// The console must not overstate what this does: the gateway cannot verify from
+	// the inside that the name resolves to it, so the copy has to say so.
+	assertEquals(html.includes("这只是运维声明"), true)
+})
+
 Deno.test("admin UI lists and manages durable memory with complete states", async () => {
 	const [html, js, css] = await Promise.all([
 		Deno.readTextFile(new URL("../../../ui/index.html", import.meta.url)),

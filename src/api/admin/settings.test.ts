@@ -565,6 +565,66 @@ Deno.test({
 })
 
 Deno.test({
+	name: "the public base URL round-trips unmasked and rejects unusable values",
+	permissions: { env: true, read: true, write: true },
+	fn: async () => {
+		const kv = await Deno.openKv(":memory:")
+		setKvForTesting(kv)
+		try {
+			const app = createSettingsApp()
+
+			const saved = await app.request("/", {
+				method: "PUT",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ publicBaseUrl: "https://gw.example.com" }),
+			})
+			assertEquals(saved.status, 200)
+			assertEquals((await getSettings()).publicBaseUrl, "https://gw.example.com")
+
+			// Not a secret, so unlike the cookie it must come back in full: it is the
+			// same hostname anyone talking to this gateway already knows, and a masked
+			// value would leave the console unable to show what is configured.
+			const read = await (await app.request("/")).json()
+			assertEquals(read.settings.publicBaseUrl, "https://gw.example.com")
+
+			// Each of these becomes a URL handed to a third-party upstream that will
+			// fetch it, so a bad one has to be refused at the boundary rather than
+			// discovered when an image silently fails to load.
+			const rejected: Array<[string, string]> = [
+				["not a url", "relative or unparseable"],
+				["//gw.example.com", "scheme-relative resolves against the upstream itself"],
+				["/api", "path-only resolves against the upstream itself"],
+				["ftp://gw.example.com", "non-http scheme"],
+				["https://user:pw@gw.example.com", "embedded credentials would travel with the link"],
+				["https://gw.example.com/?a=1", "a query would land mid-URL once the path is appended"],
+				["https://gw.example.com/#f", "a fragment would land mid-URL once the path is appended"],
+			]
+			for (const [value, why] of rejected) {
+				const res = await app.request("/", {
+					method: "PUT",
+					headers: { "content-type": "application/json" },
+					body: JSON.stringify({ publicBaseUrl: value }),
+				})
+				assertEquals(res.status, 400, `${value} must be rejected: ${why}`)
+			}
+			// A rejected save leaves the previous value alone.
+			assertEquals((await getSettings()).publicBaseUrl, "https://gw.example.com")
+
+			// Empty is how the feature is switched back off, so it must be accepted.
+			const off = await app.request("/", {
+				method: "PUT",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ publicBaseUrl: "" }),
+			})
+			assertEquals(off.status, 200)
+			assertEquals((await getSettings()).publicBaseUrl, "")
+		} finally {
+			closeKv()
+		}
+	},
+})
+
+Deno.test({
 	name: "the search cookie route rejects a missing, empty or oversized value",
 	permissions: { env: true, read: true, write: true },
 	fn: async () => {

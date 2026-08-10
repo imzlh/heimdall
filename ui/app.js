@@ -148,6 +148,9 @@ function flattenSettings(s) {
 		imageGenerationModel: s.imageGenerationModel ?? "",
 		imageGenerationEnabled: s.imageGenerationEnabled !== false,
 		memoryEnabled: s.memoryEnabled === true,
+		// Not a secret and not masked, so unlike the cookie it belongs on the form. The
+		// empty string is how the operator switches the feature back off.
+		publicBaseUrl: s.publicBaseUrl ?? "",
 		smtpHost: s.email?.host ? `${s.email.host}:${s.email.port ?? 587}` : "",
 		smtpUser: s.email?.user ?? "",
 		smtpPass: s.email?.pass ?? "",
@@ -180,6 +183,7 @@ function buildSettingsBody(settings) {
 		imageGenerationModel: String(settings.imageGenerationModel ?? "").trim(),
 		imageGenerationEnabled: settings.imageGenerationEnabled !== false,
 		memoryEnabled: settings.memoryEnabled === true,
+		publicBaseUrl: String(settings.publicBaseUrl ?? "").trim(),
 		email: host && settings.smtpUser
 			? {
 				enabled: true,

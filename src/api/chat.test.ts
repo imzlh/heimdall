@@ -377,6 +377,46 @@ Deno.test({
 })
 
 Deno.test({
+	name: "a signed asset link is honoured, and a bad signature is refused outright",
+	permissions: { env: true, ffi: true, read: true, write: true },
+	fn: () =>
+		withChatStore(async (app) => {
+			const { createChatAsset } = await import("../store/chat.ts")
+			const { signedAssetPath } = await import("../store/asset-links.ts")
+			const asset = await createChatAsset({
+				bytes: new Uint8Array([137, 80, 78, 71]),
+				mime: "image/png",
+				name: "shared.png",
+			})
+
+			// The page itself sends no signature — `asset.url` is a plain relative path —
+			// so the unsigned path must keep working exactly as before.
+			assertEquals((await app.request(`/assets/${asset.id}`)).status, 200)
+
+			// A link minted for an upstream to fetch off-origin. The minted path is
+			// absolute on the gateway (`/api/chat/assets/...`) while this test app is
+			// mounted at the chat root, so only the query is reused here.
+			const url = new URL(await signedAssetPath(asset.id), "http://x")
+			const exp = url.searchParams.get("exp")
+			const sig = url.searchParams.get("sig")
+			assertEquals((await app.request(`/assets/${asset.id}?exp=${exp}&sig=${sig}`)).status, 200)
+
+			// A present-but-wrong signature is refused rather than falling through to the
+			// unsigned path. Otherwise the expiry would be decoration: anyone could drop
+			// the query string and get the bytes anyway.
+			const tampered = `/assets/${asset.id}?exp=${exp}&sig=wrong`
+			assertEquals((await app.request(tampered)).status, 403)
+
+			// An extended deadline must not verify, or the TTL bounds nothing.
+			const extended = `/assets/${asset.id}?exp=${Number(exp) + 600_000}&sig=${sig}`
+			assertEquals((await app.request(extended)).status, 403)
+
+			// An expiry with no signature is still a signed-link attempt, and refused.
+			assertEquals((await app.request(`/assets/${asset.id}?exp=${exp}`)).status, 403)
+		}),
+})
+
+Deno.test({
 	name: "chat API accepts only real image bytes for the four supported formats",
 	permissions: { env: true, ffi: true, read: true, write: true },
 	fn: () =>

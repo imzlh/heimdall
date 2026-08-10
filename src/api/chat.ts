@@ -17,6 +17,7 @@ import {
 	switchChatBranch,
 	updateChatConversation,
 } from "../store/chat.ts"
+import { verifyAssetLink } from "../store/asset-links.ts"
 import { sendChatMessage } from "../chat/orchestrator.ts"
 import type { ChatServerEvent } from "../types/chat.ts"
 import { getModelCatalog, toOpenAIModelList } from "../core/models/discovery.ts"
@@ -473,6 +474,26 @@ export function createChatApi(): Hono {
 	})
 
 	app.get("/assets/:id", async (c) => {
+		// A signature, when present, is the whole authorization: it is how an upstream
+		// fetching this image off-origin proves the gateway minted the link. An invalid
+		// or expired one is refused rather than falling through to the unsigned path —
+		// otherwise the expiry would be decoration, since anyone could drop the query
+		// string and get the bytes anyway.
+		//
+		// A request with no signature keeps the behaviour this route always had, which
+		// is what the page itself relies on: `asset.url` is a plain relative path and
+		// the browser has no signature to send. So this adds a way to be authorized
+		// from off-origin; it does not add authentication where there was none. Access
+		// control for this surface remains a deployment concern.
+		const exp = c.req.query("exp")
+		const sig = c.req.query("sig")
+		if (exp !== undefined || sig !== undefined) {
+			if (!await verifyAssetLink(c.req.param("id"), exp ?? null, sig ?? null)) {
+				return c.json({
+					error: { message: "asset link is invalid or expired", type: "auth_error" },
+				}, 403)
+			}
+		}
 		const data = await readChatAsset(c.req.param("id"))
 		if (!data) return c.json({ error: { message: "asset not found", type: "not_found" } }, 404)
 		const inline = INLINE_IMAGE_TYPES.has(data.asset.mime.toLowerCase())

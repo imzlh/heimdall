@@ -77,6 +77,7 @@ import { createMemoryTools, formatMemoryForPrompt } from "./tools/memory-tools.t
 import { splitThinkTags, ThinkTagStream } from "./think-tags.ts"
 import { isRateLimitErrorMessage } from "./rate-limit.ts"
 import { historyCharBudget } from "./context-window.ts"
+import { publicAssetUrl } from "../store/asset-links.ts"
 import type { ModelLimits } from "../types/capability.ts"
 import { listMemoryNotes, type MemoryNote } from "../store/memory.ts"
 
@@ -2576,14 +2577,19 @@ function shedInlineImages(messages: OAIMessage[], limit: number): number {
 		for (let index = 0; index < message.content.length; index++) {
 			const part = message.content[index]
 			if (part.type !== "image_url") continue
+			// Only an inlined image is worth shedding. One referenced by URL is already
+			// a few dozen characters, so dropping it would cost the model a picture and
+			// save nothing — and where a public base URL is configured, every image is
+			// a URL and this loop correctly does nothing at all.
+			if (!part.image_url.url.startsWith("data:")) continue
 			total -= part.image_url.url.length - HISTORY_IMAGE_PLACEHOLDER.length
 			message.content[index] = { type: "text", text: HISTORY_IMAGE_PLACEHOLDER }
 			dropped++
 			if (total <= limit) return dropped
 		}
 	}
-	// Every image is gone and it still does not fit, which text alone should not
-	// achieve. Reported by the caller rather than thrown: the request may well be
+	// Every inlined image is gone and it still does not fit, which text alone should
+	// not achieve. Reported by the caller rather than thrown: the request may well be
 	// accepted, and refusing here would fail a reply the upstream never rejected.
 	return dropped
 }
@@ -4053,6 +4059,33 @@ async function configuredWebTools(
 
 export { configuredWebTools as configuredWebToolsForTesting }
 
+/**
+ * How one stored image is referenced in an upstream request body.
+ *
+ * A public URL when the operator has declared one, and the asset's own bytes
+ * inline otherwise. Both are valid `image_url.url` values, so every call site is
+ * unchanged by which comes back.
+ *
+ * A URL is preferred purely for bandwidth. An inlined image is base64 in the body
+ * and is re-sent on every round of every later turn, so a 4 MB photograph costs
+ * 5.3 MB of upload each time the conversation continues; through a link it leaves
+ * once, and the transcript carries a few dozen characters instead of megabytes.
+ *
+ * Falls back to inlining on any failure, including a settings read that stalls: an
+ * unreachable link is worse than a large body, because the model is told there is
+ * an image and then cannot see it.
+ */
+async function assetReference(assetId: string): Promise<string> {
+	try {
+		const { publicBaseUrl } = await getSettings()
+		const url = await publicAssetUrl(assetId, publicBaseUrl)
+		if (url) return url
+	} catch {
+		// Fall through to inline bytes, which need nothing configured to work.
+	}
+	return await assetDataUrl(assetId)
+}
+
 export class ChatOrchestrator {
 	#forwarder: ChatForwarder
 	#runDeadlineMs: number
@@ -4080,7 +4113,7 @@ export class ChatOrchestrator {
 			? async (_chatModel, generationModel) =>
 				generationModel && await options.imageEditing!(generationModel) ? [generationModel] : []
 			: getImageEditModels
-		this.#assetDataUrl = options.assetDataUrl ?? assetDataUrl
+		this.#assetDataUrl = options.assetDataUrl ?? assetReference
 		this.#webTools = options.webTools ?? configuredWebTools
 	}
 

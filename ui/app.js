@@ -151,6 +151,9 @@ function flattenSettings(s) {
 		// Not a secret and not masked, so unlike the cookie it belongs on the form. The
 		// empty string is how the operator switches the feature back off.
 		publicBaseUrl: s.publicBaseUrl ?? "",
+		// 0 rather than a fallback day count: absent means "never delete", and
+		// defaulting to any positive number here would silently arm retention.
+		chatRetentionDays: s.chatRetentionDays ?? 0,
 		smtpHost: s.email?.host ? `${s.email.host}:${s.email.port ?? 587}` : "",
 		smtpUser: s.email?.user ?? "",
 		smtpPass: s.email?.pass ?? "",
@@ -184,6 +187,7 @@ function buildSettingsBody(settings) {
 		imageGenerationEnabled: settings.imageGenerationEnabled !== false,
 		memoryEnabled: settings.memoryEnabled === true,
 		publicBaseUrl: String(settings.publicBaseUrl ?? "").trim(),
+		chatRetentionDays: Number(settings.chatRetentionDays ?? 0),
 		email: host && settings.smtpUser
 			? {
 				enabled: true,

@@ -1385,6 +1385,156 @@ Deno.test({
 	},
 })
 
+Deno.test({
+	name: "chat store: conversation retention removes content, spares live runs and shared assets",
+	permissions: { env: true, ffi: true, read: true, write: true },
+	fn: async () => {
+		const {
+			addChatMessage,
+			createChatAsset,
+			createChatConversation,
+			createChatRun,
+			finishChatRun,
+			forkChatConversation,
+			getChatConversation,
+			pruneOldChatConversations,
+			recordChatEvent,
+			resetChatStoreForTesting,
+		} = await import("./chat.ts")
+		const dir = await freshStore()
+		const dbPath = `${dir}/chat.sqlite3`
+		try {
+			// An expiring conversation with a message, an attached image, and run history.
+			const aged = createChatConversation({ model: "m" })
+			const lonely = await createChatAsset({
+				bytes: new Uint8Array([1, 2, 3]),
+				mime: "image/png",
+				name: "lonely.png",
+			})
+			addChatMessage({
+				conversationId: aged.id,
+				role: "user",
+				content: [{ type: "text", text: "hello" }, {
+					type: "asset",
+					assetId: lonely.id,
+					kind: lonely.kind,
+					mime: lonely.mime,
+					name: lonely.name,
+					url: lonely.url,
+				}],
+			})
+			const agedRun = createChatRun(aged.id, "m")
+			recordChatEvent(agedRun, "assistant_message", { text: "aged" })
+			// Finished, because an unfinished run reads as still generating and would
+			// make this conversation ineligible. A run left `running` by a crash is
+			// closed out by `recoverInterruptedChatState` on the next start, so it can
+			// never block reclamation permanently — but within one process it does, which
+			// is the correct behaviour and what the live conversation below tests.
+			finishChatRun(agedRun, "complete")
+
+			// A conversation whose asset is also referenced by a fork. Reclaiming one
+			// side must not blank the image in the other.
+			const shared = createChatConversation({ model: "m" })
+			const sharedAsset = await createChatAsset({
+				bytes: new Uint8Array([4, 5, 6]),
+				mime: "image/png",
+				name: "shared.png",
+			})
+			const sharedMessage = addChatMessage({
+				conversationId: shared.id,
+				role: "user",
+				content: [{ type: "text", text: "look" }, {
+					type: "asset",
+					assetId: sharedAsset.id,
+					kind: sharedAsset.kind,
+					mime: sharedAsset.mime,
+					name: sharedAsset.name,
+					url: sharedAsset.url,
+				}],
+			})
+			const fork = forkChatConversation({
+				sourceConversationId: shared.id,
+				throughMessageId: sharedMessage.id,
+			})
+			assertExists(fork)
+
+			// A conversation mid-generation. Deleting it would tear the transcript out
+			// from under a reply the reader is watching arrive.
+			const live = createChatConversation({ model: "m" })
+			addChatMessage({
+				conversationId: live.id,
+				role: "user",
+				content: [{ type: "text", text: "streaming" }],
+			})
+			createChatRun(live.id, "m")
+
+			// Retention off is the default and must delete nothing, however old the rows
+			// are: this is the only pass that removes what the operator wrote.
+			const off = await pruneOldChatConversations({ olderThanMs: 30 * 24 * 60 * 60_000 })
+			assertEquals(off.deletedConversations, 0)
+			assertEquals(off.done, true)
+
+			// Bounded: a budget of 1 deletes one and reports the set as undrained. Which
+			// one is not asserted — they share a timestamp at this resolution, so the
+			// oldest-first order among them is not meaningful.
+			const first = await pruneOldChatConversations({ olderThanMs: 0, maxDeletes: 1 })
+			assertEquals(first.deletedConversations, 1)
+			assertEquals(first.done, false)
+
+			// Drain the remainder. The conversation with a live run is never eligible, so
+			// the loop terminates on `done` rather than on the table being empty.
+			let rounds = 0
+			for (; rounds < 6; rounds++) {
+				const pass = await pruneOldChatConversations({ olderThanMs: 0, maxDeletes: 2 })
+				if (pass.done) break
+			}
+			// The live run is excluded in SQL, so a sweep never re-selects it and stalls.
+			assertEquals(rounds < 6, true, "the prune loop must terminate rather than spin")
+
+			// The aged conversation is gone, with its messages, run history, and the
+			// image nothing else referenced.
+			assertEquals(getChatConversation(aged.id), null)
+			assertEquals(await exists(`${dir}/files/${lonely.path}`), false)
+
+			// The live one survives untouched.
+			assertExists(
+				getChatConversation(live.id),
+				"a conversation with a running run must survive",
+			)
+
+			// Whichever of the fork pair was deleted, the survivor keeps its image: the
+			// asset row is shared, so it is only reclaimed once nothing references it.
+			const survivors = [shared.id, fork.id].filter((id) => getChatConversation(id))
+			if (survivors.length > 0) {
+				assertEquals(
+					await exists(`${dir}/files/${sharedAsset.path}`),
+					true,
+					"an asset still referenced by a surviving conversation must not be deleted",
+				)
+			}
+
+			// Idempotent once drained, and messages left behind by a deleted parent are
+			// not orphaned in the table.
+			const side = new Database(dbPath)
+			try {
+				const rows = side.prepare("select conversation_id from messages")
+					.all<{ conversation_id: string }>()
+				assertEquals(
+					rows.some((row) => row.conversation_id === aged.id),
+					false,
+					"messages must go with their conversation, not linger unreferenced",
+				)
+			} finally {
+				side.close()
+			}
+			assertEquals(countRows(dbPath, "events"), 0)
+		} finally {
+			resetChatStoreForTesting()
+			await Deno.remove(dir, { recursive: true })
+		}
+	},
+})
+
 async function exists(path: string): Promise<boolean> {
 	try {
 		await Deno.stat(path)

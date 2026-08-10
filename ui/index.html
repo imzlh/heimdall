@@ -911,6 +911,18 @@
 					</fieldset>
 
 					<fieldset>
+						<legend>数据保留</legend>
+						<div class="form-row">
+							<label for="settings-chat-retention-days">聊天保留天数</label>
+							<input type="number" id="settings-chat-retention-days"
+								x-model.number="settings.chatRetentionDays" min="0" max="3650" step="1"
+								inputmode="numeric">
+							<small><code>0</code> 表示永不删除（默认）。设为正数后，超过该天数<strong>没有任何新消息</strong>的会话会被自动删除，连同它的消息、运行记录，以及没有其他会话再引用的图片。按最后活动时间计算，所以还在用的会话不会过期。<strong>这是唯一会自动删除你自己写的内容的设置</strong>——其它保留窗口清理的都是统计和运行日志。但也值得设置：目前没有任何机制回收会话，无人看管的实例会一直增长到
+								2GB 图片上限，而 KV 与之同盘，磁盘满会连代理路由一起停。</small>
+						</div>
+					</fieldset>
+
+					<fieldset>
 						<legend>速率限制</legend>
 						<div class="form-row">
 							<label for="settings-proxy-rate-limit">代理层 (次/分/IP)</label>

@@ -374,6 +374,24 @@ Deno.test("the public base URL round-trips through the settings form unmasked", 
 	assertEquals(html.includes("这只是运维声明"), true)
 })
 
+Deno.test("chat retention defaults to never and says what it deletes", async () => {
+	const { flattenSettings, buildSettingsBody } = await loadAdapters()
+	// Absent must become 0, not a fallback day count: any positive default here
+	// would arm the one pass that deletes what the operator wrote.
+	assertEquals(flattenSettings({}).chatRetentionDays, 0)
+	assertEquals(buildSettingsBody(flattenSettings({})).chatRetentionDays, 0)
+	assertEquals(
+		buildSettingsBody(flattenSettings({ chatRetentionDays: 90 })).chatRetentionDays,
+		90,
+	)
+
+	const html = await Deno.readTextFile(new URL("../../../ui/index.html", import.meta.url))
+	assertEquals(html.includes('id="settings-chat-retention-days"'), true)
+	// This is the only setting that removes authored content, so the console has to
+	// say so plainly rather than reading like the other retention windows.
+	assertEquals(html.includes("唯一会自动删除你自己写的内容的设置"), true)
+})
+
 Deno.test("admin UI lists and manages durable memory with complete states", async () => {
 	const [html, js, css] = await Promise.all([
 		Deno.readTextFile(new URL("../../../ui/index.html", import.meta.url)),

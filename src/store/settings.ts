@@ -97,6 +97,22 @@ export interface Settings {
 	 * its own.
 	 */
 	publicBaseUrl?: string
+	/**
+	 * Days after which an untouched conversation is deleted, with its messages,
+	 * run history, and any assets nothing else references.
+	 *
+	 * Absent or 0 means never, which is the default and the only safe one: chat
+	 * history is what the operator authored, so an upgrade must not start deleting
+	 * it on the strength of a number nobody chose. Every other retention window in
+	 * this gateway governs derived data — statistics, run events, orphan files —
+	 * and can afford a default precisely because none of it is the product.
+	 *
+	 * Worth setting nonetheless. Nothing else reclaims conversations, so an
+	 * unattended instance grows until the stored-asset ceiling is reached; and
+	 * because Deno KV shares the volume, a full disk stops proxy routing entirely.
+	 * Aged by last activity, so a thread still in use never expires.
+	 */
+	chatRetentionDays?: number
 	/** SMTP/email notification config. */
 	email?: {
 		enabled: boolean

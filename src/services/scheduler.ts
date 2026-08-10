@@ -8,6 +8,7 @@ import { notifyCheckin } from "./notify.ts"
 import { log } from "../util/log.ts"
 import { pruneOldStats } from "../store/stats.ts"
 import {
+	pruneOldChatConversations,
 	pruneOldChatRuns,
 	reconcileOrphanAssetFiles,
 	sweepStaleStreamingMessages,
@@ -39,6 +40,16 @@ export const CHECKIN_CONCURRENCY = 4
  */
 export const CHAT_RUN_PRUNE_MAX_ROUNDS = 20
 
+/**
+ * Hard cap on conversation-prune passes per sweep.
+ *
+ * Far lower than the run cap because each pass here deletes whole conversations
+ * with their messages and unlinks asset files, which is much heavier per row than
+ * reclaiming an event. A large backlog drains over successive sweeps instead of
+ * one burst, so enabling retention on a long-lived instance never stalls chat.
+ */
+export const CHAT_CONVERSATION_PRUNE_MAX_ROUNDS = 4
+
 let timer: ReturnType<typeof setInterval> | null = null
 let maintenanceTimer: ReturnType<typeof setInterval> | null = null
 
@@ -54,6 +65,16 @@ export interface MaintenanceOptions {
 	runMaxDeletes?: number
 	/** Hard cap on prune passes per maintenance run. */
 	runMaxRounds?: number
+	/**
+	 * Conversation retention in days. Defaults to the operator's setting, and to
+	 * never when that is unset — this pass deletes authored content, so it stays off
+	 * until asked for. Pass 0 to disable explicitly.
+	 */
+	chatRetentionDays?: number
+	/** Conversations removed per prune pass; defaults to the store's own budget. */
+	conversationMaxDeletes?: number
+	/** Hard cap on conversation-prune passes per maintenance run. */
+	conversationMaxRounds?: number
 }
 
 export interface MaintenanceResult {
@@ -65,6 +86,9 @@ export interface MaintenanceResult {
 	prunedRuns: number
 	prunedEvents: number
 	runPruneDone: boolean
+	prunedConversations: number
+	prunedConversationAssets: number
+	conversationPruneDone: boolean
 }
 
 /**
@@ -92,6 +116,12 @@ export async function runMaintenance(
 		prunedRuns: 0,
 		prunedEvents: 0,
 		runPruneDone: false,
+		prunedConversations: 0,
+		prunedConversationAssets: 0,
+		// True until a retention window says otherwise: with the feature off there is
+		// nothing to drain, and reporting "not done" would describe a backlog that
+		// does not exist.
+		conversationPruneDone: true,
 	}
 
 	// Stats retention. One pass is budget-capped, so loop until drained with a
@@ -124,6 +154,42 @@ export async function runMaintenance(
 		}
 	} catch (err) {
 		log.warn("maintenance: chat run prune failed", { error: String(err) })
+	}
+
+	// Conversation retention, off unless the operator set a window. Deliberately
+	// after the run prune and before the orphan-file reconcile: deleting a
+	// conversation is what creates unreferenced asset files, so a failed unlink here
+	// is picked up in the same sweep rather than surviving until the next one.
+	try {
+		const days = options.chatRetentionDays ??
+			(await getSettings().catch(() => ({} as Settings))).chatRetentionDays ?? 0
+		if (days > 0) {
+			const olderThanMs = days * 24 * 60 * 60_000
+			const rounds = options.conversationMaxRounds ?? CHAT_CONVERSATION_PRUNE_MAX_ROUNDS
+			result.conversationPruneDone = false
+			for (let round = 0; round < rounds; round++) {
+				const pass = await pruneOldChatConversations({
+					olderThanMs,
+					maxDeletes: options.conversationMaxDeletes,
+				})
+				result.prunedConversations += pass.deletedConversations
+				result.prunedConversationAssets += pass.deletedAssets
+				result.conversationPruneDone = pass.done
+				if (pass.done) break
+			}
+			// Logged at info rather than debug, unlike the other passes: this is the one
+			// that removes content the operator wrote, so it should be visible in the
+			// log without turning debug on.
+			if (result.prunedConversations > 0) {
+				log.info("maintenance: reclaimed expired conversations", {
+					conversations: result.prunedConversations,
+					assets: result.prunedConversationAssets,
+					retentionDays: days,
+				})
+			}
+		}
+	} catch (err) {
+		log.warn("maintenance: conversation prune failed", { error: String(err) })
 	}
 
 	try {

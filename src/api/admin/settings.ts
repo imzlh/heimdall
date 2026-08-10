@@ -207,6 +207,7 @@ const SETTINGS_KEYS = [
 	"fetchUrlEnabled",
 	"memoryEnabled",
 	"publicBaseUrl",
+	"chatRetentionDays",
 	"email",
 	"checkinSchedulerEnabled",
 	"checkinHour",
@@ -249,7 +250,7 @@ function pickSettings(raw: Record<string, unknown>): Partial<Settings> {
 
 function invalidInteger(
 	patch: Partial<Settings>,
-	key: "checkinHour" | "rateLimitPerMin" | "logMaxMb",
+	key: "checkinHour" | "rateLimitPerMin" | "logMaxMb" | "chatRetentionDays",
 	min: number,
 	max: number,
 ): string | null {
@@ -401,6 +402,10 @@ export function createSettingsApp(): Hono {
 				invalidInteger(patch, "checkinHour", 0, 23),
 				invalidInteger(patch, "rateLimitPerMin", 0, 10_000),
 				invalidInteger(patch, "logMaxMb", 1, 500),
+				// 0 is how retention is switched off, so the floor is 0 rather than 1. The
+				// ceiling is a decade: past that the setting is indistinguishable from
+				// never, and a stray large number should not read as deliberate policy.
+				invalidInteger(patch, "chatRetentionDays", 0, 3_650),
 			]
 		) {
 			if (error) {

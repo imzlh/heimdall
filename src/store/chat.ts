@@ -2030,3 +2030,110 @@ export function pruneOldChatRuns(options: PruneChatRunsOptions = {}): PruneChatR
 		return { deletedRuns, deletedEvents, done: expired.length < budget }
 	})
 }
+
+/** Conversations removed per sweep, so one pass holds the write lock only briefly. */
+export const CHAT_CONVERSATION_PRUNE_MAX_DELETES = 50
+
+export interface PruneConversationsOptions {
+	/**
+	 * Delete conversations untouched for longer than this.
+	 *
+	 * Required, with no default on purpose. Every other reclamation pass in this
+	 * file has one because it removes derived data — statistics, run events, orphan
+	 * files — which the operator never authored and can always be recomputed or
+	 * lived without. A conversation is the product itself. Choosing a number here
+	 * would mean silently deleting someone's history on an upgrade they did not ask
+	 * for, so the caller has to say it out loud.
+	 */
+	olderThanMs: number
+	/** Maximum conversations removed by this call; call again while `done` is false. */
+	maxDeletes?: number
+}
+
+export interface PruneConversationsResult {
+	deletedConversations: number
+	deletedAssets: number
+	/** True when no expired conversation remained within the budget. */
+	done: boolean
+}
+
+/**
+ * Reclaim conversations untouched for longer than the retention window, with
+ * their messages, run history, and any assets left unreferenced.
+ *
+ * This is the pass that keeps chat history from growing without limit. Without
+ * it, deletion was only ever manual: the tables grew until the 2 GiB stored-asset
+ * ceiling threw `ChatStoreFullError`, and because KV shares the volume, a full
+ * disk stopped proxy routing entirely — a chat feature taking down the gateway's
+ * actual job.
+ *
+ * Aged by `updated_at`, which every append and edit touches, so an old thread
+ * someone still returns to keeps resetting its own clock. A conversation created
+ * and never used again expires from its creation time, since `updated_at` starts
+ * equal to `created_at`.
+ *
+ * A conversation with a `running` run is excluded by the query rather than
+ * skipped after selection, matching `deleteChatConversation`'s refusal to tear
+ * history out from under a live generation. Excluding it in SQL matters for
+ * progress as well as safety: skipping after selection let one streaming
+ * conversation occupy the page every round, so a sweep spent its whole budget
+ * re-selecting the same row and deleting nothing. It becomes eligible on a later
+ * sweep once the run finishes.
+ *
+ * Assets are deleted only when no surviving message still references them, which
+ * is what makes a forked conversation safe: a fork shares its parent's asset rows,
+ * so reclaiming one side must not blank images in the other. Files are removed
+ * after the transaction commits, and a failed unlink is left for
+ * `reconcileOrphanAssetFiles` rather than rolling back a completed deletion.
+ */
+export async function pruneOldChatConversations(
+	options: PruneConversationsOptions,
+): Promise<PruneConversationsResult> {
+	const olderThanMs = Math.max(0, options.olderThanMs)
+	const budget = Math.max(
+		1,
+		Math.floor(options.maxDeletes ?? CHAT_CONVERSATION_PRUNE_MAX_DELETES),
+	)
+	const cutoff = Date.now() - olderThanMs
+	const unusedAssets = withTransaction(() => {
+		// Active runs are excluded in the query rather than skipped after selection.
+		// Filtering afterwards let one streaming conversation occupy the page on every
+		// round — the same row selected, skipped, and reported as "not drained" — so a
+		// sweep burned its whole round budget without deleting anything. Excluding it
+		// here means the budget is always spent on rows that can actually go.
+		const expired = database().prepare(`
+			select c.id from conversations c
+			where c.updated_at <= ?
+				and not exists (
+					select 1 from runs r where r.conversation_id = c.id and r.status = 'running'
+				)
+			order by c.updated_at asc
+			limit ?
+		`).all<{ id: string }>(cutoff, budget).map((row) => row.id)
+		if (expired.length === 0) return { assets: [] as ChatAsset[], deleted: 0, scanned: 0 }
+		const assets: ChatAsset[] = []
+		for (const id of expired) {
+			const linked = database().prepare(`
+				select distinct a.* from assets a
+				join message_assets ma on ma.asset_id = a.id
+				join messages m on m.id = ma.message_id
+				where m.conversation_id = ?
+			`).all<AssetRow>(id).map(assetFromRow)
+			deleteRunHistoryForConversation(id)
+			// Messages and message_assets go with the conversation row through the
+			// schema cascade, which is what leaves the asset rows below unreferenced.
+			database().prepare("delete from conversations where id = ?").run(id)
+			assets.push(...linked)
+		}
+		const unused = filterUnusedAssets(assets)
+		deleteAssetRows(unused)
+		return { assets: unused, deleted: expired.length, scanned: expired.length }
+	})
+	await deleteAssetFiles(unusedAssets.assets)
+	return {
+		deletedConversations: unusedAssets.deleted,
+		deletedAssets: unusedAssets.assets.length,
+		// A short page means the eligible set drained within this budget.
+		done: unusedAssets.scanned < budget,
+	}
+}

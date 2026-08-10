@@ -625,6 +625,52 @@ Deno.test({
 })
 
 Deno.test({
+	name: "chat retention is off by default and bounded when set",
+	permissions: { env: true, read: true, write: true },
+	fn: async () => {
+		const kv = await Deno.openKv(":memory:")
+		setKvForTesting(kv)
+		try {
+			const app = createSettingsApp()
+
+			// Absent by default. This is the only setting that deletes what the operator
+			// wrote, so an instance that never configured it must never start pruning.
+			assertEquals((await getSettings()).chatRetentionDays, undefined)
+
+			const saved = await app.request("/", {
+				method: "PUT",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ chatRetentionDays: 90 }),
+			})
+			assertEquals(saved.status, 200)
+			assertEquals((await getSettings()).chatRetentionDays, 90)
+
+			// 0 is how retention is switched back off, so it is a valid value rather than
+			// a rejected out-of-range one.
+			const disabled = await app.request("/", {
+				method: "PUT",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ chatRetentionDays: 0 }),
+			})
+			assertEquals(disabled.status, 200)
+			assertEquals((await getSettings()).chatRetentionDays, 0)
+
+			for (const bad of [-1, 3_651, 1.5, "90", null]) {
+				const res = await app.request("/", {
+					method: "PUT",
+					headers: { "content-type": "application/json" },
+					body: JSON.stringify({ chatRetentionDays: bad }),
+				})
+				assertEquals(res.status, 400, `${bad} must be rejected`)
+			}
+			assertEquals((await getSettings()).chatRetentionDays, 0)
+		} finally {
+			closeKv()
+		}
+	},
+})
+
+Deno.test({
 	name: "the search cookie route rejects a missing, empty or oversized value",
 	permissions: { env: true, read: true, write: true },
 	fn: async () => {

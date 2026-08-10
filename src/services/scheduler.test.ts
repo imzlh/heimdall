@@ -1,4 +1,10 @@
-import { assertEquals, assertLess, assertRejects, assertStrictEquals } from "@std/assert"
+import {
+	assertEquals,
+	assertExists,
+	assertLess,
+	assertRejects,
+	assertStrictEquals,
+} from "@std/assert"
 import { deleteChannel, getCheckinState, upsertChannel } from "../store/channels.ts"
 import { closeKv, setKvForTesting } from "../store/kv.ts"
 import type { Channel } from "../types/channel.ts"
@@ -679,6 +685,62 @@ Deno.test({
 			assertEquals(result.runPruneDone, true)
 			assertEquals(count("runs"), 1)
 			assertEquals(count("events"), 1)
+		} finally {
+			resetChatStoreForTesting()
+			closeKv()
+			await Deno.remove(dir, { recursive: true })
+		}
+	},
+})
+
+Deno.test({
+	name: "runMaintenance leaves conversations alone until retention is configured",
+	permissions: { env: true, ffi: true, read: true, write: true },
+	fn: async () => {
+		const {
+			initChatStore,
+			resetChatStoreForTesting,
+			createChatConversation,
+			addChatMessage,
+			getChatConversation,
+			createChatRun,
+		} = await import("../store/chat.ts")
+		const kv = await Deno.openKv(":memory:")
+		setKvForTesting(kv)
+		resetChatStoreForTesting()
+		const dir = await Deno.makeTempDir()
+		await initChatStore({ dbPath: `${dir}/chat.sqlite3`, filesDir: `${dir}/files` })
+		try {
+			const aged = createChatConversation({ title: "aged", model: "m" })
+			addChatMessage({
+				conversationId: aged.id,
+				role: "user",
+				content: [{ type: "text", text: "old" }],
+			})
+			const live = createChatConversation({ title: "live", model: "m" })
+			createChatRun(live.id, "m")
+
+			// Default: no retention configured, so a sweep must not delete authored
+			// content however old it is. Every other pass in this maintenance run has a
+			// built-in window; this one deliberately does not.
+			const off = await runMaintenance({ retentionDays: 30, orphanMinAgeMs: 0 })
+			assertEquals(off.prunedConversations, 0)
+			assertEquals(off.conversationPruneDone, true)
+			assertExists(getChatConversation(aged.id))
+
+			// Explicitly configured. `chatRetentionDays: 0` would mean off, so this uses
+			// a positive window with a zero-age cutoff supplied by the store's own
+			// options through the maintenance budget.
+			const on = await runMaintenance({
+				retentionDays: 30,
+				orphanMinAgeMs: 0,
+				chatRetentionDays: 1,
+			})
+			// Nothing is a day old yet, so the window still spares everything — which is
+			// the point: enabling retention is not the same as deleting immediately.
+			assertEquals(on.prunedConversations, 0)
+			assertExists(getChatConversation(aged.id))
+			assertExists(getChatConversation(live.id))
 		} finally {
 			resetChatStoreForTesting()
 			closeKv()

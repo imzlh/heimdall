@@ -26,9 +26,9 @@ Deno.test("chat composer textarea stays borderless when focused", async () => {
 	const htmlResponse = await createStaticApp().request("http://localhost/ui/chat.html")
 	assertEquals(htmlResponse.status, 200)
 	const html = await htmlResponse.text()
-	assertStringIncludes(html, "/ui/chat.css?v=20260809-5")
-	assertStringIncludes(html, "/ui/refresh.css?v=20260809-3")
-	assertStringIncludes(html, "/ui/chat.js?v=20260809-2")
+	assertStringIncludes(html, "/ui/chat.css?v=20260809-6")
+	assertStringIncludes(html, "/ui/refresh.css?v=20260809-4")
+	assertStringIncludes(html, "/ui/chat.js?v=20260809-3")
 	assertStringIncludes(html, "/ui/chat-boot.js?v=20260808-1")
 })
 
@@ -236,7 +236,7 @@ Deno.test("chat UI renders a compact durable ask-user interaction", async () => 
 	assertStringIncludes(html, 'x-transition:enter="toast-motion-enter"')
 	assertStringIncludes(html, 'x-transition:enter="loading-overlay-enter"')
 	assertStringIncludes(html, 'class="settings-status"')
-	assertEquals(html.includes('class="reasoning-options"'), false)
+	assertStringIncludes(html, 'class="reasoning-options"')
 	assertStringIncludes(html, 'x-transition:enter="editor-modal-enter"')
 	assertEquals(html.includes('class="composer-status-slot"'), false)
 	assertEquals(html.includes('class="input-hint composer-shortcuts"'), false)
@@ -307,13 +307,12 @@ Deno.test("chat UI renders a compact durable ask-user interaction", async () => 
 	const composerIslandRule = cssNoComments.match(/\n\.composer-island \{([^}]*)\}/)?.[1] ?? ""
 	assertEquals(composerIslandRule.includes("grid-template-rows"), false)
 	assertEquals(/\boverflow[^;]*:\s*hidden/.test(composerIslandRule), false)
-	assertStringIncludes(html, 'class="reasoning-control"')
-	assertStringIncludes(html, 'class="reasoning-menu"')
-	assertEquals(html.includes('class="reasoning-btn-label"'), false)
+	assertEquals(html.includes('class="reasoning-control"'), false)
+	assertEquals(html.includes('class="reasoning-menu"'), false)
 	assertStringIncludes(html, 'class="web-search-btn composer-tool-btn"')
 	assertStringIncludes(html, `:aria-pressed="webSearch ? 'true' : 'false'"`)
 	assertStringIncludes(html, 'class="composer-assets-popover"')
-	assertEquals((html.match(/id="reasoning-menu"/g) || []).length, 1)
+	assertEquals(html.includes('id="reasoning-menu"'), false)
 	assertEquals(html.includes('class="save-btn"'), false)
 	for (
 		const staleSelector of [
@@ -327,9 +326,10 @@ Deno.test("chat UI renders a compact durable ask-user interaction", async () => 
 	}
 	assertStringIncludes(css, ".settings-status.is-error")
 	assertStringIncludes(css, ".conversation-settings")
-	assertStringIncludes(css, ".reasoning-control")
-	assertStringIncludes(css, ".reasoning-btn")
-	assertStringIncludes(css, ".reasoning-menu")
+	assertStringIncludes(css, ".reasoning-options")
+	assertStringIncludes(html, 'class="settings-select"')
+	assertStringIncludes(html, 'x-model="conversationTitle"')
+	assertEquals(html.includes('class="model-select"'), false)
 	const assetsRule = cssNoComments.match(/\.composer-assets-popover \{([^}]*)\}/)?.[1] ?? ""
 	assertStringIncludes(assetsRule, "position: absolute")
 	assertStringIncludes(assetsRule, "bottom: calc(100% + 10px)")

@@ -492,38 +492,6 @@ body[x-data="chat()"] .sidebar.collapsed {
 	display: none;
 }
 
-.model-select {
-	flex: 1 1 auto;
-	min-width: 0;
-}
-
-.model-select select {
-	width: 100%;
-	min-width: 0;
-	height: 46px;
-	padding: 0 44px 0 16px;
-	background: var(--surface-2);
-	border: none;
-	border-radius: var(--radius-sm);
-	color: var(--text);
-	font-size: 15px;
-	font-weight: 600;
-	cursor: pointer;
-	appearance: none;
-	background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%2364748b' stroke-width='2.5'%3E%3Cpolyline points='6 9 12 15 18 9'%3E%3C/polyline%3E%3C/svg%3E");
-	background-repeat: no-repeat;
-	background-position: right 16px center;
-	text-overflow: ellipsis;
-	box-shadow: 0 2px 8px rgba(0, 0, 0, 0.04);
-	transition: all 0.2s ease;
-}
-
-/* 不再写 outline: none —— 否则会盖掉 refresh.css 的 :focus-visible 焦点环。
-   这里只保留鼠标/键盘通用的柔和高亮，焦点环见文末「焦点可见性」小节。 */
-.model-select select:focus {
-	box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.18);
-}
-
 .settings-toggle {
 	display: flex;
 	align-items: center;
@@ -557,6 +525,7 @@ body[x-data="chat()"] .sidebar.collapsed {
 	display: flex;
 	align-items: center;
 	gap: 8px;
+	margin-left: auto;
 	flex: 0 0 auto;
 	min-width: 0;
 }
@@ -676,15 +645,24 @@ body[x-data="chat()"] .sidebar.collapsed {
 	border: 0;
 }
 
+.settings-field-head {
+	display: flex;
+	min-width: 0;
+	align-items: center;
+	justify-content: space-between;
+	gap: 12px;
+}
+
 .settings-label {
 	color: var(--text-secondary);
 	font-size: 12px;
 	font-weight: 700;
 }
 
-.conversation-settings textarea {
+.conversation-settings textarea,
+.conversation-settings .settings-input,
+.conversation-settings .settings-select {
 	width: 100%;
-	min-height: 104px;
 	padding: 12px 14px;
 	background: var(--surface);
 	border: 1px solid var(--border);
@@ -698,9 +676,106 @@ body[x-data="chat()"] .sidebar.collapsed {
 	transition: border-color 0.2s ease, box-shadow 0.2s ease;
 }
 
-.conversation-settings textarea:focus {
+.conversation-settings textarea {
+	min-height: 104px;
+}
+
+.conversation-settings .settings-input,
+.conversation-settings .settings-select {
+	height: 42px;
+	min-height: 42px;
+}
+
+.conversation-settings .settings-select {
+	padding-top: 0;
+	padding-bottom: 0;
+	appearance: none;
+	background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%2364748b' stroke-width='2.5'%3E%3Cpolyline points='6 9 12 15 18 9'%3E%3C/polyline%3E%3C/svg%3E");
+	background-repeat: no-repeat;
+	background-position: right 14px center;
+}
+
+.conversation-settings textarea:focus,
+.conversation-settings .settings-input:focus,
+.conversation-settings .settings-select:focus {
 	border-color: var(--accent);
 	box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.18);
+}
+
+.settings-inline-action {
+	padding: 2px 0;
+	border: 0;
+	background: transparent;
+	color: var(--accent);
+	font: inherit;
+	font-size: 11px;
+	font-weight: 700;
+	cursor: pointer;
+}
+
+.settings-inline-action:hover:not(:disabled) {
+	text-decoration: underline;
+	text-underline-offset: 3px;
+}
+
+.settings-inline-action:disabled {
+	opacity: 0.42;
+	cursor: not-allowed;
+}
+
+.reasoning-options {
+	display: grid;
+	grid-template-columns: repeat(3, minmax(0, 1fr));
+	gap: 6px;
+}
+
+.reasoning-options button {
+	display: grid;
+	min-width: 0;
+	min-height: 62px;
+	align-content: center;
+	gap: 3px;
+	padding: 9px 8px;
+	border: 1px solid var(--border);
+	border-radius: 12px;
+	background: var(--surface);
+	color: var(--text-secondary);
+	font: inherit;
+	text-align: left;
+	cursor: pointer;
+	transition: background 180ms ease, border-color 180ms ease, color 180ms ease,
+		transform 180ms ease;
+}
+
+.reasoning-options button:hover:not(:disabled) {
+	border-color: color-mix(in srgb, var(--accent) 34%, var(--border));
+	background: var(--surface-hover);
+	transform: translateY(-1px);
+}
+
+.reasoning-options button.selected {
+	border-color: color-mix(in srgb, var(--accent) 48%, var(--border));
+	background: color-mix(in srgb, var(--accent) 12%, var(--surface));
+	color: var(--accent);
+}
+
+.reasoning-options button:disabled {
+	opacity: 0.5;
+	cursor: not-allowed;
+}
+
+.reasoning-options strong {
+	font-size: 12px;
+	font-weight: 750;
+}
+
+.reasoning-options small {
+	overflow: hidden;
+	color: var(--text-muted);
+	font-size: 10px;
+	line-height: 1.25;
+	text-overflow: ellipsis;
+	white-space: nowrap;
 }
 
 .settings-retry {
@@ -2151,11 +2226,8 @@ body[x-data="chat()"] .sidebar.collapsed {
 }
 
 /**
- * The pending question and the composer are one continuous surface.
- *
- * The dock slot grows from 0fr to 1fr above a stable input row, so the question
- * appears to unfold upward from the field the user was already using instead of
- * arriving as a separate card in the transcript.
+ * The pending question floats above the composer as a related secondary surface.
+ * Its absolute slot never participates in the page or composer layout.
  */
 .composer-island {
 	--island-duration: 0.42s;
@@ -2164,10 +2236,8 @@ body[x-data="chat()"] .sidebar.collapsed {
 	display: block;
 	width: min(860px, 100%);
 	margin: 0 auto;
-	/* Deliberately NOT `overflow: hidden`. The dock's own slot already clips the
-	   animated row, so clipping here bought nothing and broke the reasoning-effort
-	   menu, which is absolutely positioned above the composer and was silently cut
-	   off — the button toggled, the panel was just never painted. */
+	/* Deliberately NOT `overflow: hidden`: secondary panels are positioned above
+	   the composer and must remain visible outside its rounded boundary. */
 	border: 1px solid color-mix(in srgb, var(--border) 76%, transparent);
 	border-radius: 25px;
 	background: var(--chat-raised, var(--input-bg));
@@ -2203,8 +2273,7 @@ body[x-data="chat()"] .sidebar.collapsed {
 	box-shadow: 0 18px 48px rgba(0, 0, 0, 0.2);
 }
 
-/* The dock scrolls only when a question is taller than the visible viewport.
-   The surrounding grid row owns the reveal so size and content travel together. */
+/* The floating dock owns its scrolling and reveal without moving surrounding UI. */
 .ask-user-dock {
 	position: relative;
 	z-index: 1;
@@ -3056,124 +3125,22 @@ body[x-data="chat()"] .sidebar.collapsed {
 	opacity: 1;
 }
 
-.reasoning-control {
-	position: relative;
-	flex: 0 0 auto;
-}
-
-.reasoning-btn {
-	position: relative;
-	display: flex;
-	align-items: center;
-	justify-content: center;
-	width: auto;
-	min-width: 30px;
-	height: 30px;
-	gap: 6px;
-	padding: 0 9px;
-	border: 0;
-	border-radius: 10px;
-	background: transparent;
-	color: var(--text-muted);
-	cursor: pointer;
-	transition: color 180ms ease, background 180ms ease, transform 180ms ease;
-}
-
-.reasoning-btn .reasoning-level-icon {
-	position: relative;
-	width: 16px;
-	height: 16px;
-	flex: 0 0 16px;
-}
-
-.reasoning-btn:hover:not(:disabled),
-.reasoning-btn.active {
-	background: color-mix(in srgb, var(--surface-2) 72%, transparent);
-	color: var(--text);
-}
-
-.reasoning-btn:active:not(:disabled) {
-	transform: scale(0.96);
-}
-
-.reasoning-menu {
-	position: absolute;
-	left: 0;
-	bottom: calc(100% + 10px);
-	z-index: 30;
-	display: grid;
-	width: 172px;
-	padding: 6px;
-	border: 1px solid color-mix(in srgb, var(--border) 72%, transparent);
-	border-radius: 14px;
-	background: var(--surface);
-	box-shadow: 0 14px 40px rgba(0, 0, 0, 0.24);
-}
-
-.reasoning-menu-enter,
-.reasoning-menu-leave {
+.composer-popover-enter,
+.composer-popover-leave {
 	transform-origin: bottom left;
 	transition: opacity 150ms ease, transform 210ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
-.reasoning-menu-enter-start,
-.reasoning-menu-leave-end {
+.composer-popover-enter-start,
+.composer-popover-leave-end {
 	opacity: 0;
 	transform: translateY(5px) scale(0.96);
 }
 
-.reasoning-menu-enter-end,
-.reasoning-menu-leave-start {
+.composer-popover-enter-end,
+.composer-popover-leave-start {
 	opacity: 1;
 	transform: translateY(0) scale(1);
-}
-
-.reasoning-menu button {
-	display: flex;
-	align-items: center;
-	gap: 10px;
-	width: 100%;
-	padding: 9px 10px;
-	border: 0;
-	border-radius: 9px;
-	background: transparent;
-	color: var(--text-secondary);
-	font: inherit;
-	text-align: left;
-	cursor: pointer;
-}
-
-.reasoning-menu button:hover,
-.reasoning-menu button.selected {
-	background: var(--surface-2);
-	color: var(--text);
-}
-
-.reasoning-menu button.selected svg {
-	color: var(--accent);
-}
-
-.reasoning-menu svg {
-	width: 18px;
-	height: 18px;
-	flex: 0 0 auto;
-}
-
-.reasoning-menu button span {
-	display: flex;
-	align-items: baseline;
-	justify-content: space-between;
-	gap: 12px;
-	width: 100%;
-}
-
-.reasoning-menu strong {
-	font-size: 14px;
-}
-
-.reasoning-menu small {
-	color: var(--text-muted);
-	font-size: 11px;
 }
 
 .input-box textarea {
@@ -3681,8 +3648,7 @@ html {
 		flex-basis: 100%;
 	}
 
-	/* 已删除此处重复的 .sidebar.collapsed（与基础规则完全相同）
-	   和 .model-select { flex: 1 1 auto }（被 refresh.css 的 flex: 0 1 320px 覆盖）。 */
+	/* 已删除此处重复的 .sidebar.collapsed（与基础规则完全相同）。 */
 
 	/* The top bar already exposes the drawer toggle at this breakpoint. */
 	.sidebar-toggle {
@@ -3752,7 +3718,6 @@ html {
 }
 
 @media (max-width: 640px) {
-	.model-select select,
 	.settings-toggle {
 		min-height: 42px;
 	}
@@ -3884,8 +3849,9 @@ textarea:focus-visible,
 /* 这三个控件前面已有 :focus 的柔光（同特异度），若不显式重申，本节的补充
    box-shadow 会被它们压掉。放在文件末尾靠"同特异度后来者胜"拿回控制权，
    焦点环(outline)本身不受影响，这里只是让键盘焦点的强调更一致。 */
-.model-select select:focus-visible,
 .conversation-settings textarea:focus-visible,
+.conversation-settings .settings-input:focus-visible,
+.conversation-settings .settings-select:focus-visible,
 .editor-modal textarea:focus-visible {
 	border-color: var(--accent);
 	box-shadow: 0 0 0 4px rgba(59, 130, 246, 0.22);

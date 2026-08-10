@@ -464,9 +464,10 @@ function chat() {
 		currentId: null,
 		currentConv: null,
 		model: "",
+		conversationTitle: "",
+		conversationTitleDirty: false,
 		systemPrompt: "",
 		reasoningEffort: "medium",
-		showReasoningMenu: false,
 		showMoreMenu: false,
 		webSearch: true,
 		input: "",
@@ -599,11 +600,6 @@ function chat() {
 			if (this.showMoreMenu) {
 				this.showMoreMenu = false
 				this.$nextTick(() => this.$refs.moreButton?.focus())
-				return
-			}
-			if (this.showReasoningMenu) {
-				this.showReasoningMenu = false
-				this.$nextTick(() => this.$refs.reasoningButton?.focus())
 				return
 			}
 			if (this.showSettings) {
@@ -740,6 +736,8 @@ function chat() {
 				const conversationModel = this.currentConv.model || ""
 				const modelChanged = !this.modelList.some((item) => item.id === conversationModel)
 				this.model = !modelChanged ? conversationModel : (this.modelList[0]?.id || "")
+				this.conversationTitle = this.currentConv.title || "新对话"
+				this.conversationTitleDirty = false
 				this.systemPrompt = this.currentConv.systemPrompt || ""
 				this.reasoningEffort = this.currentConv.reasoningEffort || "medium"
 				this.resetSettingsStatus()
@@ -812,6 +810,8 @@ function chat() {
 				// Renaming must not move the selection off the current conversation.
 				if (this.currentId === conv.id) {
 					this.currentConv = normalizeConversation(data.conversation)
+					this.conversationTitle = this.currentConv.title
+					this.conversationTitleDirty = false
 					this.$nextTick(() => this.$refs.inputEl?.focus())
 				}
 				this.toast("已重命名")
@@ -872,6 +872,29 @@ function chat() {
 			return "自动保存"
 		},
 
+		normalizeConversationTitle() {
+			if (!this.currentConv) return
+			const title = this.conversationTitle.trim()
+			if (!title) {
+				this.conversationTitle = this.currentConv.title || "新对话"
+				this.conversationTitleDirty = false
+				return
+			}
+			this.conversationTitle = title
+			if (title !== this.currentConv.title) {
+				this.conversationTitleDirty = true
+				this.scheduleSettingsSave(0)
+			}
+		},
+
+		clearSystemPrompt() {
+			if (!this.systemPrompt || this.streaming || this.pendingComposer || this.pendingAskPart) {
+				return
+			}
+			this.systemPrompt = ""
+			this.scheduleSettingsSave(0)
+		},
+
 		async saveSettings() {
 			if (this.streaming || this.pendingComposer || this.pendingAskPart) return false
 			if (!this.currentConv) return true
@@ -886,6 +909,9 @@ function chat() {
 				systemPrompt: this.systemPrompt,
 				reasoningEffort: this.reasoningEffort,
 			}
+			const title = this.conversationTitle.trim()
+			const savesTitle = this.conversationTitleDirty && Boolean(title)
+			if (savesTitle) settings.title = title
 			Object.assign(this.currentConv, settings)
 			this.upsertConversation(this.currentConv)
 			const previous = this.settingsSaveQueues[id] || Promise.resolve()
@@ -901,6 +927,10 @@ function chat() {
 				const data = await request
 				this.upsertConversation(data.conversation)
 				if (this.currentId === id && this.settingsRevision === revision) {
+					if (savesTitle) {
+						this.conversationTitle = data.conversation.title
+						this.conversationTitleDirty = false
+					}
 					this.settingsStatus = "saved"
 					this.settingsStatusTimer = globalThis.setTimeout(() => {
 						if (this.currentId === id && this.settingsRevision === revision) {
@@ -922,19 +952,13 @@ function chat() {
 			}
 		},
 
-		reasoningEffortLabel(value = this.reasoningEffort) {
-			return value === "low" ? "快速" : value === "high" ? "思考" : "默认"
-		},
-
 		setReasoningEffort(value) {
 			if (
 				!["low", "medium", "high"].includes(value) || this.streaming ||
 				this.pendingComposer || this.pendingAskPart
 			) return
 			this.reasoningEffort = value
-			this.showReasoningMenu = false
 			this.scheduleSettingsSave(0)
-			this.$nextTick(() => this.$refs.inputEl?.focus())
 		},
 
 		draftKey(id) {
@@ -1232,10 +1256,10 @@ function chat() {
 		 * Keep the last ask-user subtree mounted until the island finishes closing.
 		 *
 		 * `pendingAskPart` is removed as soon as the server answers. Binding the DOM
-		 * directly to it made Alpine destroy the question in that same reactive flush,
-		 * leaving only an empty grid row to animate. Opening had the inverse problem:
-		 * content and the 1fr class appeared together, so the browser never painted a
-		 * closed start frame. Presentation state gives both directions real frames.
+		 * directly to it made Alpine destroy the floating question in that same
+		 * reactive flush. Opening had the inverse problem: content and visibility
+		 * appeared together, so the browser never painted a hidden start frame.
+		 * Presentation state gives both directions real transition frames.
 		 */
 		syncAskPresentation(part) {
 			if (part) {
@@ -1300,10 +1324,9 @@ function chat() {
 		/**
 		 * Animate between two question layouts while the island remains open.
 		 *
-		 * The outer 0fr/1fr grid only animates opening and closing the whole dock. It
-		 * cannot interpolate when one question is replaced by another while the row
-		 * stays at 1fr. Pinning the slot to its old pixel height before Alpine paints
-		 * the new subtree gives that internal swap a real start and end value.
+		 * The absolute slot does not affect composer geometry. Pinning it to its old
+		 * pixel height before Alpine paints the replacement gives a question-to-question
+		 * swap real start and end values while the rest of the page remains still.
 		 */
 		resizeAskDock(mutate) {
 			const slot = this.askPresentationSlot()
@@ -2338,6 +2361,7 @@ function chat() {
 			} else {
 				this.currentConv = next
 			}
+			if (!this.conversationTitleDirty) this.conversationTitle = next.title
 			this.upsertConversation(this.currentConv)
 			this.autoScrollIfSticky()
 			return next.messages.some((m) => m.status === "streaming") ||
@@ -2380,6 +2404,7 @@ function chat() {
 			if (event.type === "conversation") {
 				this.currentConv = mergeConversationPage(this.currentConv, event.conversation)
 				this.currentId = this.currentConv.id
+				if (!this.conversationTitleDirty) this.conversationTitle = this.currentConv.title
 				this.upsertConversation(this.currentConv)
 			} else if (event.type === "message") {
 				this.flushDeltas()

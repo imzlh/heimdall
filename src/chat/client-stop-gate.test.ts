@@ -50,7 +50,7 @@ Deno.test({
 })
 
 Deno.test({
-	name: "chat UI keeps reasoning effort in the composer and autosaves it",
+	name: "chat UI keeps reasoning effort in conversation settings and autosaves it",
 	fn: async () => {
 		const [source, html, css] = await Promise.all([
 			Deno.readTextFile(new URL("../../ui/chat.js", import.meta.url)),
@@ -59,17 +59,18 @@ Deno.test({
 		])
 		assertStringIncludes(html, 'class="conversation-settings"')
 		assertEquals(html.includes('class="conversation-settings ui-collapse"'), false)
-		assertEquals(html.includes('class="reasoning-options"'), false)
+		assertStringIncludes(html, 'class="reasoning-options"')
 		assertStringIncludes(html, `@click="setReasoningEffort('low')"`)
 		assertStringIncludes(html, `@click="setReasoningEffort('medium')"`)
 		assertStringIncludes(html, `@click="setReasoningEffort('high')"`)
 		assertStringIncludes(html, '@blur="settingsSaveTimer && scheduleSettingsSave(0)"')
-		assertStringIncludes(html, 'class="reasoning-control"')
-		assertStringIncludes(html, 'class="reasoning-menu"')
-		assertEquals(html.includes('class="reasoning-btn-label"'), false)
-		assertStringIncludes(html, `:title="'思考等级：' + reasoningEffortLabel()"`)
-		assertStringIncludes(source, "reasoningEffortLabel(value = this.reasoningEffort)")
-		assertStringIncludes(source, "this.showReasoningMenu = false")
+		assertEquals(html.includes('class="reasoning-control"'), false)
+		assertEquals(html.includes('class="reasoning-menu"'), false)
+		assertEquals(source.includes("showReasoningMenu"), false)
+		assertStringIncludes(html, 'class="settings-select"')
+		assertStringIncludes(html, 'x-model="conversationTitle"')
+		assertStringIncludes(html, '@click.prevent="clearSystemPrompt()"')
+		assertStringIncludes(css, ".reasoning-options")
 		assert(!html.includes('class="save-btn"'))
 		assertStringIncludes(source, "scheduleSettingsSave(delayMs = 550)")
 		assertStringIncludes(source, "async flushSettingsSave()")
@@ -79,6 +80,7 @@ Deno.test({
 		assertStringIncludes(source, "const conversationModel = this.currentConv?.model")
 		assertStringIncludes(source, "next !== conversationModel")
 		assertStringIncludes(source, "if (modelChanged && this.model) this.scheduleSettingsSave(0)")
+		assertStringIncludes(source, "const savesTitle = this.conversationTitleDirty && Boolean(title)")
 		assertStringIncludes(source, "对话设置保存失败，请重试后再生成")
 		assertStringIncludes(source, "reasoningEffort: this.reasoningEffort")
 		assertStringIncludes(source, 'event.type === "reasoning_delta"')

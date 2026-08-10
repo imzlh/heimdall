@@ -942,20 +942,6 @@ body[x-data="chat()"] {
 	background: transparent;
 }
 
-.model-select {
-	flex: 0 1 320px;
-}
-
-.model-select select {
-	height: 38px;
-	padding: 0 38px 0 12px;
-	border: 0;
-	border-radius: 999px;
-	background-color: var(--chat-raised);
-	box-shadow: 0 4px 16px rgba(0, 0, 0, 0.08);
-	font-size: 13px;
-}
-
 .settings-toggle {
 	min-height: 36px;
 	height: 36px;
@@ -978,7 +964,9 @@ body[x-data="chat()"] {
 	background: var(--chat-raised);
 }
 
-.conversation-settings textarea {
+.conversation-settings textarea,
+.conversation-settings .settings-input,
+.conversation-settings .settings-select {
 	border-radius: 18px;
 	background: var(--bg);
 	box-shadow: none;
@@ -1534,14 +1522,6 @@ body[x-data="chat()"] {
 		border-radius: 50%;
 	}
 
-	.model-select {
-		flex: 1;
-	}
-
-	.model-select select {
-		width: 100%;
-	}
-
 	.settings-toggle {
 		width: 40px;
 		min-width: 40px;
@@ -1625,9 +1605,8 @@ body[x-data="chat()"] {
 	}
 }
 
-/* Composer island — final cascade authority. The dock slot in chat.css owns the
-   vertical reveal; width uses the same duration and curve so both dimensions read
-   as one continuous expansion from the input field. */
+/* Composer island — final cascade authority. These are the intentional width
+   states for the input itself; floating secondary panels do not affect geometry. */
 .input-area .composer-island {
 	width: min(480px, 100%);
 	border: 1px solid color-mix(in srgb, var(--text) 6%, transparent);
@@ -1699,30 +1678,12 @@ body[x-data="chat()"] {
 	height: 0 !important;
 }
 
-.input-area .composer-island .reasoning-btn {
-	width: 28px;
-	min-width: 28px;
-	height: 28px;
-	flex: 0 0 28px;
-	color: color-mix(in srgb, var(--text-muted) 78%, transparent);
-	transition: color 180ms ease, background 180ms ease, transform 180ms ease;
-}
-
-.input-area .composer-island .reasoning-btn:hover:not(:disabled) {
-	transform: translateY(-1px);
-	background: color-mix(in srgb, var(--surface-2) 72%, transparent);
-	color: var(--text);
-}
-
-.input-area .composer-island .reasoning-control {
-	order: 2;
-}
 .input-area .composer-island .input-box > textarea {
-	order: 3;
+	order: 2;
 }
 .input-area .composer-island .composer-action-slot {
 	position: relative;
-	order: 4;
+	order: 3;
 	width: 32px;
 	min-width: 32px;
 	height: 32px;
@@ -1818,13 +1779,6 @@ body[x-data="chat()"] {
 		min-height: 50px;
 	}
 
-	.input-area .composer-island .reasoning-btn {
-		width: 34px;
-		min-width: 34px;
-		height: 34px;
-		flex-basis: 34px;
-	}
-
 	.input-area .composer-island .send-btn {
 		width: 36px;
 		min-width: 36px;
@@ -1873,8 +1827,7 @@ body[x-data="chat()"] {
 	box-shadow: 0 18px 54px rgba(0, 0, 0, 0.28);
 }
 
-.input-area .composer-island .composer-tool-btn,
-.input-area .composer-island .reasoning-btn {
+.input-area .composer-island .composer-tool-btn {
 	position: relative;
 	display: grid;
 	width: 28px;
@@ -1890,9 +1843,7 @@ body[x-data="chat()"] {
 }
 
 .input-area .composer-island .composer-tool-btn:hover:not(:disabled),
-.input-area .composer-island .reasoning-btn:hover:not(:disabled),
-.input-area .composer-island .composer-tool-btn.active,
-.input-area .composer-island .reasoning-btn.active {
+.input-area .composer-island .composer-tool-btn.active {
 	background: color-mix(in srgb, var(--surface-2) 74%, transparent);
 	color: var(--text);
 }
@@ -1903,8 +1854,7 @@ body[x-data="chat()"] {
 	color: var(--accent);
 }
 
-.input-area .composer-island .composer-tool-btn > svg,
-.input-area .composer-island .reasoning-level-icon {
+.input-area .composer-island .composer-tool-btn > svg {
 	width: 16px;
 	height: 16px;
 }
@@ -1912,13 +1862,11 @@ body[x-data="chat()"] {
 .input-area .composer-island .attach-btn { order: 1; }
 .input-area .composer-island .composer-assets-control { order: 2; }
 .input-area .composer-island .web-search-btn { order: 3; }
-.input-area .composer-island .reasoning-control { order: 4; }
-.input-area .composer-island .input-box > textarea { order: 5; }
-.input-area .composer-island .composer-action-slot { order: 6; }
+.input-area .composer-island .input-box > textarea { order: 4; }
+.input-area .composer-island .composer-action-slot { order: 5; }
 
 @media (max-width: 560px) {
-	.input-area .composer-island .composer-tool-btn,
-	.input-area .composer-island .reasoning-btn {
+	.input-area .composer-island .composer-tool-btn {
 		width: 34px;
 		min-width: 34px;
 		height: 34px;

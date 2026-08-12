@@ -141,7 +141,7 @@ Deno.test({
 })
 
 Deno.test({
-	name: "rate-limited assistant replies expose an in-place continue action",
+	name: "transiently failed assistant replies expose an in-place continue action",
 	permissions: { read: true },
 	fn: async () => {
 		const [html, source, css] = await Promise.all([
@@ -155,7 +155,9 @@ Deno.test({
 		assertStringIncludes(html, "<span>继续</span>")
 		assertStringIncludes(source, 'type: "continue"')
 		assertStringIncludes(source, 'terminal.code === "rate_limit"')
+		assertStringIncludes(source, 'terminal.code === "unavailable"')
 		assertStringIncludes(source, "isRateLimitMessage(terminal.message)")
+		assertStringIncludes(source, "isTransientErrorMessage(terminal.message)")
 		assertStringIncludes(css, ".message-recovery button")
 	},
 })

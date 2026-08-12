@@ -945,8 +945,9 @@ a.nav-btn {
 }
 
 .channel-row.disabled {
-	/* 0.5 会把 secondary 文字压到 3:1 以下，仍需能读出渠道名与状态 */
-	opacity: 0.75;
+	/* 停用只代表调度状态，不代表管理操作被禁用。整行降透明度会把
+	   编辑、启用和删除按钮伪装成不可点击。 */
+	opacity: 1;
 }
 .channel-name-cell strong {
 	color: var(--text);

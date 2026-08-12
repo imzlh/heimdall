@@ -278,6 +278,16 @@ function isRateLimitMessage(message) {
 		text.includes("请求过于频繁") || text.includes("额度已用尽")
 }
 
+/** Match transient gateway/upstream failures that can use the same resume path. */
+function isTransientErrorMessage(message) {
+	const text = String(message || "").trim().toLowerCase()
+	return text.includes("temporarily unavailable") || text.includes("service unavailable") ||
+		text.includes("bad gateway") || text.includes("gateway timeout") ||
+		/\bhttp(?: error)? 50[234]\b/.test(text) ||
+		(text.includes("upstream stream error") &&
+			(text.includes("timeout") || text.includes("network") || text.includes("fetch failed")))
+}
+
 /** Translate transport failures into actionable Chinese copy. */
 function httpErrorText(status, detail = "", retryAfter = null) {
 	const wait = Number(retryAfter)
@@ -1120,10 +1130,18 @@ function chat() {
 				(terminal.code === "rate_limit" || isRateLimitMessage(terminal.message))
 		},
 
+		isContinuableMessage(message) {
+			if (message?.role !== "assistant" || message.status !== "error") return false
+			const terminal = message.content?.at(-1)
+			return terminal?.type === "error" &&
+				(terminal.code === "rate_limit" || terminal.code === "unavailable" ||
+					isRateLimitMessage(terminal.message) || isTransientErrorMessage(terminal.message))
+		},
+
 		continuableMessage(index) {
 			if (!this.isPresentationLatest(index)) return null
 			const message = this.currentMessages[this.presentationTailIndex(index)]
-			return this.isRateLimitedMessage(message) ? message : null
+			return this.isContinuableMessage(message) ? message : null
 		},
 
 		askPresentationSlot() {
@@ -2071,10 +2089,10 @@ function chat() {
 			return true
 		},
 
-		/** Resume one rate-limited assistant row without adding a user message or branch. */
+		/** Resume one transiently failed assistant row without adding a user message or branch. */
 		async continueMessage(message) {
 			if (this.streaming || this.pendingComposer || !this.currentConv || !message?.id) return false
-			if (!this.isRateLimitedMessage(message)) return false
+			if (!this.isContinuableMessage(message)) return false
 			if (!this.model) {
 				this.error = "没有可用模型，请先配置并启用至少一个渠道"
 				return false

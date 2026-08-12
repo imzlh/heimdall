@@ -414,6 +414,26 @@ Deno.test("admin UI lists and manages durable memory with complete states", asyn
 	assertEquals(css.includes("@media (prefers-reduced-motion: reduce)"), true)
 })
 
+Deno.test("admin UI keyed action buttons start enabled", async () => {
+	const html = await Deno.readTextFile(new URL("../../../ui/index.html", import.meta.url))
+
+	// Alpine's boolean-attribute binding treats an undefined keyed lookup as a
+	// present `disabled` attribute. These maps intentionally start empty, so every
+	// lookup must be coerced to false until that row actually begins an action.
+	assertEquals(
+		/:disabled="(?![^"]*Boolean\()[^"]*(?:channelActionLoading|checkinLoading|memoryActionLoading)\[/.test(
+			html,
+		),
+		false,
+	)
+	assertEquals(html.includes(':disabled="Boolean(channelActionLoading[ch.id])"'), true)
+	assertEquals(html.includes(':disabled="Boolean(checkinLoading[ch.id])"'), true)
+	assertEquals(
+		html.includes(':disabled="Boolean(memoryClearing || memoryActionLoading[note.id])"'),
+		true,
+	)
+})
+
 Deno.test("admin UI owns image generation while chat exposes only conversational models", async () => {
 	const [adminHtml, chatHtml, chatJs, css] = await Promise.all([
 		Deno.readTextFile(new URL("../../../ui/index.html", import.meta.url)),

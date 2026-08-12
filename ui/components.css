@@ -930,6 +930,25 @@ input[type="checkbox"] {
 		transform 0.2s cubic-bezier(0.4, 0, 0.2, 1);
 	box-shadow: 0 1px 3px rgba(0, 0, 0, 0.12);
 }
+.icon-btn.channel-action-edit {
+	color: var(--accent);
+}
+.icon-btn.channel-action-toggle {
+	color: var(--ok);
+}
+.icon-btn.channel-action-delete,
+.icon-btn.danger {
+	color: var(--danger);
+}
+.icon-btn.channel-action-edit:hover:not(:disabled),
+.icon-btn.channel-action-toggle:hover:not(:disabled) {
+	background: color-mix(in srgb, var(--accent) 14%, transparent);
+	border-color: color-mix(in srgb, var(--accent) 42%, var(--border));
+}
+.icon-btn.channel-action-toggle:hover:not(:disabled) {
+	background: color-mix(in srgb, var(--ok) 14%, transparent);
+	border-color: color-mix(in srgb, var(--ok) 42%, var(--border));
+}
 .icon-btn:hover:not(:disabled) {
 	background: var(--border);
 	color: var(--text);

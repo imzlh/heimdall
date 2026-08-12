@@ -341,13 +341,13 @@
 									<i data-lucide="pencil" aria-hidden="true"></i>
 								</button>
 								<button type="button" @click.stop="triggerCheckin(ch.id)" x-show="ch.checkinEnabled"
-									class="icon-btn" :disabled="checkinLoading[ch.id]"
+									class="icon-btn" :disabled="Boolean(checkinLoading[ch.id])"
 									:aria-disabled="Boolean(checkinLoading[ch.id])"
 									title="立即签到" aria-label="立即签到">
 									<i data-lucide="calendar-check" aria-hidden="true"></i>
 								</button>
 								<button type="button" @click.stop="refreshBalance(ch.id)" x-show="ch.pluginId"
-									class="icon-btn" :disabled="channelActionLoading[ch.id]"
+									class="icon-btn" :disabled="Boolean(channelActionLoading[ch.id])"
 									:aria-disabled="Boolean(channelActionLoading[ch.id])"
 									title="刷新余额" aria-label="刷新余额">
 									<i data-lucide="wallet" aria-hidden="true"></i>
@@ -355,7 +355,7 @@
 								<button type="button" @click.stop="redeemChannel(ch.id)"
 									x-show="ch.enabled && channelStates[ch.id]?.status !== 'available'"
 									class="icon-btn warn"
-									:disabled="channelActionLoading[ch.id]"
+									:disabled="Boolean(channelActionLoading[ch.id])"
 									:aria-disabled="Boolean(channelActionLoading[ch.id])"
 									title="赎回冷却账号" aria-label="赎回冷却账号">
 									<i data-lucide="unlock" aria-hidden="true"></i>
@@ -473,27 +473,27 @@
 									</td>
 									<td data-label="操作" class="table-actions">
 										<div class="channel-actions-icons">
-											<button type="button" @click="editChannel(ch)" class="icon-btn"
+											<button type="button" @click="editChannel(ch)" class="icon-btn channel-action-edit"
 												title="编辑渠道"
 												aria-label="编辑渠道">
 												<i data-lucide="pencil" aria-hidden="true"></i>
 											</button>
-											<button type="button" @click="toggleEnabled(ch)" class="icon-btn"
-												:disabled="channelActionLoading[ch.id]"
+											<button type="button" @click="toggleEnabled(ch)" class="icon-btn channel-action-toggle"
+												:disabled="Boolean(channelActionLoading[ch.id])"
 												:aria-disabled="Boolean(channelActionLoading[ch.id])"
 												:title="ch.enabled ? '停用渠道' : '启用渠道'"
 												:aria-label="ch.enabled ? '停用渠道' : '启用渠道'">
 												<i data-lucide="power" aria-hidden="true"></i>
 											</button>
 											<button type="button" @click="redeemChannel(ch.id)" class="icon-btn warn"
-												:disabled="channelActionLoading[ch.id]"
+												:disabled="Boolean(channelActionLoading[ch.id])"
 												:aria-disabled="Boolean(channelActionLoading[ch.id])"
 												x-show="ch.enabled && channelStates[ch.id]?.status !== 'available'"
 												title="赎回冷却账号" aria-label="赎回冷却账号">
 												<i data-lucide="unlock" aria-hidden="true"></i>
 											</button>
-											<button type="button" @click="confirmDelete(ch)" class="icon-btn danger"
-												title="删除渠道" :disabled="channelActionLoading[ch.id]"
+											<button type="button" @click="confirmDelete(ch)" class="icon-btn danger channel-action-delete"
+												title="删除渠道" :disabled="Boolean(channelActionLoading[ch.id])"
 												:aria-disabled="Boolean(channelActionLoading[ch.id])"
 												aria-label="删除渠道">
 												<i data-lucide="trash-2" aria-hidden="true"></i>
@@ -542,27 +542,27 @@
 							</div>
 
 							<div class="mobile-channel-actions channel-actions-icons">
-								<button type="button" @click="editChannel(ch)" class="icon-btn" title="编辑渠道"
+								<button type="button" @click="editChannel(ch)" class="icon-btn channel-action-edit" title="编辑渠道"
 									aria-label="编辑渠道">
 									<i data-lucide="pencil" aria-hidden="true"></i>
 								</button>
-								<button type="button" @click="toggleEnabled(ch)" class="icon-btn"
-									:disabled="channelActionLoading[ch.id]"
+								<button type="button" @click="toggleEnabled(ch)" class="icon-btn channel-action-toggle"
+									:disabled="Boolean(channelActionLoading[ch.id])"
 									:aria-disabled="Boolean(channelActionLoading[ch.id])"
 									:title="ch.enabled ? '停用渠道' : '启用渠道'"
 									:aria-label="ch.enabled ? '停用渠道' : '启用渠道'">
 									<i data-lucide="power" aria-hidden="true"></i>
 								</button>
 								<button type="button" @click="redeemChannel(ch.id)" class="icon-btn warn"
-									:disabled="channelActionLoading[ch.id]"
+									:disabled="Boolean(channelActionLoading[ch.id])"
 									:aria-disabled="Boolean(channelActionLoading[ch.id])"
 									x-show="ch.enabled && channelStates[ch.id]?.status !== 'available'"
 									title="赎回冷却账号" aria-label="赎回冷却账号">
 									<i data-lucide="unlock" aria-hidden="true"></i>
 								</button>
-								<button type="button" @click="confirmDelete(ch)" class="icon-btn danger"
+								<button type="button" @click="confirmDelete(ch)" class="icon-btn danger channel-action-delete"
 									title="删除渠道"
-									:disabled="channelActionLoading[ch.id]"
+									:disabled="Boolean(channelActionLoading[ch.id])"
 									:aria-disabled="Boolean(channelActionLoading[ch.id])"
 									aria-label="删除渠道">
 									<i data-lucide="trash-2" aria-hidden="true"></i>
@@ -587,7 +587,7 @@
 								<span class="meta" x-text="lastCheckinLabel(ch.id)"></span>
 							</div>
 							<button type="button" class="btn" @click="triggerCheckin(ch.id)"
-								:disabled="checkinLoading[ch.id]" :aria-disabled="Boolean(checkinLoading[ch.id])"
+								:disabled="Boolean(checkinLoading[ch.id])" :aria-disabled="Boolean(checkinLoading[ch.id])"
 								:aria-label="`为渠道 ${ch.name} 立即签到`">
 								<i data-lucide="calendar-check" aria-hidden="true"></i>
 								<span x-show="!checkinLoading[ch.id]">立即签到</span>
@@ -819,7 +819,7 @@
 												x-text="fmtRelativeTime(note.createdAt)"></time>
 										</div>
 										<button type="button" class="icon-btn danger" @click="deleteMemory(note)"
-											:disabled="memoryClearing || memoryActionLoading[note.id]"
+											:disabled="Boolean(memoryClearing || memoryActionLoading[note.id])"
 											:title="memoryActionLoading[note.id] ? '删除中…' : '删除这条记忆'"
 											:aria-label="memoryActionLoading[note.id] ? '正在删除记忆' : `删除记忆：${note.content}`">
 											<i data-lucide="trash-2" aria-hidden="true"></i>

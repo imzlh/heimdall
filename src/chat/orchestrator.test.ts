@@ -482,7 +482,7 @@ Deno.test({
 })
 
 Deno.test({
-	name: "continue refuses a non-rate-limit failure without changing the message",
+	name: "continue refuses a non-transient failure without changing the message",
 	permissions: { env: true, ffi: true, read: true, write: true },
 	fn: async () => {
 		const { addChatMessage, createChatConversation, getChatMessage } = await import(
@@ -516,7 +516,7 @@ Deno.test({
 						continueMessageId: failed.id,
 					}, () => {}),
 				Error,
-				"only a rate-limited reply can be continued",
+				"only a transient failed reply can be continued",
 			)
 			assertEquals(called, false)
 			assertEquals(getChatMessage(failed.id), before)
@@ -548,6 +548,52 @@ Deno.test({
 			const terminal = failed?.content.at(-1)
 			assertEquals(terminal?.type, "error")
 			if (terminal?.type === "error") assertEquals(terminal.code, "rate_limit")
+		} finally {
+			await cleanupStore(dir, kv)
+		}
+	},
+})
+
+Deno.test({
+	name: "a temporary upstream stream failure can continue in place",
+	permissions: { env: true, ffi: true, read: true, write: true },
+	fn: async () => {
+		const { getChatConversationDetail, listChatConversations } = await import(
+			"../store/chat.ts"
+		)
+		const { dir, kv } = await freshStore()
+		try {
+			let attempt = 0
+			const orchestrator = untitledOrchestrator(() => {
+				attempt++
+				if (attempt === 1) {
+					return Promise.resolve(sseFrames([{
+						type: "error",
+						error: { message: "Upstream service temporarily unavailable" },
+					}]))
+				}
+				return Promise.resolve(sseResponse(["恢复完成"]))
+			})
+
+			await orchestrator.send({ model: "m", text: "continue after 503" }, () => {})
+			const conversation = listChatConversations()[0]
+			assertExists(conversation)
+			const failed = getChatConversationDetail(conversation.id)?.messages.at(-1)
+			assertExists(failed)
+			assertEquals(failed.status, "error")
+			const terminal = failed.content.at(-1)
+			assertEquals(terminal?.type, "error")
+			if (terminal?.type === "error") assertEquals(terminal.code, "unavailable")
+
+			await orchestrator.send({
+				conversationId: conversation.id,
+				model: "m",
+				continueMessageId: failed.id,
+			}, () => {})
+			const resumed = getChatConversationDetail(conversation.id)?.messages.at(-1)
+			assertEquals(resumed?.id, failed.id)
+			assertEquals(resumed?.status, "complete")
+			assertEquals(resumed?.content, [{ type: "text", text: "恢复完成" }])
 		} finally {
 			await cleanupStore(dir, kv)
 		}

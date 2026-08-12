@@ -6,7 +6,7 @@ import {
 	MAX_CHAT_STORED_ASSET_BYTES,
 } from "../config/constants.ts"
 import { log } from "../util/log.ts"
-import { isRateLimitErrorMessage } from "../chat/rate-limit.ts"
+import { isRateLimitErrorMessage, isTransientErrorMessage } from "../chat/rate-limit.ts"
 import { Database } from "./sqlite.ts"
 import type {
 	ChatAskUserAnswer,
@@ -1843,9 +1843,10 @@ export function startChatContinueTurn(input: {
 		const terminal = target.content.at(-1)
 		if (
 			terminal?.type !== "error" ||
-			(terminal.code !== "rate_limit" && !isRateLimitErrorMessage(terminal.message))
+			(terminal.code !== "rate_limit" && terminal.code !== "unavailable" &&
+				!isRateLimitErrorMessage(terminal.message) && !isTransientErrorMessage(terminal.message))
 		) {
-			throw new Error("only a rate-limited reply can be continued")
+			throw new Error("only a transient failed reply can be continued")
 		}
 		const resumeContent = target.content.slice(0, -1)
 		const runId = createChatRun(input.conversationId, input.runModel)

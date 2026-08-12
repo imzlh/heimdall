@@ -45,7 +45,7 @@ export interface ChatErrorPart {
 	type: "error"
 	message: string
 	/** Machine-readable recovery class; absent on legacy and non-retryable errors. */
-	code?: "rate_limit"
+	code?: "rate_limit" | "unavailable"
 }
 
 /** Durable inline state for a server-owned image tool call. */

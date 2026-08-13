@@ -4,8 +4,10 @@
 > 而非固定类型，将其路由到可用的上游渠道，必要时
 > 在协议之间做格式转换，并提供管理后台、计费/统计、插件、对话记录等能力。
 
-本项目是对旧实现的继续演进。仓库内的 `heimdall/` 是旧实现参考目录：
-它可能更乱，但功能覆盖更全，迁移完成前不要把它当作垃圾删除。 `src/` 与 `ui/` 是当前目标实现。
+本项目是对旧实现的继续演进，但迁移已经结束：仓库里不再有 `heimdall/` 参考目录，
+`src/` 与 `ui/` 是唯一实现。运行时数据目录（`DATA_DIR`，默认 `./data`，已 gitignore）下若出现一份
+旧代码快照，那是过期残留而**不是**事实来源——它的目录结构与转换层文件名都与本文档所述不一致，
+照它改代码只会改到一份谁都不加载的副本。
 
 ---
 
@@ -61,11 +63,21 @@ interface ChannelCompat {
 即使 OpenAI `full`，也不保证有 `chat` 接口；反之某些 `partial` 只兼容 `chat`，
 需要我们把其它形态（如 Anthropic `messages`）**转换**成 `chat` 再转发，回包再转回。
 
-转换层职责单一、可组合，放在 `core/convert/`：
+转换层职责单一、可组合，放在 `core/convert/`。**非流式与流式是两套代码**，按「产出哪种形状」
+而不是按「哪个方向」分文件：
 
-- `anthropic-to-openai.ts`：messages 请求 → chat 请求；chat 回包/SSE → messages 回包/SSE。
-- `openai-to-anthropic.ts`：反向。
+- `to-openai.ts`：产出 OpenAI Chat 形状的非流式转换——messages 请求 → chat 请求，以及
+  Anthropic 上游回包 → 交给客户端的 OpenAI 回包。
+- `to-anthropic.ts`：反向，产出 Anthropic Messages 形状。
+- `stream.ts`：SSE 转换与它的派发口。与上面两个纯映射不同，这里是有状态事件机
+  （`OpenAIToAnthropic` / `AnthropicToOpenAI`）：消费解析后的上游事件、产出已编码的客户端帧，块
+  index 与 tool-call index 都要跨事件维护。`getStreamConverter()` 按 `inbound → target` 选一个，
+  Responses 那一对取自 `responses.ts`。
+- `responses.ts`：Chat ↔ Responses——`chatRequestToResponses`（顺带把图片上传成 `file_id`）、
+  `responsesResponseToChat`，以及流式的 `ResponsesToChatStream`。
 - `shared.ts`：公共的角色/内容块/工具调用/用量字段映射。
+- `types.ts`：两种协议的请求/回包形状，只覆盖我们真的会转换的字段；`index.ts` 的 `getConverter()`
+  按 `inbound → target` 挑非流式转换对。
 
 转换只是**格式映射**，工作量不大但必须细致：覆盖 system、多模态内容块、 tool_use /
 tool_result、stop_reason、流式增量帧、usage 字段。每个映射都配单测。
@@ -444,11 +456,11 @@ Responses， 代理在已选渠道上传并用 `file_id` 替换它，响应结�
 
 - `MAX_IMAGE_TOOL_ROUNDS`（3）：每一轮都是一次全新的上游补全，其 prompt 携带之前每一轮的文本加上
   工具记录，所以无界循环会把一个越来越大的请求反复计费而毫无产出。三轮足够覆盖这个工具存在的目的
-  ——一张图、一句评论、再一张图——再往后模型已经不是在推进。**这个名字是个陷阱：它约束的是整个工具
-  循环，不只是配图。** 一次只搜了两次网、一张图都没画的回答，同样在第三轮结束时被这个以图片命名、
-  在本节被当作图片预算解释的常量收走全部工具（`chat/orchestrator.ts` 里那句
-  `if (round + 1 >= MAX_IMAGE_TOOL_ROUNDS) toolsAllowed = false`）。调它的人要知道自己同时在调
-  搜索、抓取与笔记能做多少轮，而不是只在调配图。
+  ——一张图、一句评论、再一张图——再往后模型已经不是在推进。**但触顶时撤回的是全部工具，不只是配图**，
+  所以这道紧上限只适用于「画过、且没有检索过」的 run；一旦本 run 搜过网或读过页面，轮数上限换成
+  `MAX_TEXT_TOOL_ROUNDS`（6）——检索天生要迭代（查、读、改词再查），按图片的理由把它砍到三轮，等于
+  让模型用它已经判定为无关的材料作答。取哪一档由这一行决定：
+  `const roundCap = drewOrTried && !retrieved ? MAX_IMAGE_TOOL_ROUNDS : MAX_TEXT_TOOL_ROUNDS`。
 - `MAX_TOOL_GENERATED_IMAGES`（4）：与轮数上限相互独立，因为**一轮就可以并行要好几张图**。没有它，
   单轮并行调用能生成模型想要的任意张数，每张都是一次完整的上游生成加上磁盘上最多
   `MAX_CHAT_ASSET_BYTES`。取值与历史构建的内联上限（`MAX_INLINE_IMAGES`）相同，因此没有 run
@@ -508,8 +520,8 @@ label 匹配的，重复的 label 等于一个谁都无法归属的答案。
 **这个工具永远提供，且不受配图那套开关约束。** 反问不需要任何上游能力，它执行在本机，所以没有
 「解析不出可用模型就不提供」这一步——`schema()` 无条件返回，它是这一轮工具集里唯一如此的一个（工具集
 如何组装见 §3.5）。会让它消失的只有三件事，且三者都不是它自己的原因：`ToolRejectingModels`（某模型带
-`tools` 被 4xx 且错误文本确实在抱怨 tools 时，该模型此后不再收到任何工具）、`MAX_IMAGE_TOOL_ROUNDS`
-触顶时那个 `toolsAllowed = false`——轮数上限是按整个 tools 数组撤回的，配图和反问一起没了——以及
+`tools` 被 4xx 且错误文本确实在抱怨 tools 时，该模型此后不再收到任何工具）、轮数上限触顶时那个
+`toolsAllowed = false`——它是按整个 tools 数组撤回的，配图和反问一起没了——以及
 `WebToolAvailability` 那条通路整体不可用时并不影响它（那只撤回搜索、抓取与笔记）。
 
 **它不是「执行完返回结果」，而是「结束这一轮」。** 这是与 `generate_image`
@@ -611,14 +623,15 @@ DOM 里消失，因为 CSS 靠 `:has()` 判断它们在不在：`x-show` 只是�
 
 | 工具           | 何时提供                                                        | 预算与上限                                                                               |
 | -------------- | --------------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
-| `web_search`   | `webSearchEnabled` 的三态判定（见本节末）                       | `MAX_WEB_SEARCHES_PER_RUN`（3）；每次至多 `MAX_WEB_SEARCH_RESULTS`（5）条，查询词 400 字 |
+| `web_search`   | `webSearchEnabled` 的三态判定（见本节末）                       | 按轮补充：付费后端 `MAX_PAID_SEARCHES_PER_ROUND`（1）、抓取式 `MAX_SCRAPED_SEARCHES_PER_ROUND`（3）；每次至多 `MAX_WEB_SEARCH_RESULTS`（5）条，查询词 400 字 |
 | `fetch_url`    | `fetchUrlEnabled` 未显式关闭，**且**本轮已有可抓的 URL 或有搜索 | `MAX_PAGE_FETCHES_PER_RUN`（4）；单页正文 `MAX_TOOL_TEXT_CHARS`（20k 字），URL 2048 字   |
 | `current_time` | 无条件                                                          | 无——它不出网，也没有「读不到时间」的部署                                                 |
 | `remember`     | `memoryEnabled` 显式为真，且本 run 成功读出了笔记               | store 侧 `MAX_MEMORY_NOTES`（20）、单条 `MAX_MEMORY_NOTE_CHARS`（240 字）                |
 | `forget`       | 同上，且至少有一条可点名的笔记（含本轮刚存下的）                | 同上                                                                                     |
 
-搜索与抓取的预算是**独立于轮数上限**存在的，因为轮数上限拦不住它们：`MAX_IMAGE_TOOL_ROUNDS`（3）配上
-`MAX_TOOL_CALLS_PER_ROUND`（4）就允许一次回答发出十二次付费查询，而读者问的是一个他以为花一两次的
+搜索与抓取的预算是**独立于轮数上限**存在的，因为轮数上限拦不住它们：轮数上限（只用非图工具时是
+`MAX_TEXT_TOOL_ROUNDS`（6），一旦涉及配图则收紧为 `MAX_IMAGE_TOOL_ROUNDS`（3））配上
+`MAX_TOOL_CALLS_PER_ROUND`（4）就允许一次回答发出十来次付费查询，而读者问的是一个他以为花一两次的
 问题（这个常量的命名陷阱见 §3.3）。抓取的代价还多一层：工具结果**每一轮都要重发一遍**，所以一页在
 第一轮被放进来，后面每一轮都为它付一次输入 token。`current_time`
 之所以无条件提供，是因为模型对日期的
@@ -675,22 +688,23 @@ Hostname` 的严格档，只放行 `public`。两档都拒 loopback 与 `.local`
 `localhost` 签的开发证书 本来就能满足 TLS 那一关，而 `.local`
 由网段上任何自称该名字的主机应答，目标不由运维选定。
 
-**正文提取为什么是手写扫描器。** `html-text.ts` 不用 HTML parser，因为没有可用的——依赖清单里没有，而
-lockfile 是冻结的（`deno.json` 的 `check`/`test` 都带
-`--frozen`）。真正要守住的性质只有一条：**每一遍
-扫描都前进到它已检查过的位置之后，绝不退回到起点的下一个字符**。付了代价去找一个标签的结尾、然后从
-`lt + 1` 重新开始扫，就是把一页未闭合标签变成**二次复杂度**的做法：每个 `<` 都要扫到文档末尾，几百
-KB
+**正文提取为什么是手写扫描器。** `html-text.ts` 的每一步都是索引推进的扫描而非正则：输入是攻击者
+可控且任意大的，而真正要守住的性质只有一条——**每一遍扫描都前进到它已检查过的位置之后，绝不退回到
+起点的下一个字符**。付了代价去找一个标签的结尾、然后从 `lt + 1` 重新开始扫，就是把一页未闭合标签
+变成**二次复杂度**的做法：每个 `<` 都要扫到文档末尾，几百 KB
 这样的字符在只有一个线程可用的运行时上要花上几分钟，而一个写坏的模板产出这种形状和攻击者一样容易。
-输入本身也先被切到 `MAX_EXTRACT_INPUT_CHARS`（1 MiB），因为提取是同步的：进去之后 deadline
-和调用方的 signal 都伸不进来。
+输入本身也先被切到 `MAX_EXTRACT_INPUT_CHARS`（1 MiB）。
 
-这条约束的分量来自它**发生在哪里**：提取跑在 body 读完之后，**在 fetch 的墙钟 deadline
-之外**，且运行时
-单线程。所以一次失控的提取不是让这一个请求变慢，而是**整个网关**在那段时间里不处理任何请求——代价是
-gateway-wide 的，不是 per-request 的。超过 `SLOW_EXTRACT_WARN_MS`（2s）会带着 URL
-告警，否则一次卡住的 提取与「网关挂了」在外部完全无法区分。字符集也照声明解码而不是一律按
-UTF-8：GB18030/GBK 与 Shift_JIS 的页面按 UTF-8
+**HTML 页面如今走的是另一条路**：`readable-markdown.ts` 用真 DOM（`@b-fuze/deno-dom` +
+`@mozilla/readability`）按文本密度打分选出正文并转成 Markdown，因为 `html-text.ts`
+只能问「有没有 `<main>`/`<article>`」，而大量真实
+页面答否、于是回落到 `<body>`、把导航与 cookie 横幅摆在正文之前。这条路径**不在主线程上跑**：
+`extract-host.ts` 把它放进一个零权限 worker（入口 `extract-worker.ts`），提取跑在 body 读完之后、
+**在 fetch 的墙钟 deadline 之外**，而同步调用是打不断的——跨 worker 边界才有 `terminate()`
+这个能兑现 deadline 的手段。整个网关共用一个 worker（一个 fetch 一个的话每次都付约 200ms 冷启动），
+请求因此串行；超过 `SLOW_EXTRACT_WARN_MS`（1s）带着 URL 告警，否则一次卡住的提取与「网关挂了」在
+外部完全无法区分。非 HTML 的 body（JSON、Markdown）仍走 `html-text.ts` 的线性内联路径。
+字符集也照声明解码而不是一律按 UTF-8：GB18030/GBK 与 Shift_JIS 的页面按 UTF-8
 解出来是一堆替换字符，模型随后会把乱码当内容来推理，且读者看不到任何提示。
 
 **笔记是全局的，既不按用户也不按会话**（`store/memory.ts`）。不按用户，是因为这个代码库里**没有用户
@@ -936,21 +950,35 @@ id**，且 `requests` 在路由决定「有没有东西能服务它」**之前**
 ```
 heimdall-next/
 ├── main.ts                     组装：env→KV→router→proxy→admin→services→server
+├── main.test.ts                装配与关停序列
 ├── deno.json
 ├── ARCHITECTURE.md
 ├── scripts/
 │   ├── migrate.ts              旧 KV → 新结构 的一次性迁移（默认全新）
-│   └── migrate.test.ts
+│   ├── migrate.test.ts
+│   └── inspect-tool-calls.ts   只读排查：最近回答里到底有没有工具调用
+├── tests/e2e/                  真实 socket 级验证（`deno task e2e`，见 §9）
+│   ├── harness.ts              起真 main.ts + 假上游，端口由 OS 分配
+│   └── *.e2e.test.ts           proxy / chat-ws / concurrency / anthropic-upstream /
+│                               hostile-upstream / tls / harness 自身
 ├── ui/                         全新前端（见 §10）
 │   ├── index.html app.js style.css     管理控制台（Alpine + Chart.js）
-│   └── chat.html chat.js chat.css       对话台（/api/chat + WS，后端持久化）
+│   ├── chat.html chat.js chat.css       对话台（/api/chat + WS，后端持久化）
+│   ├── theme.js                首屏前应用主题，避免暗色读者看到白闪
+│   ├── utils.js                两页共用的 API/格式化助手
+│   ├── chat-boot.js            Alpine 运行时未接管时给出恢复界面
+│   └── variables.css components.css refresh.css   变量、公共组件、视觉刷新层
 └── src/
     ├── config/    constants.ts env.ts
     ├── types/     protocol.ts channel.ts stats.ts plugin.ts capability.ts
+    │               chat.ts     对话消息/资产的内部形状
+    │               sse.ts      流式线协议词汇（`SseEvent`、`StreamFraming`），两层共用
     ├── core/
     │   ├── compat.ts           兼容性/模型可服务性判定（纯函数，易测）
     │   ├── upstream-transport.ts 路径/query/认证/部署适配（探测与转发共用）
-    │   ├── convert/  index.ts to-openai.ts to-anthropic.ts shared.ts stream.ts types.ts
+    │   ├── convert/  index.ts to-openai.ts to-anthropic.ts shared.ts types.ts
+    │   │             stream.ts    有状态 SSE 转换器（见 §2）
+    │   │             responses.ts Chat ↔ Responses 两向，含流式
     │   ├── models/   cache.ts discovery.ts normalize.ts
     │   └── probe/    capability.ts save.ts
     ├── router/    selector.ts health.ts probe.ts
@@ -958,10 +986,19 @@ heimdall-next/
     ├── streaming/ sse.ts usage.ts pump.ts convert.ts
     ├── store/     kv.ts channels.ts settings.ts stats.ts capabilities.ts chat.ts sqlite.ts
     │               memory.ts        全局笔记（KV，见 §3.5）
+    │               asset-links.ts   资产的过期签名链接（把图片按引用交给上游）
     ├── chat/      orchestrator.ts
+    │              think-tags.ts     把行内 `<think>` 块从正文切到推理通道
+    │              context-window.ts 模型上下文窗口与历史可用份额的判定
+    │              rate-limit.ts     上游错误文案的限流/瞬时故障归类
     │   └── tools/ registry.ts       工具注册表与派发（见 §3.5）
     │              web-tools.ts search-provider.ts fetch-page.ts html-text.ts
     │              memory-tools.ts untrusted.ts
+    │              bing-serp.ts      抓取式后备：用真 DOM 解析 Bing 结果页
+    │              readable-markdown.ts 按文本密度打分提取正文并转 Markdown
+    │              extract-host.ts   在 worker 里跑提取，deadline 由 terminate 兑现
+    │              extract-worker.ts worker 入口：收 markup 出 Markdown，零权限
+    │              cookie-jar.ts     只为抓取式搜索后端保留 `name=value`
     ├── api/
     │   ├── proxy-routes.ts static.ts
     │   ├── chat.ts chat-ws-session.ts peer-scope.ts
@@ -978,6 +1015,11 @@ heimdall-next/
 设计约束：单文件单一职责；避免 350 行的「上帝函数」（旧 `proxy.forward`）；
 纯逻辑（compat、convert、usage）与 IO（fetch、kv、sqlite）分离，便于测试。
 
+这条约束是**目标而非现状**：几个模块今天已经远超它，按体量依次是
+`chat/orchestrator.ts`（约 4600 行）、`store/chat.ts`（约 2100）、`proxy/forward.ts`（约 1430）、
+`core/probe/capability.ts`（约 1290）与 `api/admin/channels.ts`（约 1040），均待拆分。
+写在这里是为了本文档不暗示该规则已经守住——读到它们时应知道那是欠账，而不是可以照抄的先例。
+
 ---
 
 ## 5. 插件系统（增强，用户裁定）
@@ -986,7 +1028,7 @@ heimdall-next/
 
 ```ts
 interface Plugin {
-  name; description?; version?; fields: FieldDef[]
+  id; name; description?; version?; fields: FieldDef[]
   onLoad?(ctx)
   // 余额（必做）：不同来源类型用不同插件实现（如 openai 兼容、newapi）
   queryBalance?(ctx): Promise<BalanceInfo>
@@ -1034,8 +1076,8 @@ URL 时把不可见的旧凭据发送给新站点。
   助手关于用户的全局笔记（`memory` 前缀，见 §3.5）。 默认位于 `DATA_DIR/heimdall.db`；可用 `KV_PATH`
   指向独立持久卷，或为临时实例设为 `:memory:`。
 - **SQLite Chat Store**：Web 对话产品的会话、消息、资产元数据、消息资产关联、 run/event
-  记录。实现使用 Deno 内置的 `node:sqlite`，启动和离线验证都不需要下载 平台动态库。二进制资产不进
-  DB，落盘到 `DATA_DIR/files`。
+  记录。实现使用 Deno 内置的 `node:sqlite`，启动和离线验证都不需要下载 平台动态库。库文件位于
+  `DATA_DIR/conversations.sqlite3`；二进制资产不进 DB，落盘到 `DATA_DIR/files`。
 - **浏览器 localStorage**：只保存 UI 偏好，例如主题、侧栏状态、最后选用模型。
   会话历史、上传图片、生成图结果都以后端为准。浏览器本地保存完整对话会在图片/
   附件场景下迅速失控，不作为产品存储层。
@@ -1316,7 +1358,9 @@ bearer-等价的凭据送到最不可撤销的目的地。
   原因，运维只会看到「不可达」，然后在「base URL 写错 / key 不对 / 配额用尽 / 端点回 200 但内容是
   散文」这四件完全不同的事之间猜。
 - **时间与取消**：一个渠道的 OpenAI/Anthropic、Azure deployment wave、模型发现和健康插件共享
-  `CHANNEL_PROBE_TIMEOUT_MS = 5s` 总墙钟 deadline；调用方的 `AbortSignal`
+  `CHANNEL_PROBE_TIMEOUT_MS`（45s，单个上游请求另受 `PROBE_TIMEOUT_MS` 30s 约束——探测的时限必须与
+  数据面的量级相称，否则量到的是「这个渠道快不快」而不是「能不能用」；交互式调用方另传更短预算）
+  总墙钟 deadline；调用方的 `AbortSignal`
   会联动取消上游请求。手动/后台 `probeOne` 在返回后再次检查 caller abort，取消结果不写入
   capabilities 或 health。
 - **结果**：写入 `capabilities`（与 health 分离存储），`core/compat.ts` 据此推导 effective level /
@@ -1430,17 +1474,27 @@ images 端点的渠道并不必然是一个能用的渠道**：一个对每个
 当前实现可直接运行 Deno 验证：`deno task verify`（格式、lint、类型检查和
 单元测试）。纯函数与上游交互边界均有 `*.test.ts`，测试默认不依赖外网。
 
-当前共 62 个 `*.test.ts`、766 个测试用例全绿，覆盖 `src/` 各层与 `scripts/migrate.ts`。
+要记住的是这套测试的形状，而不是它此刻的条数：`src/` 各层就地放 `*.test.ts`（数十个文件、
+上千个用例），加上根目录的 `main.test.ts`（装配与启动）与 `scripts/migrate.test.ts`（纯映射逻辑）。
 上游交互一律用注入的 fetch/connect 替身，因此离线可跑、也不会因为外部服务抖动而 假红。控制面的
 fire-and-forget 写入（stats/health sink）在测试里通过 `drainStatsSinkForTesting()` 与轮询 deadline
 汇合，而不是靠固定 sleep —— 后者既慢又 会在 CI 上偶发 flake（写入落到已关闭的 KV 上会抛
 `BadResource`）。
+
+替身买不到的那部分交给 `tests/e2e/`，它**不在** `deno task verify` 里，要用 `deno task e2e`
+（或一次跑全的 `deno task verify:all`）。这套用例起真的 `main.ts` 与一个假上游、让字节真的在两者
+之间流动，端口由 OS 分配以免与开发者本机的网关撞上（`harness.ts`）；覆盖的正是替换掉 `fetch`
+之后无法证明的东西：分块 framing、WebSocket upgrade、TLS，以及对端在回包中途死掉。
 
 ## 10. 前端（全新重写）
 
 纯静态资源，由 `api/static.ts` 从 CWD 下的 `./ui` 提供；`/` 重定向到
 `/ui/index.html`。无构建步骤，CDN 引入 Alpine 3（两个页面）与 Chart.js 4（仅控制台）。 明暗主题存于
 `localStorage.hm_theme`，两页共享。
+
+两页另有共用件：`theme.js`（首屏前应用主题，写成独立文件而不是 inline script，好让 CSP 不必开
+`unsafe-inline`）、`utils.js`（API 与格式化助手）、以及 `variables.css` / `components.css` /
+`refresh.css` 这套按 `@import` 组合进 `style.css` 与 `chat.css` 的层。
 
 **管理控制台**（`index.html` + `app.js` + `style.css`）——纯走 `/api/admin`：
 
@@ -1454,7 +1508,8 @@ fire-and-forget 写入（stats/health sink）在测试里通过 `drainStatsSinkF
   （代理密钥只读展示、邮件通知、每日签到时刻）。
 - 密钥从不回显：`apiKeyMasked`/`hasApiKey`，保存时省略 apiKey 即保留原值。
 
-**对话台**（`chat.html` + `chat.js` + `chat.css`）——走 `/api/chat/*`：
+**对话台**（`chat.html` + `chat.js` + `chat.css`，另加 `chat-boot.js`：CDN 上的 Alpine 迟迟没有
+接管页面时给出一个可操作的恢复界面，而不是留一屏空白）——走 `/api/chat/*`：
 
 - `GET /api/chat/models` 加载可用模型，`GET/POST/PUT/DELETE /api/chat/conversations`
   管理会话，`POST /api/chat/assets` 上传图片/附件，`WS /api/chat/message` 发送消息并接收

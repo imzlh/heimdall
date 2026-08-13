@@ -1,14 +1,9 @@
 import { assertEquals } from "@std/assert"
-import { getKv, KV_KEYS, setKvForTesting } from "./kv.ts"
+import { getKv, KV_KEYS } from "./kv.ts"
+import { withFreshKv } from "../testing/kv.ts"
 import { getCapabilities, listCapabilities, setCapabilities } from "./capabilities.ts"
 import type { ChannelCapabilities } from "../types/capability.ts"
 import { modelOutputModalitySupport } from "../core/compat.ts"
-
-async function freshKv(): Promise<Deno.Kv> {
-	const kv = await Deno.openKv(":memory:")
-	setKvForTesting(kv)
-	return kv
-}
 
 /**
  * A capability record as written before modality data was captured: model ids
@@ -26,8 +21,7 @@ const LEGACY_RECORD = {
 }
 
 Deno.test("a record written without modality data loads unchanged", async () => {
-	const kv = await freshKv()
-	try {
+	await withFreshKv(async () => {
 		await getKv().set(KV_KEYS.capability("legacy"), LEGACY_RECORD)
 		const loaded = await getCapabilities("legacy")
 
@@ -38,14 +32,11 @@ Deno.test("a record written without modality data loads unchanged", async () => 
 		// No modality field appears out of nowhere. An empty object here would be a
 		// claim the upstream never made.
 		assertEquals(loaded?.openai?.modelModalities, undefined)
-	} finally {
-		kv.close()
-	}
+	})
 })
 
 Deno.test("a legacy record's models resolve as modality-unknown, not unsupported", async () => {
-	const kv = await freshKv()
-	try {
+	await withFreshKv(async () => {
 		await getKv().set(KV_KEYS.capability("legacy"), LEGACY_RECORD)
 		const loaded = await getCapabilities("legacy")
 
@@ -55,14 +46,11 @@ Deno.test("a legacy record's models resolve as modality-unknown, not unsupported
 		for (const model of loaded?.openai?.models ?? []) {
 			assertEquals(modelOutputModalitySupport(loaded?.openai, model, "image"), "unknown")
 		}
-	} finally {
-		kv.close()
-	}
+	})
 })
 
 Deno.test("modality data round-trips through the store", async () => {
-	const kv = await freshKv()
-	try {
+	await withFreshKv(async () => {
 		const caps: ChannelCapabilities = {
 			probedAt: 2,
 			openai: {
@@ -81,14 +69,11 @@ Deno.test("modality data round-trips through the store", async () => {
 		assertEquals(loaded, caps)
 		assertEquals(modelOutputModalitySupport(loaded?.openai, "u1-fast", "image"), "supported")
 		assertEquals(modelOutputModalitySupport(loaded?.openai, "v4-flash", "image"), "unsupported")
-	} finally {
-		kv.close()
-	}
+	})
 })
 
 Deno.test("listCapabilities returns old and new records side by side", async () => {
-	const kv = await freshKv()
-	try {
+	await withFreshKv(async () => {
 		await getKv().set(KV_KEYS.capability("legacy"), LEGACY_RECORD)
 		await setCapabilities("modern", {
 			probedAt: 3,
@@ -109,7 +94,5 @@ Deno.test("listCapabilities returns old and new records side by side", async () 
 		assertEquals(map.get("modern")?.openai?.modelModalities, {
 			"u1-fast": { output: ["image"] },
 		})
-	} finally {
-		kv.close()
-	}
+	})
 })

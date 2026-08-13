@@ -421,9 +421,10 @@ Deno.test("admin UI keyed action buttons start enabled", async () => {
 	// present `disabled` attribute. These maps intentionally start empty, so every
 	// lookup must be coerced to false until that row actually begins an action.
 	assertEquals(
-		/:disabled="(?![^"]*Boolean\()[^"]*(?:channelActionLoading|checkinLoading|memoryActionLoading)\[/.test(
-			html,
-		),
+		/:disabled="(?![^"]*Boolean\()[^"]*(?:channelActionLoading|checkinLoading|memoryActionLoading)\[/
+			.test(
+				html,
+			),
 		false,
 	)
 	assertEquals(html.includes(':disabled="Boolean(channelActionLoading[ch.id])"'), true)

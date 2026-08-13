@@ -1,17 +1,13 @@
-import type { Usage } from "../types/stats.ts"
 import {
-	providerErrorFromSseEvent,
-	providerProtocolErrorFromSseEvent,
 	type ProviderStreamTerminal,
-	providerTerminalFromSseEvent,
 	type SseEvent,
 	StreamEventParser,
 	type StreamFraming,
 } from "./sse.ts"
-import type { StreamConverter } from "../core/convert/stream.ts"
+import type { StreamConverter } from "../types/sse.ts"
 import type { RelayCallbacks } from "./pump.ts"
 import { STREAM_IDLE_TIMEOUT_MS } from "../config/constants.ts"
-import { extractUsageFromPayload, mergeUsage } from "./usage.ts"
+import { SseUsageTracker } from "./usage.ts"
 import { cancelReader, StreamIdleGuard } from "./pump.ts"
 
 /**
@@ -19,24 +15,22 @@ import { cancelReader, StreamIdleGuard } from "./pump.ts"
  *
  * Counterpart to `relayWithUsage` (which forwards bytes verbatim for same-
  * protocol passthrough). Here we PARSE the upstream SSE stream, feed each event
- * to a stateful `StreamConverter` that emits client-protocol frames, and sniff
- * token usage from the upstream events along the way. On end we flush the
- * parser's residual frame (tail-frame fix) and the converter's closing frames.
+ * to a stateful `StreamConverter` that emits client-protocol frames, and feed
+ * the same events to the `SseUsageTracker` the two passthrough relays use. On
+ * end we flush the parser's residual frame (tail-frame fix) and the converter's
+ * closing frames.
+ *
+ * Sharing that tracker is what keeps the terminal verdict identical across the
+ * three relays. The hand-rolled copy this file used to carry knew about usage
+ * and the terminal marker but not about whether generation had actually
+ * finished, so a converted stream cut off mid-answer finalized as `complete`:
+ * it cleared the channel's consecutive-failure count and booked a success for a
+ * response the client received truncated.
  *
  * Cancellation drains whatever the upstream already sent before reporting, so a
  * client that hangs up mid-stream is billed the same as the passthrough relays
  * would bill it. Conversion changes the wire format, never the token count.
  */
-
-function safeJson(data: string): unknown {
-	const trimmed = data.trim()
-	if (!trimmed || trimmed === "[DONE]") return undefined
-	try {
-		return JSON.parse(trimmed)
-	} catch {
-		return undefined
-	}
-}
 
 export function convertStream(
 	upstream: ReadableStream<Uint8Array>,
@@ -51,17 +45,18 @@ export function convertStream(
 	const decoder = new TextDecoder()
 	const encoder = new TextEncoder()
 	const parser = new StreamEventParser(framing)
-	let usage: Usage | undefined
+	// The tracker's own parser stays unused: bytes are parsed here once, then each
+	// event goes to both the converter and the tracker, so the frames the client
+	// receives and the frames accounting sees can never diverge.
+	const tracker = new SseUsageTracker()
 	let finalized = false
 	let closed = false
 	let parserFinished = false
 	let converterFlushed = false
-	let sawDataEvent = false
 	let sawOutputFrame = false
 	let pendingEventIndex = 0
 	let pendingFrameIndex = 0
-	let terminalReason: ProviderStreamTerminal | undefined
-	let terminalError: unknown
+	let terminalPending: ProviderStreamTerminal | undefined
 	let cancellation: Promise<void> | undefined
 	let upstreamCancellation: Promise<void> | undefined
 	let relayErrorReported = false
@@ -71,11 +66,6 @@ export function convertStream(
 	const pendingFrames: Uint8Array[] = []
 	const cancelUpstream = (reason?: unknown): Promise<void> =>
 		upstreamCancellation ??= cancelReader(reader, reason)
-
-	const sniff = (ev: SseEvent): void => {
-		const found = extractUsageFromPayload(safeJson(ev.data))
-		if (found) usage = mergeUsage(usage, found)
-	}
 
 	const reportRelayError = (err: unknown): void => {
 		if (relayErrorReported) return
@@ -125,24 +115,24 @@ export function convertStream(
 		if (residual) pendingEvents.push(residual)
 	}
 
-	const processEvent = (ev: SseEvent): void => {
-		if (ev.data.trim()) sawDataEvent = true
-		const protocolError = providerProtocolErrorFromSseEvent(ev)
-		if (protocolError) throw protocolError
-		sniff(ev)
-		queueFrames(converter.transform(ev))
-		const terminal = providerTerminalFromSseEvent(ev)
-		if (!terminal || terminalReason) return
-		terminalReason = terminal
-		terminalError = terminal === "error" ? providerErrorFromSseEvent(ev) : undefined
-		if (terminalError) reportRelayError(terminalError)
+	const stopAtTerminal = (): void => {
+		if (terminalPending || !tracker.terminal) return
+		terminalPending = tracker.terminal
+		if (tracker.providerError) reportRelayError(tracker.providerError)
 		cancellation = cancelUpstream(
-			terminalError ?? new Error("provider stream reached its terminal event"),
+			tracker.providerError ?? new Error("provider stream reached its terminal event"),
 		)
 		// Events after a logical terminal are not part of the response, even if a
 		// broken upstream bundled them in the same transport chunk.
 		pendingEvents.length = 0
 		pendingEventIndex = 0
+	}
+
+	const processEvent = (ev: SseEvent): void => {
+		tracker.consumeEvent(ev)
+		if (tracker.protocolError) throw tracker.protocolError
+		queueFrames(converter.transform(ev))
+		stopAtTerminal()
 	}
 
 	/**
@@ -157,16 +147,9 @@ export function convertStream(
 	 * only usage and the terminal state affect accounting.
 	 */
 	const drainUndelivered = (): void => {
-		while (pendingEventIndex < pendingEvents.length && !terminalReason) {
-			const ev = takeEvent()
-			const protocolError = providerProtocolErrorFromSseEvent(ev)
-			if (protocolError) throw protocolError
-			sniff(ev)
-			const terminal = providerTerminalFromSseEvent(ev)
-			if (!terminal) continue
-			terminalReason = terminal
-			terminalError = terminal === "error" ? providerErrorFromSseEvent(ev) : undefined
-			if (terminalError) reportRelayError(terminalError)
+		while (pendingEventIndex < pendingEvents.length) {
+			if (tracker.terminal || tracker.protocolError) return
+			tracker.consumeEvent(takeEvent())
 		}
 	}
 
@@ -177,7 +160,7 @@ export function convertStream(
 		if (reason === "cancel") {
 			try {
 				drainUndelivered()
-				if (!terminalReason) {
+				if (!tracker.terminal && !tracker.protocolError) {
 					// Bytes still buffered in the parser can hold the usage frame when the
 					// upstream omitted the trailing blank line of its last event.
 					finishParser()
@@ -188,15 +171,20 @@ export function convertStream(
 				reason = "error"
 			}
 		}
-		if (terminalError) reason = "error"
-		else if (terminalReason && reason !== "error") {
+		if (tracker.providerError) {
+			reason = "error"
+			reportRelayError(tracker.providerError)
+		} else if (tracker.protocolError) {
+			reason = "error"
+			reportRelayError(tracker.protocolError)
+		} else if (tracker.terminal && reason !== "error") {
 			// An already-decided "error" wins. A `[DONE]` parsed earlier in a stream
 			// that then produced nothing usable must not relabel the outcome as a clean
 			// completion, which would book a success for a response that failed.
-			reason = terminalReason
+			reason = tracker.terminal
 		}
 		try {
-			await callbacks.onComplete(usage, reason)
+			await callbacks.onComplete(tracker.usage, reason)
 		} catch (err) {
 			try {
 				callbacks.onError?.(err)
@@ -211,7 +199,7 @@ export function convertStream(
 	): Promise<void> => {
 		closed = true
 		await cancellation
-		await finalize(terminalReason ?? "error")
+		await finalize(terminalPending ?? "error")
 		controller.close()
 	}
 
@@ -249,12 +237,12 @@ export function convertStream(
 				while (!closed) {
 					if (pendingFrameIndex < pendingFrames.length) {
 						controller.enqueue(takeFrame())
-						if (terminalReason && pendingFrameIndex >= pendingFrames.length) {
+						if (terminalPending && pendingFrameIndex >= pendingFrames.length) {
 							await finishTerminal(controller)
 						}
 						return
 					}
-					if (terminalReason) {
+					if (terminalPending) {
 						await finishTerminal(controller)
 						return
 					}
@@ -263,9 +251,33 @@ export function convertStream(
 						continue
 					}
 					if (parserFinished) {
-						if (!sawDataEvent) {
+						if (tracker.dataEventCount === 0) {
 							const err = new Error("upstream stream ended without data events")
 							reportRelayError(err)
+							await finalize("error")
+							closed = true
+							controller.close()
+							return
+						}
+						// Same reasoning as both passthrough relays: no terminal marker, no
+						// finish reason and no usage means the answer was cut off mid-generation
+						// rather than that the provider simply omits the sentinel. Booking that
+						// as a success credited the channel and overstated its success rate for
+						// an inference the client received truncated.
+						//
+						// The test is deliberately narrow, because a false positive benches a
+						// working channel while a false negative only overstates a success rate.
+						// It applies only to a stream whose frames claim to be chat chunks, since
+						// that is the contract promising a finish reason; a provider that omits
+						// the sentinel still reports one, and one that reports neither still
+						// emits usage once generation is done.
+						//
+						// Checked BEFORE the converter is flushed, because those closing frames
+						// invent the client protocol's terminal marker. Emitting one here would
+						// tell the client a truncated answer had finished, where the passthrough
+						// relays leave the truncation plainly visible.
+						if (tracker.sawChatChunk && !tracker.sawCompletionSignal && !tracker.usage) {
+							reportRelayError(new Error("upstream stream ended before completing"))
 							await finalize("error")
 							closed = true
 							controller.close()

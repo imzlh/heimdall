@@ -1,11 +1,12 @@
-import type { OAIChatRequest, OAIChatResponse, OAIContentPart, OAIMessage } from "./types.ts"
-import {
-	encodeSseData,
-	providerErrorFromSseEvent,
-	SSE_DONE,
-	type SseEvent,
-} from "../../streaming/sse.ts"
-import type { StreamConverter } from "./stream.ts"
+import type {
+	OAIChatRequest,
+	OAIChatResponse,
+	OAIContentPart,
+	OAIMessage,
+	StreamConverter,
+} from "./types.ts"
+import type { SseEvent } from "../../types/sse.ts"
+import { encodeSseData, providerErrorFromSseEvent, SSE_DONE } from "../../streaming/sse.ts"
 
 export type UploadResponseImage = (part: {
 	mime: string

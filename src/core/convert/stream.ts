@@ -1,5 +1,6 @@
 import type { EndpointKind } from "../../types/protocol.ts"
-import type { SseEvent } from "../../streaming/sse.ts"
+import type { SseEvent } from "../../types/sse.ts"
+import type { StreamConverter } from "./types.ts"
 import {
 	encodeSseData,
 	encodeSseEvent,
@@ -21,14 +22,14 @@ import { ResponsesToChatStream } from "./responses.ts"
  * are stateful event machines: they consume parsed upstream SSE events and emit
  * already-encoded SSE frame strings for the client. Block indices and tool-call
  * indices must be tracked across events.
+ *
+ * The `StreamConverter` contract itself lives in `types/sse.ts`, re-exported
+ * through types.ts — it is implemented in responses.ts as well, which this file
+ * constructs from — and is re-exported here for callers that import the
+ * converters and their interface together.
  */
 
-export interface StreamConverter {
-	/** Transform one upstream SSE event into zero or more client SSE frames. */
-	transform(event: SseEvent): string[]
-	/** Emit any closing frames if the upstream ended without a terminal event. */
-	flush(): string[]
-}
+export type { StreamConverter }
 
 function parseData(event: SseEvent): unknown | undefined {
 	const payload = event.data.trim()

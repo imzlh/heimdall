@@ -14,6 +14,8 @@
  * forwarded, since many are protocol-specific and would be invalid upstream.
  */
 
+import type { StreamConverter } from "../../types/sse.ts"
+
 // ── OpenAI Chat Completions ────────────────────────────────────────────────
 
 export interface OAITextPart {
@@ -195,3 +197,14 @@ export interface AntResponse {
 		cache_creation_input_tokens?: number
 	}
 }
+
+// ── Streaming conversion ───────────────────────────────────────────────────
+
+/**
+ * The streaming converter contract now lives in `types/sse.ts`, next to the
+ * `SseEvent` it consumes: owned here, it was the last type name making
+ * `streaming/` import `core/` while `core/convert/` imports the SSE encoders out
+ * of `streaming/sse.ts`. Re-exported so this module's — and
+ * `core/convert/index.ts`'s — public surface is unchanged.
+ */
+export type { StreamConverter }

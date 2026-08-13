@@ -1,13 +1,7 @@
 import { MAX_SSE_FRAME_CHARS } from "../config/constants.ts"
+import type { SseEvent, StreamFraming } from "../types/sse.ts"
 
-/** The byte-stream framing used by a streaming upstream. */
-export type StreamFraming = "sse" | "sse-single-line" | "ndjson"
-
-export interface SseEvent {
-	event?: string
-	data: string
-	id?: string
-}
+export type { SseEvent, StreamFraming }
 
 export class ProviderStreamError extends Error {
 	constructor(

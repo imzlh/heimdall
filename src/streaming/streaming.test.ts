@@ -8,7 +8,7 @@ import {
 import { normalizeUsage, SseUsageTracker } from "./usage.ts"
 import { relayFramedWithUsage, relayWithUsage } from "./pump.ts"
 import { convertStream } from "./convert.ts"
-import type { StreamConverter } from "../core/convert/stream.ts"
+import type { StreamConverter } from "../types/sse.ts"
 import type { Usage } from "../types/stats.ts"
 
 Deno.test("SseParser: splits frames and joins multi-line data", () => {
@@ -1051,4 +1051,50 @@ Deno.test("convertStream keeps an upstream error terminal when the client cancel
 	await reader.cancel("client left")
 	assertEquals(results.length, 1)
 	assertEquals(results[0].reason, "error")
+})
+
+Deno.test("a converted stream cut off mid-answer is not a success in any relay", async () => {
+	// Chat chunks, then a clean EOF with no finish_reason, no usage and no
+	// sentinel: the answer was truncated. `convertStream` used to finalize this as
+	// `complete`, which cleared the channel's consecutive-failure count and booked a
+	// success for a response the client received half-written — while the two
+	// passthrough relays already called it an error. Hard rule #2 says the outcome
+	// cannot depend on which relay the route happened to pick.
+	const truncated = 'data: {"choices":[{"delta":{"content":"half an ans"}}]}\n\n'
+	const source = () =>
+		new ReadableStream<Uint8Array>({
+			start(controller) {
+				controller.enqueue(new TextEncoder().encode(truncated))
+				controller.close()
+			},
+		})
+
+	const seen: { relay: string; reason: string; errors: string[] }[] = []
+	const record = (relay: string) => {
+		const errors: string[] = []
+		seen.push({ relay, reason: "", errors })
+		return {
+			onComplete: (_usage: Usage | undefined, reason: string) => {
+				seen[seen.length - 1].reason = reason
+			},
+			onError: (error: unknown) => errors.push(String(error)),
+		}
+	}
+
+	await new Response(relayWithUsage(source(), record("relayWithUsage"))).text()
+	await new Response(relayFramedWithUsage(source(), record("relayFramedWithUsage"), "sse")).text()
+	const converted = await new Response(
+		convertStream(source(), passthroughConverter(), record("convertStream")),
+	).text()
+
+	assertEquals(seen.length, 3)
+	for (const entry of seen) {
+		assertEquals(entry.reason, "error", `${entry.relay} terminal`)
+		assertEquals(entry.errors.length, 1, `${entry.relay} errors`)
+		assertStringIncludes(entry.errors[0], "ended before completing")
+	}
+	// The converter's closing frames are never flushed for a truncated stream:
+	// inventing the client protocol's terminal marker would tell the client a
+	// half-written answer had finished, which the passthrough relays cannot do.
+	assertEquals(converted, 'data: converted-{"choices":[{"delta":{"content":"half an ans"}}]}\n\n')
 })

@@ -1,6 +1,6 @@
 import type { Channel, ProtocolTransport, UpstreamAuth } from "../types/channel.ts"
 import type { WireProtocol } from "../types/protocol.ts"
-import type { StreamFraming } from "../streaming/sse.ts"
+import type { StreamFraming } from "../types/sse.ts"
 import { normalizeModelIds } from "./models/normalize.ts"
 
 const TRANSPORT_KEYS = new Set([

@@ -6,7 +6,7 @@ import {
 	MAX_CHAT_STORED_ASSET_BYTES,
 } from "../config/constants.ts"
 import { log } from "../util/log.ts"
-import { isRateLimitErrorMessage, isTransientErrorMessage } from "../chat/rate-limit.ts"
+import { isRateLimitErrorMessage, isTransientErrorMessage } from "../util/error-classify.ts"
 import { Database } from "./sqlite.ts"
 import type {
 	ChatAskUserAnswer,

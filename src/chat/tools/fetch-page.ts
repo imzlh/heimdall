@@ -51,6 +51,7 @@ import {
 	drain,
 	readResponseBody,
 } from "../../util/http.ts"
+import { type ByteSignature, matchesByteSignature } from "../../util/image-sniff.ts"
 import { ExtractFailedError, extractInWorker } from "./extract-host.ts"
 import { decodeTextResponse, extractPlainText } from "./html-text.ts"
 
@@ -183,13 +184,15 @@ const ASSUMED_CONTENT_TYPE = "text/html"
  * is already refused by its NUL bytes and by a replacement ratio of 0.37 or
  * above. Losing a readable page is the worse error, because the statistical check
  * is still there to catch the binary.
+ *
+ * That is why this table is not `util/image-sniff.ts`'s, despite overlapping it:
+ * a match there admits an image and a match here *refuses* a page, so the two
+ * want opposite tolerances for a signature that might fire on prose, and this one
+ * carries formats — PDF, archives, ELF — that are not images at all. Only
+ * {@linkcode matchesByteSignature} is shared, so the matching rules cannot drift
+ * while the policies stay separate.
  */
-const BINARY_SIGNATURES: ReadonlyArray<{
-	label: string
-	prefix: readonly number[]
-	/** A second run of required bytes at an offset, for prefixes that are prose. */
-	at?: readonly [number, readonly number[]]
-}> = [
+const BINARY_SIGNATURES: ReadonlyArray<ByteSignature & { label: string }> = [
 	{ label: "PDF", prefix: [0x25, 0x50, 0x44, 0x46, 0x2d] },
 	{ label: "gzip", prefix: [0x1f, 0x8b] },
 	{ label: "zip", prefix: [0x50, 0x4b, 0x03, 0x04] },
@@ -340,15 +343,8 @@ function bareContentType(header: string | null): string {
 
 /** Does the body open with the signature of a format that is not text? */
 function binarySignature(bytes: Uint8Array): string | undefined {
-	for (const { label, prefix, at } of BINARY_SIGNATURES) {
-		if (bytes.length < prefix.length) continue
-		if (!prefix.every((byte, index) => bytes[index] === byte)) continue
-		if (at) {
-			const [offset, expected] = at
-			if (bytes.length < offset + expected.length) continue
-			if (!expected.every((byte, index) => bytes[offset + index] === byte)) continue
-		}
-		return label
+	for (const signature of BINARY_SIGNATURES) {
+		if (matchesByteSignature(bytes, signature)) return signature.label
 	}
 	return undefined
 }

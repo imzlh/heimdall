@@ -29,6 +29,7 @@ import {
 	MAX_CHAT_UPLOAD_REQUEST_BYTES,
 } from "../config/constants.ts"
 import { BodyTooLargeError, readRequestBody } from "../util/http.ts"
+import { sniffImageMime, SUPPORTED_IMAGE_MIME_TYPES } from "../util/image-sniff.ts"
 import { ChatWsSession } from "./chat-ws-session.ts"
 import { checkRateLimit } from "../util/ratelimit.ts"
 import { chatKey, chatUploadKey, peerAddress, peerScope } from "./peer-scope.ts"
@@ -40,46 +41,17 @@ interface ForkChatRequest {
 	title?: string
 }
 
-const INLINE_IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"])
-
 /**
- * Byte signatures for the image formats the chat product can actually use.
+ * Types this route serves inline rather than as a download.
  *
- * The upload route is the only place untrusted bytes enter the asset store, and
- * a declared content type is just a string the client chose. Two things go wrong
- * downstream when it is believed:
- *
- *  - the orchestrator admits an attachment on the strength of its `image/` mime
- *    prefix alone and offers it to the provider as an image URL, so a file that
- *    is not an image can make the provider reject the entire turn;
- *  - anything at all, under any extension, accumulates in the asset directory,
- *    which the product then has no way to serve or send.
- *
- * Serving is not the exposure here: the asset route already forces
- * `application/octet-stream`, `attachment` and `nosniff` for everything outside
- * `INLINE_IMAGE_TYPES`, so a file lying about being a PNG is not rendered as
- * markup by a browser.
- *
- * `offset` exists for container formats such as WebP, whose `WEBP` tag sits
- * after the RIFF chunk length.
+ * The same four types the sniffer can vouch for, and deliberately the same set:
+ * an asset's mime is only ever a sniffed one, so a type outside this set is a
+ * type no upload could have produced. Everything outside it is forced to
+ * `application/octet-stream` + `attachment` + `nosniff`, which is why a file
+ * lying about being a PNG is never the serving exposure — the upload gate below
+ * exists for what happens *downstream* of the store, not for the browser.
  */
-const IMAGE_SIGNATURES: ReadonlyArray<{
-	mime: string
-	prefix: readonly number[]
-	offset?: number
-	also?: { bytes: readonly number[]; offset: number }
-}> = [
-	{ mime: "image/png", prefix: [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a] },
-	// JPEG has several third SOI-marker bytes in the wild (JFIF, Exif, raw).
-	{ mime: "image/jpeg", prefix: [0xff, 0xd8, 0xff] },
-	{ mime: "image/gif", prefix: [0x47, 0x49, 0x46, 0x38, 0x37, 0x61] },
-	{ mime: "image/gif", prefix: [0x47, 0x49, 0x46, 0x38, 0x39, 0x61] },
-	{
-		mime: "image/webp",
-		prefix: [0x52, 0x49, 0x46, 0x46],
-		also: { bytes: [0x57, 0x45, 0x42, 0x50], offset: 8 },
-	},
-]
+const INLINE_IMAGE_TYPES = SUPPORTED_IMAGE_MIME_TYPES
 
 /**
  * Client-declared spellings that mean one of the supported types. Normalizing
@@ -97,34 +69,16 @@ function normalizeUploadMime(raw: string): string {
 	return MIME_ALIASES.get(base) ?? base
 }
 
-function matchesSignature(
-	bytes: Uint8Array,
-	signature: (typeof IMAGE_SIGNATURES)[number],
-): boolean {
-	const at = signature.offset ?? 0
-	if (bytes.byteLength < at + signature.prefix.length) return false
-	for (let i = 0; i < signature.prefix.length; i++) {
-		if (bytes[at + i] !== signature.prefix[i]) return false
-	}
-	const also = signature.also
-	if (!also) return true
-	if (bytes.byteLength < also.offset + also.bytes.length) return false
-	for (let i = 0; i < also.bytes.length; i++) {
-		if (bytes[also.offset + i] !== also.bytes[i]) return false
-	}
-	return true
-}
-
-/** The supported image type these bytes actually are, or undefined. */
-function sniffImageMime(bytes: Uint8Array): string | undefined {
-	for (const signature of IMAGE_SIGNATURES) {
-		if (matchesSignature(bytes, signature)) return signature.mime
-	}
-	return undefined
-}
-
 /**
  * Resolve the type an upload is stored under, from its bytes.
+ *
+ * The upload route is the only place untrusted bytes enter the asset store, and
+ * `file.type` is a string the client chose, so `sniffImageMime` decides. What
+ * goes wrong downstream when the declaration is believed: the orchestrator
+ * admits an attachment on the strength of its `image/` prefix alone and offers
+ * it to a provider as an image, so a file that is not an image makes the
+ * provider reject the entire turn — and anything at all, under any extension,
+ * accumulates in the asset directory that the product then cannot serve or send.
  *
  * Non-image uploads are refused rather than kept. Nothing in the chat product
  * consumes them: the orchestrator rejects any attachment whose mime is not

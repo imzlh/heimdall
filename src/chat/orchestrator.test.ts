@@ -6909,6 +6909,47 @@ Deno.test("a trailing root label does not bypass the loopback refusals", () => {
 	assertEquals(isSafeGeneratedImageUrl("https://cdn.example.com./image.png"), true)
 })
 
+Deno.test("the image URL gate refuses the loopback spellings a prefix test missed", () => {
+	// These are all 127.0.0.1 to some HTTP client or resolver, and every one of them
+	// read as an unfamiliar name to the hand-rolled `/^127\./` and `::1` comparisons
+	// this gate used to carry — so the check that exists to refuse loopback opened a
+	// loopback connection instead. `util/host-gate.ts` reduces the literal first.
+	for (
+		const host of [
+			"0x7f000001",
+			"2130706433",
+			"0177.0.0.1",
+			"[::ffff:127.0.0.1]",
+			"[::ffff:7f00:1]",
+			"[2002:7f00:1::]",
+		]
+	) {
+		assertEquals(isSafeGeneratedImageUrl(`https://${host}/image.png`), false, host)
+	}
+	// The cloud metadata endpoint, which the old gate admitted outright: nothing is
+	// served from link-local, so no provider can depend on it, and leaving it to TLS
+	// alone makes one certificate the only thing between a provider-chosen URL and
+	// the instance's role credentials.
+	assertEquals(isSafeGeneratedImageUrl("https://169.254.169.254/latest/meta-data/"), false)
+	// A LAN image provider still works: unlike `fetch_url`, this URL comes from a
+	// provider the operator configured, so private ranges are ordinary deployment.
+	assertEquals(isSafeGeneratedImageUrl("https://10.0.0.5/image.png"), true)
+	assertEquals(isSafeGeneratedImageUrl("https://images.provider.internal/image.png"), true)
+})
+
+Deno.test("the loopback test seam relaxes only the address classification", () => {
+	// The TLS e2e test serves from a real loopback listener, which production refuses
+	// for the same reason it refuses `localhost`.
+	assertEquals(isSafeGeneratedImageUrl("https://127.0.0.1:8443/generated.png", true), true)
+	assertEquals(isSafeGeneratedImageUrl("https://[::1]/generated.png", true), true)
+	// Everything else still applies, so a test cannot prove a weaker gate than the
+	// one production runs. The seam used to return true for any host at all, which
+	// included the metadata endpoint.
+	assertEquals(isSafeGeneratedImageUrl("http://127.0.0.1/generated.png", true), false)
+	assertEquals(isSafeGeneratedImageUrl("https://u:p@127.0.0.1/generated.png", true), false)
+	assertEquals(isSafeGeneratedImageUrl("https://169.254.169.254/", true), false)
+})
+
 Deno.test("a real image served as application/octet-stream is accepted on its bytes", async () => {
 	// Object stores and CDNs routinely serve a PNG as octet-stream, and some
 	// image providers hand back exactly such a URL. Rejecting on the declared

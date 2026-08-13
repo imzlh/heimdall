@@ -38,6 +38,13 @@ import {
 	recordInferenceStart,
 } from "../proxy/stats-hooks.ts"
 import { drain, readResponseBody } from "../util/http.ts"
+import { classifyHostname, isLanReachableHostname } from "../util/host-gate.ts"
+import {
+	generatedImageName,
+	isAmbiguousBinaryType,
+	sniffImageMime,
+	SUPPORTED_IMAGE_MIME_TYPES,
+} from "../util/image-sniff.ts"
 import {
 	GENERATED_IMAGE_DOWNLOAD_TIMEOUT_MS,
 	MAX_ASK_USER_ANSWER_CHARS,
@@ -3385,80 +3392,6 @@ async function downloadGeneratedImage(
 	throw new Error("image generation response did not contain an image")
 }
 
-/**
- * Image types the gateway will store and serve back.
- *
- * SVG is deliberately absent: it is a script container, and these bytes are
- * served from the gateway's own origin.
- */
-const SAFE_GENERATED_IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"])
-
-/**
- * Leading bytes that identify each supported format.
- *
- * WebP needs two checks because its signature is split: "RIFF" then "WEBP" four
- * bytes later.
- */
-const IMAGE_SIGNATURES: ReadonlyArray<{ mime: string; prefix: number[]; at?: [number, number[]] }> =
-	[
-		{ mime: "image/png", prefix: [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a] },
-		{ mime: "image/jpeg", prefix: [0xff, 0xd8, 0xff] },
-		{ mime: "image/gif", prefix: [0x47, 0x49, 0x46, 0x38] },
-		{
-			mime: "image/webp",
-			prefix: [0x52, 0x49, 0x46, 0x46],
-			at: [8, [0x57, 0x45, 0x42, 0x50]],
-		},
-	]
-
-/**
- * Identify an image by its content.
- *
- * A `content-type` header is the upstream's claim; the bytes are the fact. Both
- * directions of the mismatch matter here: providers and object stores serve real
- * PNGs as `application/octet-stream`, so trusting the header failed valid
- * generations outright — and a header saying `image/png` over an HTML or SVG body
- * would otherwise have that body stored and served from this origin.
- */
-function sniffImageMime(bytes: Uint8Array): string | undefined {
-	for (const signature of IMAGE_SIGNATURES) {
-		if (bytes.length < signature.prefix.length) continue
-		if (!signature.prefix.every((byte, index) => bytes[index] === byte)) continue
-		if (signature.at) {
-			const [offset, expected] = signature.at
-			if (bytes.length < offset + expected.length) continue
-			if (!expected.every((byte, index) => bytes[offset + index] === byte)) continue
-		}
-		return signature.mime
-	}
-	return undefined
-}
-
-/** Filename extension for a sniffed image type. */
-function generatedImageName(mime: string): string {
-	const extension = mime === "image/jpeg"
-		? "jpg"
-		: mime === "image/webp"
-		? "webp"
-		: mime === "image/gif"
-		? "gif"
-		: "png"
-	return `generated.${extension}`
-}
-
-/**
- * Content types that carry no information about the payload.
- *
- * A CDN or object store that was never told the file type serves one of these
- * for a perfectly good PNG, so they are not evidence against the body — the
- * bytes get the final say. `image/*` subtypes we do not support are excluded on
- * purpose: those are a positive claim to be something else.
- */
-function isAmbiguousBinaryType(declared: string): boolean {
-	return declared === "application/octet-stream" || declared === "binary/octet-stream" ||
-		declared === "application/binary"
-}
-
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308])
 const MAX_GENERATED_IMAGE_REDIRECTS = 3
 
@@ -3472,8 +3405,19 @@ const MAX_GENERATED_IMAGE_REDIRECTS = 3
  * endpoints, and the protocol-confusion attacks that plain HTTP would allow
  * against non-HTTP ports.
  *
- * `localhost` is still refused explicitly, because a local development
- * certificate would otherwise satisfy the TLS requirement.
+ * The hostname itself is classified by `util/host-gate.ts`, under the lenient
+ * policy rather than the strict one `fetch_url` takes. The distinction is who
+ * chose the host: `fetch_url` follows a link out of prose on the internet, while
+ * this URL comes from a provider the operator configured, and pointing the
+ * gateway at an image provider on the LAN is a supported deployment. So private
+ * ranges pass here and do not there. Loopback and `.local` are refused by that
+ * policy for the reason this gate always refused them — a development
+ * certificate for `localhost`, or whichever host on the segment answers an mDNS
+ * name, would otherwise satisfy the TLS requirement on its own — and hand-rolled
+ * comparisons could not keep up with the spellings that reach the same
+ * destination: `0x7f000001`, `2130706433`, `::ffff:127.0.0.1` and `2002:7f00:1::`
+ * all read as unfamiliar names to a `/^127\./` test and open a loopback
+ * connection anyway.
  *
  * Deliberately NOT checked: which IP the host resolves to. That check used to
  * exist, along with pinning the connection to the resolved address, and it made
@@ -3491,16 +3435,16 @@ export function isSafeGeneratedImageUrl(raw: string, allowLoopback = false): boo
 	} catch {
 		return false
 	}
-	if (url.protocol !== "https:" || url.username || url.password) return false
-	// The trailing root label is stripped before comparing: `localhost.` resolves
-	// exactly as `localhost` and a certificate for the bare name satisfies it, so
-	// leaving the dot on turned every check below into a bypass.
-	const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "")
-	if (allowLoopback) return true
-	if (host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local")) return false
-	// A loopback literal is the numeric spelling of the name refused above, and a
-	// development certificate carries it as an IP SAN just as readily.
-	return !(host === "::1" || /^127\./.test(host))
+	if (url.protocol !== "https:") return false
+	// Credentials in the URL are refused rather than dropped: they would be sent
+	// to a host the upstream chose, and `user:pass@host` is also how the real
+	// destination hides behind a name a reader skims past.
+	if (url.username || url.password) return false
+	if (isLanReachableHostname(url.hostname)) return true
+	// The test escape hatch relaxes the address classification and nothing else,
+	// so a test cannot prove a weaker gate than production runs: scheme,
+	// credentials and every response-side check still apply above and below.
+	return allowLoopback && classifyHostname(url.hostname) === "loopback"
 }
 
 export interface GeneratedImageDownloadDeps {
@@ -3590,7 +3534,9 @@ async function downloadGeneratedImageUrl(
 		// provider handing back a web page costs nothing to reject. Anything that
 		// might be an image — including the `application/octet-stream` that object
 		// stores serve real PNGs as — is decided on its bytes below.
-		if (declared && !SAFE_GENERATED_IMAGE_TYPES.has(declared) && !isAmbiguousBinaryType(declared)) {
+		if (
+			declared && !SUPPORTED_IMAGE_MIME_TYPES.has(declared) && !isAmbiguousBinaryType(declared)
+		) {
 			await drain(res)
 			throw new Error(`generated image has unsupported content type: ${declared}`)
 		}

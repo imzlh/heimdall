@@ -37,7 +37,7 @@ Deno.test("model discovery forwards a custom header to a same-origin catalog", a
 			}),
 			{ timeoutMs: 100 },
 		)
-		assertEquals(models, ["gpt-x"])
+		assertEquals(models.models, ["gpt-x"])
 	} finally {
 		globalThis.fetch = originalFetch
 	}
@@ -63,7 +63,7 @@ Deno.test("model discovery allows a cross-origin custom-header panel token (docu
 			}),
 			{ timeoutMs: 100 },
 		)
-		assertEquals(models, ["gpt-x"])
+		assertEquals(models.models, ["gpt-x"])
 		assertEquals(sentHeader, "topsecret")
 	} finally {
 		globalThis.fetch = originalFetch
@@ -85,7 +85,11 @@ Deno.test("model discovery refuses a cross-origin bearer credential", async () =
 			}),
 			{ timeoutMs: 100 },
 		)
-		assertEquals(models, null)
+		assertEquals(models.models, null)
+		assertEquals(
+			models.error,
+			"Error: models_url must use the channel base URL origin when sending the channel API key",
+		)
 		assertEquals(fetched, false)
 	} finally {
 		globalThis.fetch = originalFetch
@@ -109,7 +113,7 @@ Deno.test("model discovery allows a cross-origin catalog only without a credenti
 			}),
 			{ timeoutMs: 100 },
 		)
-		assertEquals(models, ["gpt-x"])
+		assertEquals(models.models, ["gpt-x"])
 		assertEquals(authorization, null)
 	} finally {
 		globalThis.fetch = originalFetch
@@ -131,7 +135,7 @@ Deno.test("model discovery keeps sending the channel key to a same-origin catalo
 			{ timeoutMs: 100 },
 		)
 		assert(fetched)
-		assertEquals(models, ["gpt-x"])
+		assertEquals(models.models, ["gpt-x"])
 	} finally {
 		globalThis.fetch = originalFetch
 	}

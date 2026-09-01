@@ -9,55 +9,58 @@
 
 /* ── Buttons ───────────────────────────────────────────────────────────────── */
 .btn {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	gap: 6px;
+	min-height: 38px;
+	padding: 8px 14px;
+	border: none;
+	border-radius: 999px;
 	background: var(--accent);
 	color: #ffffff;
-	border: none;
-	padding: 10px 20px;
-	border-radius: var(--radius-sm);
+	box-shadow: none;
 	cursor: pointer;
-	font-size: 14px;
+	font-size: 13px;
 	font-weight: 600;
-	/* 只过渡视觉属性，避免 all 连带过渡尺寸/布局属性造成抖动 */
+	/* Only visual properties transition, so state changes never shift layout. */
 	transition: background 0.2s cubic-bezier(0.4, 0, 0.2, 1),
 		color 0.2s cubic-bezier(0.4, 0, 0.2, 1),
 		border-color 0.2s cubic-bezier(0.4, 0, 0.2, 1),
 		box-shadow 0.2s cubic-bezier(0.4, 0, 0.2, 1),
 		transform 0.2s cubic-bezier(0.4, 0, 0.2, 1);
-	box-shadow: 0 4px 12px rgba(59, 130, 246, 0.18);
-	display: inline-flex;
-	align-items: center;
-	justify-content: center;
-	gap: 6px;
 }
-.btn:hover:not(:disabled) {
+.btn:hover:not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]) {
 	background: var(--accent-hover);
 	transform: translateY(-1px);
 	box-shadow: 0 6px 16px rgba(59, 130, 246, 0.24);
 }
-.btn:active:not(:disabled) {
+.btn:active:not(:disabled):not([aria-disabled="true"]):not([aria-busy="true"]) {
 	transform: scale(0.98);
 }
-.btn:disabled {
+
+:where(button, a, input, select, textarea, [tabindex]):focus-visible {
+	outline: 2px solid var(--accent);
+	outline-offset: 2px;
+	box-shadow: 0 0 0 4px var(--accent-soft);
+}
+
+/* Native and ARIA states share one visual contract across Admin and Chat. */
+:where(button, [role="button"], .btn, .btn-sm, .icon-btn, .preset-btn, .modal-tab, .import-format-tab, .combo-item):is(:disabled, [aria-disabled="true"]) {
 	opacity: 0.5;
 	cursor: not-allowed;
 	box-shadow: none;
 }
-/* aria-disabled 与 :disabled 视觉保持一致：Alpine 在部分按钮上只切换 aria 属性 */
-.btn[aria-disabled="true"],
-.btn-sm[aria-disabled="true"],
-.preset-btn[aria-disabled="true"],
-.modal-tab[aria-disabled="true"],
-.import-format-tab[aria-disabled="true"],
-.combo-item[aria-disabled="true"] {
-	opacity: 0.5;
-	cursor: not-allowed;
-	box-shadow: none;
+
+:where(button, [role="button"], .btn, .btn-sm, .icon-btn, .preset-btn, .modal-tab, .import-format-tab, .combo-item):is(:disabled, [aria-disabled="true"]):hover {
+	transform: none;
 }
-/* aria-disabled 时抑制位移反馈，避免"看起来还能点" */
-.btn[aria-disabled="true"]:hover,
-.btn-sm[aria-disabled="true"]:hover,
-.preset-btn[aria-disabled="true"]:hover,
-.icon-btn[aria-disabled="true"]:hover {
+
+:where(button, [role="button"], .btn, .btn-sm, .icon-btn, .preset-btn, .modal-tab, .import-format-tab, .combo-item)[aria-busy="true"] {
+	cursor: progress;
+}
+
+:where(button, [role="button"], .btn, .btn-sm, .icon-btn, .preset-btn)[aria-busy="true"]:hover {
 	transform: none;
 }
 .btn.danger {
@@ -1091,6 +1094,132 @@ input[type="checkbox"] {
 /* 按钮忙态：光标提示，文案本身由 Alpine 切换 */
 .btn[aria-busy="true"] {
 	cursor: progress;
+}
+
+/* ── Custom Combobox ─────────────────────────────────────────────────────── */
+.custom-combobox {
+	position: relative;
+	min-width: 0;
+}
+
+.custom-combobox-trigger {
+	display: flex;
+	width: 100%;
+	min-width: 0;
+	height: 100%;
+	align-items: center;
+	gap: 8px;
+	padding: 0 10px;
+	border: 1px solid var(--border);
+	border-radius: 10px;
+	background: var(--surface);
+	color: var(--text);
+	box-shadow: var(--shadow-sm);
+	cursor: pointer;
+	font: inherit;
+	text-align: left;
+	transition: border-color 160ms ease, background 160ms ease, box-shadow 160ms ease;
+}
+
+.custom-combobox-trigger:hover:not(:disabled) {
+	border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
+	background: var(--surface-hover);
+}
+
+.custom-combobox-trigger:focus-visible {
+	outline: 2px solid var(--accent);
+	outline-offset: 2px;
+}
+
+.custom-combobox-trigger:disabled {
+	cursor: not-allowed;
+	opacity: 0.6;
+}
+
+.custom-combobox-value {
+	overflow: hidden;
+	min-width: 0;
+	flex: 1 1 auto;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.custom-combobox-trigger > .lucide {
+	width: 15px;
+	height: 15px;
+	flex: 0 0 15px;
+	transition: transform 160ms ease;
+}
+
+.custom-combobox-trigger[aria-expanded="true"] > .lucide {
+	transform: rotate(180deg);
+}
+
+.custom-combobox-listbox {
+	position: absolute;
+	top: calc(100% + 6px);
+	left: 0;
+	z-index: 120;
+	box-sizing: border-box;
+	width: 100%;
+	min-width: 0;
+	max-width: 100%;
+	max-height: min(320px, 50vh);
+	overflow-y: auto;
+	overflow-x: hidden;
+	padding: 5px;
+	border: 1px solid var(--border);
+	border-radius: 12px;
+	background: var(--surface);
+	box-shadow: var(--shadow-lg);
+}
+
+.custom-combobox-option {
+	display: flex;
+	box-sizing: border-box;
+	width: 100%;
+	min-width: 0;
+	align-items: center;
+	justify-content: space-between;
+	gap: 12px;
+	padding: 8px 10px;
+	border: 0;
+	border-radius: 8px;
+	background: transparent;
+	color: var(--text-secondary);
+	cursor: pointer;
+	font: inherit;
+	text-align: left;
+}
+
+.custom-combobox-option:hover,
+.custom-combobox-option.active {
+	background: var(--surface-hover);
+	color: var(--text);
+}
+
+.custom-combobox-option[aria-selected="true"] {
+	background: color-mix(in srgb, var(--accent) 14%, var(--surface));
+	color: var(--accent);
+	font-weight: 600;
+}
+
+.custom-combobox-option:focus-visible {
+	outline: 2px solid var(--accent);
+	outline-offset: -2px;
+}
+
+.custom-combobox-option > span {
+	overflow: hidden;
+	min-width: 0;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.custom-combobox-option > .lucide {
+	width: 15px;
+	height: 15px;
+	flex: 0 0 15px;
 }
 
 /* ── Touch Targets ────────────────────────────────────────────────────────── */

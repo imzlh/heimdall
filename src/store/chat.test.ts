@@ -1689,3 +1689,42 @@ Deno.test({
 		}
 	},
 })
+
+Deno.test({
+	name: "chat store: concurrent assets cannot cross the byte ceiling",
+	permissions: { env: true, ffi: true, read: true, write: true },
+	fn: async () => {
+		const { createChatAsset, ChatStoreFullError, initChatStore, resetChatStoreForTesting } =
+			await import("./chat.ts")
+		resetChatStoreForTesting()
+		const dir = await Deno.makeTempDir()
+		try {
+			await initChatStore({
+				dbPath: `${dir}/chat.sqlite3`,
+				filesDir: `${dir}/files`,
+				maxStoredAssetBytes: 20,
+			})
+			const bytes = new Uint8Array(12)
+			bytes.set([137, 80, 78, 71])
+			const results = await Promise.allSettled([
+				createChatAsset({ bytes, mime: "image/png", kind: "image" }),
+				createChatAsset({ bytes: new Uint8Array(bytes), mime: "image/png", kind: "image" }),
+			])
+			assertEquals(results.filter((result) => result.status === "fulfilled").length, 1)
+			const rejected = results.find((result) => result.status === "rejected")
+			if (!rejected || rejected.status !== "rejected") throw new Error("expected one rejection")
+			assertEquals(rejected.reason instanceof ChatStoreFullError, true)
+
+			let files = 0
+			for await (const entry of Deno.readDir(`${dir}/files`)) {
+				if (entry.isDirectory) {
+					for await (const _ of Deno.readDir(`${dir}/files/${entry.name}`)) files++
+				} else files++
+			}
+			assertEquals(files, 1)
+		} finally {
+			resetChatStoreForTesting()
+			await Deno.remove(dir, { recursive: true })
+		}
+	},
+})

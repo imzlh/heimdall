@@ -28,8 +28,15 @@ import {
 	updateChatConversation,
 	updateChatMessage,
 } from "../store/chat.ts"
+import { retryableProviderErrorStatus } from "../proxy/errors.ts"
 import { forwardInference } from "../proxy/forward.ts"
 import { parseInbound } from "../proxy/request.ts"
+import {
+	IMAGE_RATE_LIMIT_RETRY_LIMIT,
+	ImageAttemptBudget,
+	ImageRetryAfterBudgetExceededError,
+	isDefinitiveImagePreExecutionRefusal,
+} from "./image-attempt-policy.ts"
 import type { InboundRequest } from "../proxy/request.ts"
 import type { ForwardHooks, ForwardOptions } from "../proxy/forward.ts"
 import {
@@ -71,13 +78,12 @@ import { cancelReader } from "../streaming/pump.ts"
 import { normalizeModelId } from "../core/models/normalize.ts"
 import {
 	getImageEditModels,
-	getImageModelCandidates,
 	getImageModels,
 	publishedModelLimits,
 } from "../core/models/discovery.ts"
 import { getSettings, type Settings } from "../store/settings.ts"
 import { searchApiKey } from "../config/env.ts"
-import { boundText, log } from "../util/log.ts"
+import { boundText, log, redactText } from "../util/log.ts"
 import { type ChatTool, offerTools, toolFailure, type ToolSchema } from "./tools/registry.ts"
 import { currentTimeTool, fetchUrlTool, webSearchTool } from "./tools/web-tools.ts"
 import { createMemoryTools, formatMemoryForPrompt } from "./tools/memory-tools.ts"
@@ -453,17 +459,9 @@ async function configuredImageModels(chatModel?: string): Promise<string[]> {
 				const automatic = await getImageModels(chatModel)
 				const pinned = normalizeModelId(settings.imageGenerationModel)
 				if (!pinned) return automatic
-				const candidates = await getImageModelCandidates(chatModel)
-				if (candidates.includes(pinned)) {
-					// Pin first, the rest kept as failover for later rounds.
-					return [pinned, ...automatic.filter((model) => model !== pinned)]
-				}
-				if (automatic.length === 0) return []
-				log.warn(
-					"pinned image model is not reachable; generating with an available model instead",
-					{ pinned, using: automatic[0] },
-				)
-				return automatic
+				// Discovery is advisory. Always try the operator pin first, even when the
+				// current catalog is empty, stale, or has no image modality metadata.
+				return [pinned, ...automatic.filter((model) => model !== pinned)]
 			})(),
 			new Promise<undefined>((resolve) => {
 				timer = setTimeout(() => resolve(undefined), 100)
@@ -994,36 +992,41 @@ function canonicalUrl(raw: string): string | undefined {
 function gatewayPromptSection(toolsOffered: boolean): string {
 	// The host timezone is the only one in which "today" means anything to the
 	// reader, and an omitted locale argument uses it.
-	const date = new Date().toLocaleDateString("zh-CN", {
+	const date = new Date().toLocaleDateString("en-US", {
 		year: "numeric",
 		month: "long",
 		day: "numeric",
 		weekday: "long",
 	})
-	const lines = [`今天是 ${date}。涉及“最新”“今天”“现在”的问题都以此为准。`]
+	const lines = [
+		"You are the assistant running inside Heimdall Web Chat. Heimdall is the host application that manages this conversation and provides the tools visible in the current request; it is not the name of the underlying language model.",
+		"When asked about your identity or capabilities, distinguish the Heimdall host from the underlying model and determine available capabilities only from the tools present in the current request. Do not claim that Heimdall has no tools merely because a particular tool is absent in this turn.",
+		`Today is ${date}. Use this date as the reference for questions involving "latest", "today", or "now".`,
+		"Reply in the user's language. Chinese may be appropriate when it matches the user's language or apparent preference.",
+	]
 	if (toolsOffered) {
 		lines.push(
 			// One line rather than two. The dropped clause — that the per-round count is
 			// written in the tool description — was a pointer to a number the model is
 			// already shown, so it spent tokens telling the model to read something it
 			// cannot avoid reading.
-			"同一个工具可以用多次：结果不理想就换关键词再搜，不要拿偏离的结果硬答。" +
-				"本轮次数用完就先用已有结果作答或说明，下一轮还能继续搜。",
-			"读取网页失败是常事（对方可能拒绝访问）。换一个来源，或者用已有的搜索结果作答。",
-			"每次回复都要以写给用户的答案结尾。检索不到就说明你查了什么、哪些没能确认，不要只留思考过程。",
+			"You may use the same tool more than once. If results are poor, refine the query and search again instead of forcing an answer from irrelevant results. " +
+				"If this round's allowance is exhausted, answer from the available results or explain the limitation; another round may allow further searches.",
+			"Webpage retrieval often fails because a site may reject access. Try another source or answer from the search results already available.",
+			"Always end each response with an answer addressed to the user. If retrieval fails, state what you tried and what could not be confirmed; do not leave only reasoning or tool activity.",
 		)
 	} else {
 		// Retrieval is off for this message, and the model has no way to tell that
 		// apart from never having had it. Left unsaid it reasons from the empty tool
-		// list to a claim about itself — one reader was told "我目前没有联网搜索的工具"
-		// in a conversation whose previous turn had read three pages, which reads as
-		// the assistant contradicting its own transcript rather than as a switch being
-		// off. What it needs is the distinction and where the switch is.
+		// list to a claim about itself — one reader was told "I currently have no web
+		// search tool" in a conversation whose previous turn had read three pages,
+		// which reads as the assistant contradicting its own transcript rather than as
+		// a switch being off. What it needs is the distinction and where the switch is.
 		lines.push(
-			"这条消息没有开启联网，所以你无法搜索或读取网页。" +
-				"这是本次的开关状态，不是你缺少这个能力：如果需要联网，告诉用户点击输入框旁的“联网”按钮再问一次。",
-			"不要声称自己没有联网功能，也不要凭记忆编造时效性内容；" +
-				"用已有的信息作答，并说明哪些需要联网才能确认。",
+			"Web access is not enabled for this message, so you cannot search or retrieve webpages in this turn. " +
+				"This is a per-message switch state, not a lack of capability. If web access is needed, tell the user to enable the web toggle beside the input box and ask again.",
+			"Do not claim that you lack web capability, and do not invent time-sensitive information from memory. " +
+				"Answer using the information already available and identify anything that requires web access to confirm.",
 		)
 	}
 	return lines.join("\n")
@@ -1033,7 +1036,6 @@ async function buildOpenAIMessages(
 	conversationId: string,
 	resolveAssetDataUrl: (assetId: string) => Promise<string>,
 	memoryNotes: MemoryNote[] = [],
-	toolsOffered = false,
 	/**
 	 * Characters of history this model's context window affords. Defaulted rather
 	 * than required so the callers that build a prompt outside a run — retitling,
@@ -1048,15 +1050,11 @@ async function buildOpenAIMessages(
 	const detail = getChatConversationDetail(conversationId, { limit: MAX_HISTORY_MESSAGES })
 	if (!detail) throw new Error("conversation not found")
 	const messages: OAIMessage[] = []
-	// The gateway's own instructions come first, before the operator's.
-	//
-	// Only what the model cannot work out for itself and gets wrong without: the
-	// date, that tools may be used repeatedly, and that a turn has to end with
-	// something addressed to the reader. Everything else is left to the operator's
-	// prompt — a long preamble here would compete with it on every run.
-	const runtimeSection = gatewayPromptSection(toolsOffered)
-	if (runtimeSection) messages.push({ role: "system", content: runtimeSection })
-	// The system prompt is trimming-exempt: it carries the run's instructions.
+	// The gateway section is inserted by the run after it has built the actual
+	// first-round tool offer. Building it here from configuration flags let the
+	// prompt claim a capability that the request omitted after a model rejection,
+	// or deny tools such as current_time that were present in the request.
+	// The operator's system prompt remains trimming-exempt.
 	if (detail.systemPrompt.trim()) {
 		messages.push({ role: "system", content: detail.systemPrompt.trim() })
 	}
@@ -1658,7 +1656,7 @@ async function chatFailureMessage(res: Response): Promise<string> {
 		payload = JSON.parse(body)
 	} catch {
 		// A non-JSON body is already human-readable prose.
-		return boundText(body.trim(), MAX_CHAT_ERROR_CHARS) || fallback
+		return boundText(redactText(body.trim()), MAX_CHAT_ERROR_CHARS) || fallback
 	}
 	const record = payload && typeof payload === "object"
 		? payload as Record<string, unknown>
@@ -1673,10 +1671,23 @@ async function chatFailureMessage(res: Response): Promise<string> {
 	]
 	for (const candidate of candidates) {
 		if (typeof candidate === "string" && candidate.trim()) {
-			return boundText(candidate.trim(), MAX_CHAT_ERROR_CHARS)
+			return boundText(redactText(candidate.trim()), MAX_CHAT_ERROR_CHARS)
 		}
 	}
 	return fallback
+}
+
+/**
+ * A definitive image endpoint/model rejection. These responses arrive before an
+ * image can be generated, so trying the next advertised model cannot duplicate
+ * a paid generation. Transient, authentication, quota, policy, and ambiguous
+ * failures deliberately remain ordinary errors and are never replayed.
+ */
+class ImageModelRejectionError extends Error {
+	constructor(readonly status: number, message: string) {
+		super(message)
+		this.name = "ImageModelRejectionError"
+	}
 }
 
 /** Name the model calls; also the key the tool result is matched back on. */
@@ -2061,8 +2072,12 @@ interface TextRunContext {
 	webSearchRequested: boolean
 	/** Durable content already shown before a rate-limit interruption. */
 	resumeContent?: ChatContentPart[]
-	/** Resolved text-to-image model, or undefined when nothing can generate. */
-	imageModel?: string
+	/**
+	 * Ordered text-to-image candidates for this run. The operator preference is
+	 * first even when discovery has never published it; later entries are advisory
+	 * fallbacks tried only after an explicit model/endpoint rejection.
+	 */
+	imageModels: string[]
 	/** Resolved image-to-image model; deliberately independent of `imageModel`. */
 	imageEditModel?: string
 	emit: EmitChatEvent
@@ -2315,8 +2330,10 @@ async function executeImageTool(
 	if (source && remainingEdits <= 0) {
 		return { result: JSON.stringify({ ok: false, error: "paid image edit limit reached" }) }
 	}
-	const requestedModel = source ? ctx.imageEditModel : ctx.imageModel
-	if (!requestedModel) {
+	const requestedModels = source
+		? (ctx.imageEditModel ? [ctx.imageEditModel] : [])
+		: ctx.imageModels
+	if (requestedModels.length === 0) {
 		return {
 			result: JSON.stringify({
 				ok: false,
@@ -2339,43 +2356,63 @@ async function executeImageTool(
 	const count = source
 		? 1
 		: Math.max(1, Math.min(askedFor, MAX_IMAGES_PER_IMAGE_CALL, remainingImages))
-	try {
-		const assets = await generateImageAsset(
-			prompt,
-			requestedModel,
-			ctx.options,
-			ctx.forwarder,
-			source,
-			(images) => onAttempt(Boolean(source), images),
-			count,
-		)
-		// Deliberately nothing identifying the images goes back — not the bytes, not
-		// a URL, and not the asset id. The bytes would consume the context window
-		// for something the model has been told the reader can already see, and an
-		// id is worse than useless: given one, a model will invent a URL around it
-		// and emit a markdown image. That renders as a real <img> pointing at a
-		// third-party host, so the reader gets a broken image and the request leaks
-		// the id off-origin. The gateway has already placed the images; the model
-		// only needs to know how many worked.
-		//
-		// `placed` is a count rather than a boolean because a provider that ignores
-		// `n` returns fewer pictures than were asked for, and a model told only
-		// "true" writes prose about a second image that does not exist.
-		return {
-			result: JSON.stringify({ ok: true, placed: assets.length }),
-			assets,
-			editing: Boolean(source),
+	// Each candidate can issue its initial request, one request-shape compatibility
+	// attempt, and the bounded same-model rate-limit retries. One shared counter
+	// prevents those mechanisms from multiplying into an unbounded replay chain.
+	const attemptBudget = new ImageAttemptBudget(
+		requestedModels.length * (2 + IMAGE_RATE_LIMIT_RETRY_LIMIT),
+	)
+	let lastError: unknown
+	for (let index = 0; index < requestedModels.length; index++) {
+		const requestedModel = requestedModels[index]
+		try {
+			const assets = await generateImageAsset(
+				prompt,
+				requestedModel,
+				ctx.options,
+				ctx.forwarder,
+				source,
+				(images) => onAttempt(Boolean(source), images),
+				count,
+				attemptBudget,
+			)
+			// Deliberately nothing identifying the images goes back — not the bytes, not
+			// a URL, and not the asset id. The bytes would consume the context window
+			// for something the model has been told the reader can already see, and an
+			// id is worse than useless: given one, a model will invent a URL around it
+			// and emit a markdown image. That renders as a real <img> pointing at a
+			// third-party host, so the reader gets a broken image and the request leaks
+			// the id off-origin. The gateway has already placed the images; the model
+			// only needs to know how many worked.
+			//
+			// `placed` is a count rather than a boolean because a provider that ignores
+			// `n` returns fewer pictures than were asked for, and a model told only
+			// "true" writes prose about a second image that does not exist.
+			return {
+				result: JSON.stringify({ ok: true, placed: assets.length }),
+				assets,
+				editing: Boolean(source),
+			}
+		} catch (err) {
+			// An abort is the run ending, not a tool failure; it must not be reported to
+			// the model as one and then answered around.
+			if (isAbortError(err) || ctx.options.signal?.aborted) throw err
+			lastError = err
+			const canFallback = !source && err instanceof ImageModelRejectionError &&
+				index + 1 < requestedModels.length
+			if (!canFallback) break
+			log.info("image model rejected generation; trying next candidate", {
+				model: requestedModel,
+				status: err.status,
+				nextModel: requestedModels[index + 1],
+			})
 		}
-	} catch (err) {
-		// An abort is the run ending, not a tool failure; it must not be reported to
-		// the model as one and then answered around.
-		if (isAbortError(err) || ctx.options.signal?.aborted) throw err
-		const message = err instanceof Error ? err.message : String(err)
-		const bounded = boundText(message, MAX_TOOL_ERROR_CHARS)
-		return {
-			result: JSON.stringify({ ok: false, error: bounded }),
-			error: bounded,
-		}
+	}
+	const message = lastError instanceof Error ? lastError.message : String(lastError)
+	const bounded = boundText(redactText(message), MAX_TOOL_ERROR_CHARS)
+	return {
+		result: JSON.stringify({ ok: false, error: bounded }),
+		error: bounded,
 	}
 }
 
@@ -2670,13 +2707,6 @@ async function runTextCompletion(ctx: TextRunContext): Promise<ChatMessage> {
 		ctx.conversationId,
 		ctx.resolveAssetDataUrl,
 		ctx.webTools.memoryNotes,
-		// Whether the retrieval lines belong in the gateway's section. Keyed on the
-		// web tools alone: `current_time` and the memory tools are always present and
-		// none of the guidance is about them, so counting them would put search advice
-		// in front of a model that cannot search. A model this one has already seen
-		// reject tools still gets the lines — the rejection is per-model state that may
-		// clear, and the cost of a stale line is far below that of a missing one.
-		ctx.webTools.search || ctx.webTools.fetch,
 		// Sized to this model's own window rather than one global number. The run
 		// reserves what it cannot trim — the completion it is about to write, plus
 		// the tool transcript it may accumulate over its rounds — and history takes
@@ -2769,7 +2799,7 @@ async function runTextCompletion(ctx: TextRunContext): Promise<ChatMessage> {
 	const imageTool: ChatTool = {
 		name: GENERATE_IMAGE_TOOL,
 		schema: () => {
-			if (!ctx.imageModel || imagesRemaining <= 0) return undefined
+			if (ctx.imageModels.length === 0 || imagesRemaining <= 0) return undefined
 			// Captured once per round, and the same list every call this round is
 			// resolved against.
 			offeredSources = editsRemaining > 0 ? sources.slice() : []
@@ -3008,6 +3038,16 @@ async function runTextCompletion(ctx: TextRunContext): Promise<ChatMessage> {
 		}))
 	}
 	tools.push(currentTimeTool())
+
+	// Build the gateway prompt from the same effective first-round offer that is
+	// sent upstream. This keeps capability guidance aligned with the request after
+	// per-model tool rejection, budgets and dynamic schemas have been applied.
+	const initialOffer = toolsAllowed ? offerTools(tools) : undefined
+	const retrievalOffered =
+		initialOffer?.schemas.some((schema) =>
+			schema.function.name === "web_search" || schema.function.name === "fetch_url"
+		) ?? false
+	messages.unshift({ role: "system", content: gatewayPromptSection(retrievalOffered) })
 
 	/**
 	 * Whether the one retry for a wholly empty round has been used.
@@ -3305,8 +3345,9 @@ async function runTextCompletion(ctx: TextRunContext): Promise<ChatMessage> {
 			// lets the model spend its last round on the answer instead.
 			messages.push({
 				role: "system",
-				content: "工具已用尽，这一轮不能再调用。请直接用现有材料写出答案，" +
-					"并说明哪些没能确认。",
+				content:
+					"The tool allowance has been exhausted, so no more tools can be called in this round. " +
+					"Write the answer directly using the available material and state what could not be confirmed. Reply in the user's language; Chinese may be appropriate when it matches the user's language or apparent preference.",
 			})
 		}
 	}
@@ -3601,6 +3642,14 @@ function mentionsResponseFormat(body: string): boolean {
 		.test(body)
 }
 
+async function imageRateLimitStatus(res: Response): Promise<429 | undefined> {
+	if (res.status === 429) return 429
+	if (!res.ok) return undefined
+	const payload = await res.clone().json().catch(() => null)
+	if (!payload || typeof payload !== "object" || Array.isArray(payload)) return undefined
+	return retryableProviderErrorStatus(payload as Record<string, unknown>) === 429 ? 429 : undefined
+}
+
 /**
  * Generate one or more images and store them as assets.
  *
@@ -3636,6 +3685,7 @@ async function generateImageAsset(
 	 */
 	onAttempt: (images: number) => void = () => {},
 	count = 1,
+	attemptBudget: ImageAttemptBudget,
 ): Promise<ChatAsset[]> {
 	const path = "/api/chat/message"
 	const started = Date.now()
@@ -3678,12 +3728,13 @@ async function generateImageAsset(
 	// billable, but the budget still charges for it — the provider's billing is not
 	// something the gateway can observe, so the cap counts requests it issued
 	// rather than requests it believes were charged.
-	const attempt = (responseFormat: boolean) => {
-		// Charged for what was ASKED, not for what arrives. A provider that ignores
-		// `n` may still bill for it, and the gateway cannot see either side of that —
-		// so the cap counts the pictures it requested, which is the only number it
-		// knows to be true about its own outbound request.
-		onAttempt(wanted)
+	const attempt = (responseFormat: boolean, chargeRunBudget = true) => {
+		if (options.signal?.aborted) throw new DOMException("Aborted", "AbortError")
+		// Every real upstream request consumes the shared request budget before any
+		// bytes are sent. The run-level paid-image budget remains charged only for
+		// logical attempts, while shape and rate-limit retries share this hard cap.
+		attemptBudget.consumeAttempt()
+		if (chargeRunBudget) onAttempt(wanted)
 		return forwarder(
 			// `size` is deliberately omitted so each provider applies its own default.
 			// Sending a fixed dimension makes generation fail outright on any provider
@@ -3706,16 +3757,59 @@ async function generateImageAsset(
 	// receives it, so retrying such a refusal would resend byte-identical bytes
 	// to a paid endpoint with no possible change in outcome.
 	const sentResponseFormat = !INLINE_ONLY_IMAGE_MODEL.test(model)
-	let res = await attempt(sentResponseFormat)
-	if (sentResponseFormat && !res.ok && REQUEST_SHAPE_STATUSES.has(res.status)) {
+	let responseFormat = sentResponseFormat
+	let res = await attempt(responseFormat)
+	if (responseFormat && !res.ok && REQUEST_SHAPE_STATUSES.has(res.status)) {
 		const refusal = await res.clone().text().catch(() => "")
 		if (mentionsResponseFormat(refusal)) {
 			log.debug("retrying image generation without response_format", { model })
 			// The refused body is abandoned here, so release it rather than leaving
 			// it to a finaliser.
 			await res.body?.cancel().catch(() => {})
-			res = await attempt(false)
+			responseFormat = false
+			res = await attempt(responseFormat)
 		}
+	}
+
+	let rateLimitRetries = 0
+	while (await imageRateLimitStatus(res)) {
+		if (rateLimitRetries >= IMAGE_RATE_LIMIT_RETRY_LIMIT) break
+		try {
+			const delay = attemptBudget.requestedRetryDelay(
+				res.headers.get("retry-after"),
+				rateLimitRetries,
+			)
+			await res.body?.cancel().catch(() => {})
+			await attemptBudget.wait(delay, options.signal)
+			rateLimitRetries++
+			res = await attempt(responseFormat, false)
+		} catch (err) {
+			if (!(err instanceof ImageRetryAfterBudgetExceededError)) throw err
+			await res.body?.cancel().catch(() => {})
+			res = new Response(
+				JSON.stringify({
+					error: {
+						type: "rate_limit_error",
+						message: "image generation retry delay exceeds the safe retry budget",
+						retry_at: new Date(err.retryAt).toISOString(),
+					},
+				}),
+				{ status: 429, headers: { "content-type": "application/json" } },
+			)
+			break
+		}
+	}
+	if (await imageRateLimitStatus(res)) {
+		await res.body?.cancel().catch(() => {})
+		res = new Response(
+			JSON.stringify({
+				error: {
+					type: "rate_limit_error",
+					message: "image generation rate limit persisted after bounded retries",
+				},
+			}),
+			{ status: 429, headers: { "content-type": "application/json" } },
+		)
 	}
 	if (!res.ok) {
 		void recordInferenceGatewayFailure(model, {
@@ -3726,7 +3820,12 @@ async function generateImageAsset(
 			consoleLog: false,
 			skip: resultRecorded.value,
 		}).catch(() => {})
-		throw new Error(await chatFailureMessage(res))
+		const refusalPayload = await res.clone().json().catch(() => null)
+		const message = await chatFailureMessage(res)
+		if (!source && isDefinitiveImagePreExecutionRefusal(res.status, refusalPayload)) {
+			throw new ImageModelRejectionError(res.status, message)
+		}
+		throw new Error(message)
 	}
 	const data = await res.json().catch(() => null) as { data?: unknown[] } | null
 	const rows = Array.isArray(data?.data) ? data.data : []
@@ -4078,18 +4177,15 @@ export class ChatOrchestrator {
 	 * A discovery failure is treated as "no image model" rather than as a run
 	 * failure — the conversation still works, it just has no tool.
 	 */
-	async #resolveToolImageModel(chatModel: string): Promise<string | undefined> {
-		let available: string[]
+	async #resolveToolImageModels(chatModel: string): Promise<string[]> {
 		try {
-			available = await this.#imageModels(chatModel)
+			return await this.#imageModels(chatModel)
 		} catch (err) {
 			log.warn("image model discovery failed; chat runs will not offer the image tool", {
 				error: err instanceof Error ? err.message : String(err),
 			})
-			return undefined
+			return []
 		}
-		if (available.length === 0) return undefined
-		return available[0]
 	}
 
 	/** Pick an edit model separately so a free generation-only model stays first. */
@@ -4409,8 +4505,8 @@ export class ChatOrchestrator {
 				)
 			}
 			await emit({ type: "message", message: assistant })
-			const toolImageModel = await this.#resolveToolImageModel(model)
-			const toolImageEditModel = await this.#resolveToolImageEditModel(model, toolImageModel)
+			const toolImageModels = await this.#resolveToolImageModels(model)
+			const toolImageEditModel = await this.#resolveToolImageEditModel(model, toolImageModels[0])
 			const configuredTools = await this.#webTools()
 			if (
 				resumedWebSearch &&
@@ -4438,7 +4534,7 @@ export class ChatOrchestrator {
 				// Resolved per run, not per conversation: the catalog changes as
 				// channels are enabled and probed, so a conversation started
 				// without image capability gains the tool as soon as one appears.
-				imageModel: toolImageModel,
+				imageModels: toolImageModels,
 				imageEditModel: toolImageEditModel,
 				emit,
 				options,

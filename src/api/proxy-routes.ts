@@ -18,6 +18,7 @@ import {
 	PROXY_CONTROL_PLANE_TIMEOUT_MS,
 	PROXY_REQUEST_BODY_TIMEOUT_MS,
 } from "../config/constants.ts"
+import { gatewayErrorResponse } from "../proxy/errors.ts"
 import {
 	createForwardStatsHooks,
 	recordInferenceGatewayFailure,
@@ -317,6 +318,23 @@ export function createProxyApp(options: ProxyRoutesOptions = {}): Hono {
 			multipart,
 		})
 		if (!inbound) {
+			// `parseEndpoint` already accepted this path. A null parse here therefore
+			// means the mutating body was not a valid JSON object (the parser deliberately
+			// rejects that shape so it cannot be forwarded with an unknown model), not
+			// that the endpoint itself is unknown. Returning 404 made malformed client
+			// requests look like a routing/configuration problem and caused SDKs to skip
+			// their normal invalid-request handling.
+			if (
+				bodyBytes && bodyBytes.byteLength > 0 &&
+				req.method !== "GET" && req.method !== "HEAD" && req.method !== "DELETE" &&
+				!multipart
+			) {
+				return gatewayErrorResponse(
+					{ endpoint },
+					400,
+					"request body must be a valid JSON object",
+				)
+			}
 			return c.json(
 				{ error: { message: "unsupported endpoint", type: "invalid_request_error" } },
 				404,

@@ -12,9 +12,17 @@ export function extractModel(body: Uint8Array | string | null | undefined): stri
 	const text = typeof body === "string" ? body : new TextDecoder().decode(body)
 	if (text.trim() === "") return undefined
 	try {
-		const obj = JSON.parse(text) as { model?: unknown }
-		const model = normalizeModelId(obj.model)
-		if (model) return model
+		const parsed: unknown = JSON.parse(text)
+		// JSON primitives and arrays are valid JSON, but they are not request
+		// envelopes. Treat them as model-less instead of dereferencing `null` or
+		// pretending an array is a provider request object.
+		if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return undefined
+		// A successfully parsed request has exactly one authoritative model field:
+		// the top-level one. Falling through to the tolerant regex here allowed a
+		// nested metadata/tool object (or even a string value containing
+		// `\"model\": ...`) to choose the upstream when the real field was absent or
+		// invalid.
+		return normalizeModelId((parsed as { model?: unknown }).model)
 	} catch {
 		// not valid JSON — fall back to a tolerant scan below
 	}

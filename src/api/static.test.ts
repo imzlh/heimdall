@@ -1,5 +1,19 @@
-import { assertEquals, assertStringIncludes } from "@std/assert"
+import { assert, assertEquals, assertStringIncludes } from "@std/assert"
 import { createStaticApp } from "./static.ts"
+
+function contrastRatio(first: string, second: string): number {
+	const luminance = (hex: string) => {
+		const channels = hex.match(/[0-9a-f]{2}/gi)?.map((value) => parseInt(value, 16) / 255)
+		assert(channels?.length === 3, `expected a six-digit hex color, got ${hex}`)
+		const [red, green, blue] = channels.map((value) =>
+			value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4
+		)
+		return 0.2126 * red + 0.7152 * green + 0.0722 * blue
+	}
+	const lighter = Math.max(luminance(first), luminance(second))
+	const darker = Math.min(luminance(first), luminance(second))
+	return (lighter + 0.05) / (darker + 0.05)
+}
 
 Deno.test("static UI revalidates stable asset names and keeps browser hardening headers", async () => {
 	const response = await createStaticApp().request("http://localhost/ui/chat.js")
@@ -26,10 +40,55 @@ Deno.test("chat composer textarea stays borderless when focused", async () => {
 	const htmlResponse = await createStaticApp().request("http://localhost/ui/chat.html")
 	assertEquals(htmlResponse.status, 200)
 	const html = await htmlResponse.text()
-	assertStringIncludes(html, "/ui/chat.css?v=20260809-6")
-	assertStringIncludes(html, "/ui/refresh.css?v=20260809-4")
-	assertStringIncludes(html, "/ui/chat.js?v=20260809-3")
-	assertStringIncludes(html, "/ui/chat-boot.js?v=20260808-1")
+	assertStringIncludes(html, "/ui/chat.css?v=20260819-2")
+	assertStringIncludes(html, "/ui/refresh.css?v=20260819-1")
+	assertStringIncludes(html, "/ui/chat.js?v=20260819-3")
+	assertStringIncludes(html, "/ui/chat-boot.js?v=20260819-1")
+	assertEquals(html.includes('x-init="init()"'), false)
+
+	const orderedScripts = [
+		"https://cdn.jsdelivr.net/npm/marked@12/lib/marked.umd.min.js",
+		"/ui/utils.js?v=20260804-3",
+		"/ui/chat.js?v=20260819-3",
+		"https://cdn.jsdelivr.net/npm/alpinejs@3/dist/cdn.min.js",
+	]
+	let previous = -1
+	for (const src of orderedScripts) {
+		const at = html.indexOf(src)
+		assert(at > previous, `${src} must preserve the deferred dependency order`)
+		const tagStart = html.lastIndexOf("<script", at)
+		const tagEnd = html.indexOf(">", at)
+		assertStringIncludes(html.slice(tagStart, tagEnd + 1), "defer")
+		previous = at
+	}
+	for (const runtime of ["highlight.min.js", "lucide@0.468.0"]) {
+		const at = html.indexOf(runtime)
+		const tagStart = html.lastIndexOf("<script", at)
+		const tagEnd = html.indexOf(">", at)
+		const tag = html.slice(tagStart, tagEnd + 1)
+		assertStringIncludes(tag, "async")
+		assertEquals(tag.includes("defer"), false)
+	}
+	assertEquals(/<link\b[^>]*href="https:\/\/[^>]*highlight/i.test(html), false)
+	const chatCssResponse = await createStaticApp().request("http://localhost/ui/chat.css")
+	const chatCss = await chatCssResponse.text()
+	assertStringIncludes(chatCss, ".hljs-comment,")
+	assertStringIncludes(chatCss, "color: var(--chat-teal)")
+})
+
+Deno.test("light-theme error surfaces meet normal-text contrast", async () => {
+	const response = await createStaticApp().request("http://localhost/ui/variables.css")
+	assertEquals(response.status, 200)
+	const css = await response.text()
+	const lightTheme = css.match(/\[data-theme="light"\]\s*\{([^}]*)\}/)?.[1] ?? ""
+	const background = lightTheme.match(/--error-bg:\s*(#[0-9a-f]{6})/i)?.[1]
+	const foreground = lightTheme.match(/--error-text:\s*(#[0-9a-f]{6})/i)?.[1]
+	assert(background, "light theme must define an opaque error background")
+	assert(foreground, "light theme must define an error foreground")
+	assert(
+		contrastRatio(foreground, background) >= 4.5,
+		"light-theme error text must meet WCAG AA normal-text contrast",
+	)
 })
 
 Deno.test("admin channel layout keeps long fields full-width and mobile controls in flow", async () => {
@@ -45,7 +104,8 @@ Deno.test("admin channel layout keeps long fields full-width and mobile controls
 	])
 	assertStringIncludes(html, "/ui/style.css?v=20260805-25")
 	assertStringIncludes(html, "/ui/refresh.css?v=20260804-8")
-	assertStringIncludes(html, "/ui/app.js?v=20260808-1")
+	assertStringIncludes(html, "/ui/app.js?v=20260819-2")
+	assertEquals(html.includes('x-init="init()"'), false)
 	assertEquals(html.match(/channel-connection-field/g)?.length, 3)
 	assertStringIncludes(style, ".channel-manual-panel > .channel-connection-field,")
 	assertStringIncludes(style, ".settings-switch {")
@@ -53,6 +113,53 @@ Deno.test("admin channel layout keeps long fields full-width and mobile controls
 	assertStringIncludes(components, "justify-self: end")
 	assertStringIncludes(components, "margin-top: 0")
 	assertEquals(components.includes("margin-top: -30px"), false)
+})
+
+Deno.test("admin UI exposes a recoverable shell when its runtime does not start", async () => {
+	const [htmlResponse, bootResponse, appResponse, styleResponse] = await Promise.all([
+		createStaticApp().request("http://localhost/ui/index.html"),
+		createStaticApp().request("http://localhost/ui/admin-boot.js"),
+		createStaticApp().request("http://localhost/ui/app.js"),
+		createStaticApp().request("http://localhost/ui/style.css"),
+	])
+	assertEquals(htmlResponse.status, 200)
+	assertEquals(bootResponse.status, 200)
+	assertEquals(appResponse.status, 200)
+	assertEquals(styleResponse.status, 200)
+
+	const [html, boot, app, style] = await Promise.all([
+		htmlResponse.text(),
+		bootResponse.text(),
+		appResponse.text(),
+		styleResponse.text(),
+	])
+	assertStringIncludes(html, "/ui/admin-boot.js?v=20260819-1")
+	assertEquals(html.indexOf("/ui/admin-boot.js") < html.indexOf("https://"), true)
+	const chartAt = html.indexOf("https://cdn.jsdelivr.net/npm/chart.js")
+	const alpineAt = html.indexOf("https://cdn.jsdelivr.net/npm/alpinejs")
+	assertEquals(chartAt >= 0, true)
+	assertEquals(chartAt < alpineAt, true)
+	for (const runtime of ["lucide@0.468.0", "chart.js@4.4.3"]) {
+		const at = html.indexOf(runtime)
+		const tag = html.slice(html.lastIndexOf("<script", at), html.indexOf(">", at) + 1)
+		assertStringIncludes(tag, "async")
+	}
+	const alpineTag = html.slice(
+		html.lastIndexOf("<script", alpineAt),
+		html.indexOf(">", alpineAt) + 1,
+	)
+	assertStringIncludes(alpineTag, "defer")
+	assertStringIncludes(html, 'class="admin-runtime-gate"')
+	assertStringIncludes(html, 'class="admin-runtime-failure"')
+	assertStringIncludes(html, "<noscript>")
+	assertStringIncludes(html, "管理面板未能启动")
+	assertStringIncludes(boot, "8000")
+	assertStringIncludes(boot, '"pagehide"')
+	assertStringIncludes(boot, "clearTimeout(timeout)")
+	assertStringIncludes(app, 'dataset.adminRuntime = "ready"')
+	assertStringIncludes(app, "bindOptionalRuntimes()")
+	assertStringIncludes(style, 'html:not([data-admin-runtime="ready"])')
+	assertStringIncludes(style, ".admin-runtime-failed .admin-runtime-failure")
 })
 
 Deno.test("model call ranking uses request counts and renders visible fills", async () => {
@@ -165,7 +272,7 @@ Deno.test("chat UI renders a compact durable ask-user interaction", async () => 
 	assertStringIncludes(refresh, "width: 28px")
 	assertStringIncludes(refresh, "width: 34px")
 	assertStringIncludes(html, 'class="sidebar-scrim"')
-	assertStringIncludes(html, "modelsFailed ? '模型加载失败'")
+	assertStringIncludes(js, 'if (this.modelsFailed) return "模型加载失败"')
 	assertStringIncludes(js, "async reloadModels()")
 	assertStringIncludes(js, "closeMobileSidebar")
 	assertStringIncludes(html, 'class="runtime-fallback"')
@@ -327,7 +434,9 @@ Deno.test("chat UI renders a compact durable ask-user interaction", async () => 
 	assertStringIncludes(css, ".settings-status.is-error")
 	assertStringIncludes(css, ".conversation-settings")
 	assertStringIncludes(css, ".reasoning-options")
-	assertStringIncludes(html, 'class="settings-select"')
+	assertEquals(html.includes('class="topbar-model-select"'), false)
+	assertStringIncludes(html, 'class="custom-combobox-trigger"')
+	assertStringIncludes(html, 'role="combobox"')
 	assertStringIncludes(html, 'x-model="conversationTitle"')
 	assertEquals(html.includes('class="model-select"'), false)
 	const assetsRule = cssNoComments.match(/\.composer-assets-popover \{([^}]*)\}/)?.[1] ?? ""

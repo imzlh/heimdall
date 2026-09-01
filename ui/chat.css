@@ -1,4 +1,5 @@
 @import url("variables.css");
+@import url("components.css");
 
 /* ── Base ──────────────────────────────────────────────────────────────────── */
 
@@ -77,6 +78,14 @@ body {
 		transparent 28%
 	),
 		var(--bg);
+}
+
+/* Keep Alpine directives and the chat surface out of view until the deferred
+   runtime has taken ownership. The loading overlay remains visible as a
+   useful state while CDN scripts are still loading; chat-boot swaps it for
+   the recovery panel when the runtime never starts. */
+html:not([data-chat-runtime="ready"]) body[x-data="chat()"] > :not(.loading-overlay, .runtime-fallback, noscript) {
+	visibility: hidden;
 }
 
 /* ── Loading Overlay ───────────────────────────────────────────────────────── */
@@ -203,8 +212,10 @@ body {
 /* ── Sidebar ───────────────────────────────────────────────────────────────── */
 
 .sidebar {
+	box-sizing: border-box;
 	width: 256px;
 	min-width: 256px;
+	max-width: 100vw;
 	height: 100vh;
 	background: var(--sidebar-bg);
 	border-right: none;
@@ -213,7 +224,8 @@ body {
 	transition:
 		width 0.22s cubic-bezier(0.4, 0, 0.2, 1),
 		min-width 0.22s cubic-bezier(0.4, 0, 0.2, 1);
-	overflow: hidden;
+	overflow-x: hidden;
+	overflow-y: clip;
 	backdrop-filter: blur(20px);
 	-webkit-backdrop-filter: blur(20px);
 	z-index: 80;
@@ -235,10 +247,15 @@ body[x-data="chat()"] .sidebar.collapsed {
 }
 
 .sidebar-header {
+	box-sizing: border-box;
+	width: 100%;
+	min-width: 0;
+	max-width: 100%;
 	padding: 20px 16px 12px;
 	display: flex;
 	gap: 8px;
 	border-bottom: none;
+	overflow-x: hidden;
 }
 
 .sidebar-new {
@@ -286,11 +303,30 @@ body[x-data="chat()"] .sidebar.collapsed {
 }
 
 .conv-list {
-	flex: 1;
+	box-sizing: border-box;
+	width: 100%;
+	min-width: 0;
+	max-width: 100%;
+	flex: 1 1 auto;
 	min-height: 0;
+	overflow-x: hidden;
 	overflow-y: auto;
 	overscroll-behavior: contain;
 	padding: 14px 10px;
+}
+
+.conv-group,
+.conv-group-items,
+.conv-item {
+	box-sizing: border-box;
+	width: 100%;
+	min-width: 0;
+	max-width: 100%;
+}
+
+.conv-title {
+	min-width: 0;
+	max-width: 100%;
 }
 
 .conv-item {
@@ -2718,6 +2754,58 @@ body[x-data="chat()"] .sidebar.collapsed {
 	tab-size: 4;
 }
 
+/* Keep syntax colors local so a blocked highlight-theme CDN stylesheet cannot
+   hold the first paint, including the startup recovery screen. */
+.hljs {
+	color: var(--text);
+}
+
+.hljs-comment,
+.hljs-quote {
+	color: var(--text-secondary);
+}
+
+.hljs-keyword,
+.hljs-selector-tag,
+.hljs-literal,
+.hljs-section,
+.hljs-link {
+	color: var(--accent);
+}
+
+.hljs-string,
+.hljs-title,
+.hljs-name,
+.hljs-type,
+.hljs-attribute,
+.hljs-symbol,
+.hljs-bullet,
+.hljs-addition {
+	color: var(--chat-teal);
+}
+
+.hljs-number,
+.hljs-meta,
+.hljs-built_in,
+.hljs-builtin-name,
+.hljs-params,
+.hljs-template-variable,
+.hljs-variable {
+	color: var(--chat-gold);
+}
+
+.hljs-deletion {
+	color: var(--error-text);
+}
+
+.hljs-emphasis {
+	font-style: italic;
+}
+
+.hljs-strong {
+	font-weight: 700;
+}
+
 .inline-code {
 	font-family: "SF Mono", "Cascadia Code", "Fira Code", Consolas, monospace;
 	font-size: 13px;
@@ -3701,8 +3789,6 @@ html {
 		font-size: 26px;
 	}
 
-	/* 已删除此处的 .empty-shortcuts 排版：refresh.css 已将其 display:none */
-
 	.error-banner {
 		max-width: calc(100vw - 32px);
 		margin: 0;
@@ -3822,18 +3908,6 @@ html {
    [tabindex] 元素。这里用元素/类选择器重申一遍，确保焦点环一定可见。
    全文件已不再出现 outline: none。 */
 
-button:focus-visible,
-a:focus-visible,
-input:focus-visible,
-select:focus-visible,
-textarea:focus-visible,
-[tabindex]:focus-visible {
-	outline: 2px solid var(--accent);
-	outline-offset: 2px;
-	/* 深色底上单靠蓝环对比可能不足，叠一层描边保证任何背景都看得见 */
-	box-shadow: 0 0 0 4px rgba(59, 130, 246, 0.22);
-}
-
 /* 位于 overflow: hidden 容器内的按钮：外扩焦点环会被裁掉，改用内描边 */
 .conv-item .conv-title:focus-visible,
 .conv-item .conv-del:focus-visible,
@@ -3947,46 +4021,6 @@ textarea:focus-visible,
 	50% {
 		opacity: 1;
 	}
-}
-
-/* ── 禁用态：:disabled 与 [aria-disabled="true"] 一致化 ────────────────────────
-   HTML 里两种写法都在用（发送/附件用 :disabled，消息操作与重试上传用
-   aria-disabled）。aria-disabled 的元素仍可聚焦、仍会触发 click，视觉上
-   必须和真禁用一样明确，否则用户不知道为什么点了没反应。 */
-.msg-actions button[aria-disabled="true"],
-.asset-chip button[aria-disabled="true"],
-.asset-chip[aria-disabled="true"],
-.attach-btn[aria-disabled="true"],
-.send-btn[aria-disabled="true"],
-.editor-primary[aria-disabled="true"],
-button:disabled {
-	opacity: 0.45;
-	cursor: not-allowed;
-	box-shadow: none;
-}
-
-/* 禁用态不应再有 hover 变化，否则看起来"还能点"。
-   （不含 .asset-chip button：它的基础规则 .asset-chip button 与本选择器
-   同特异度但位置更靠后，写在这里也争不过，靠上面的 opacity 表达禁用即可。） */
-.msg-actions button[aria-disabled="true"]:hover,
-.attach-btn[aria-disabled="true"]:hover,
-.attach-btn:disabled:hover {
-	background: transparent;
-	color: var(--text-muted);
-	transform: none;
-}
-
-.attach-btn:disabled,
-.attach-btn[aria-disabled="true"] {
-	/* refresh.css 把 .attach-btn 背景改成 transparent 且没写禁用态，这里补上 */
-	opacity: 0.45;
-	cursor: not-allowed;
-}
-
-/* 已禁用的按钮仍要能被看见焦点（aria-disabled 元素可聚焦） */
-.msg-actions button[aria-disabled="true"]:focus-visible,
-.asset-chip button[aria-disabled="true"]:focus-visible {
-	opacity: 0.75;
 }
 
 /* ── 可读性微调 ──────────────────────────────────────────────────────────────── */
@@ -4136,3 +4170,545 @@ button:disabled {
    place an answer is ever typed. Earlier revisions hid every child here and
    swapped in a dedicated submit bar, which is what made the feature read as a
    modal with its own second input rather than as a tool. */
+
+/* ── Chat workflow controls ──────────────────────────────────────────────── */
+
+.sr-only {
+	position: absolute;
+	width: 1px;
+	height: 1px;
+	padding: 0;
+	overflow: hidden;
+	clip: rect(0, 0, 0, 0);
+	white-space: nowrap;
+	border: 0;
+}
+
+.conv-search-box {
+	position: relative;
+	display: flex;
+	height: 38px;
+	margin: 2px 10px 4px;
+	align-items: center;
+	gap: 8px;
+	padding: 0 8px 0 12px;
+	border: 1px solid transparent;
+	border-radius: 10px;
+	background: color-mix(in srgb, var(--surface-2) 72%, transparent);
+	color: var(--text-muted);
+	transition: border-color 160ms ease, background 160ms ease, box-shadow 160ms ease;
+}
+
+.conv-search-box:focus-within {
+	border-color: color-mix(in srgb, var(--accent) 48%, var(--border));
+	background: var(--surface);
+	box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 12%, transparent);
+}
+
+.conv-search-box > .lucide {
+	width: 15px;
+	height: 15px;
+	flex: 0 0 15px;
+}
+
+.conv-search-box input {
+	width: 100%;
+	min-width: 0;
+	border: 0;
+	outline: 0;
+	background: transparent;
+	color: var(--text);
+	font-size: 12.5px;
+}
+
+.conv-search-box input::-webkit-search-cancel-button {
+	display: none;
+}
+
+.conv-search-box input::placeholder {
+	color: var(--text-muted);
+}
+
+.conv-search-box button {
+	display: grid;
+	width: 26px;
+	height: 26px;
+	padding: 0;
+	place-items: center;
+	flex: 0 0 26px;
+	border: 0;
+	border-radius: 7px;
+	background: transparent;
+	color: var(--text-muted);
+	cursor: pointer;
+}
+
+.conv-search-box button:hover {
+	background: var(--surface-hover);
+	color: var(--text);
+}
+
+.conv-group + .conv-group {
+	margin-top: 8px;
+}
+
+.conv-group-title {
+	position: sticky;
+	top: -14px;
+	z-index: 2;
+	padding: 10px 12px 6px;
+	background: var(--sidebar-bg);
+	color: var(--text-muted);
+	font-size: 10.5px;
+	font-weight: 700;
+	line-height: 1.4;
+}
+
+.conv-group-items {
+	display: grid;
+}
+
+.conv-search-empty {
+	padding: 28px 14px;
+	color: var(--text-muted);
+	font-size: 12.5px;
+	text-align: center;
+}
+
+.topbar-context {
+	display: flex;
+	min-width: 0;
+	align-items: center;
+	gap: 12px;
+	flex: 1 1 auto;
+}
+
+.topbar-model-control {
+	width: min(280px, 34vw);
+	min-width: 132px;
+	height: 36px;
+	color: var(--text-muted);
+}
+
+.topbar-model-control .custom-combobox-trigger {
+	padding-inline: 12px;
+	font-size: 12.5px;
+	font-weight: 600;
+}
+
+.topbar-model-control .custom-combobox-listbox {
+	font-size: 12.5px;
+}
+
+.streaming-metrics-badge {
+	display: flex;
+	height: 36px;
+	align-items: center;
+	gap: 9px;
+	padding: 0 11px;
+	border: 1px solid color-mix(in srgb, var(--chat-teal) 28%, var(--border));
+	border-radius: 8px;
+	background: color-mix(in srgb, var(--chat-teal) 7%, var(--chat-raised));
+	color: var(--text-secondary);
+	font-family: "SF Mono", "Cascadia Code", Consolas, monospace;
+	font-size: 10.5px;
+	font-variant-numeric: tabular-nums;
+	white-space: nowrap;
+}
+
+.streaming-metrics-badge > span:not(.streaming-metrics-dot) + span {
+	padding-left: 9px;
+	border-left: 1px solid color-mix(in srgb, var(--border) 72%, transparent);
+}
+
+.streaming-metrics-badge strong {
+	color: var(--text);
+	font-weight: 700;
+}
+
+.streaming-metrics-dot {
+	width: 7px;
+	height: 7px;
+	flex: 0 0 7px;
+	border-radius: 50%;
+	background: var(--chat-teal);
+	box-shadow: 0 0 0 4px color-mix(in srgb, var(--chat-teal) 14%, transparent);
+	animation: streamingMetricPulse 1.4s ease-in-out infinite;
+}
+
+.streaming-metrics-badge.is-settled {
+	border-color: var(--border);
+	background: var(--chat-raised);
+}
+
+.streaming-metrics-badge.is-settled .streaming-metrics-dot {
+	background: var(--text-muted);
+	box-shadow: none;
+	animation: none;
+}
+
+@keyframes streamingMetricPulse {
+	50% {
+		opacity: 0.55;
+		transform: scale(0.82);
+	}
+}
+
+.drag-overlay {
+	position: absolute;
+	inset: 0;
+	z-index: 75;
+	display: grid;
+	padding: 22px;
+	place-items: center;
+	background: color-mix(in srgb, var(--chat-canvas) 82%, transparent);
+	backdrop-filter: blur(8px);
+	-webkit-backdrop-filter: blur(8px);
+	pointer-events: none;
+}
+
+.drag-overlay::before {
+	content: "";
+	position: absolute;
+	inset: 22px;
+	border: 1.5px dashed color-mix(in srgb, var(--accent) 64%, var(--border));
+	border-radius: 18px;
+}
+
+.drag-overlay-content {
+	position: relative;
+	display: grid;
+	justify-items: center;
+	gap: 7px;
+	color: var(--text-secondary);
+	text-align: center;
+}
+
+.drag-overlay-content .lucide {
+	width: 32px;
+	height: 32px;
+	margin-bottom: 5px;
+	color: var(--accent);
+}
+
+.drag-overlay-content strong {
+	color: var(--text);
+	font-size: 16px;
+	font-weight: 700;
+}
+
+.drag-overlay-content span {
+	font-size: 12px;
+}
+
+.slash-command-menu {
+	position: absolute;
+	right: 0;
+	bottom: calc(100% + 10px);
+	left: 0;
+	z-index: 36;
+	display: grid;
+	max-height: min(54dvh, 390px);
+	padding: 6px;
+	overflow-y: auto;
+	border: 1px solid color-mix(in srgb, var(--border) 78%, transparent);
+	border-radius: 14px;
+	background: var(--chat-raised);
+	box-shadow: 0 18px 54px rgba(0, 0, 0, 0.28);
+}
+
+.slash-command-head {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	padding: 7px 10px 6px;
+	color: var(--text-muted);
+	font-size: 10.5px;
+	font-weight: 700;
+}
+
+.slash-command-head kbd {
+	min-width: 22px;
+	padding: 1px 6px;
+	border: 1px solid var(--border);
+	border-radius: 5px;
+	background: var(--surface-2);
+	font-family: "SF Mono", "Cascadia Code", monospace;
+	font-size: 10px;
+	text-align: center;
+}
+
+.slash-command-item {
+	display: grid;
+	grid-template-columns: 94px minmax(0, 1fr);
+	gap: 10px;
+	width: 100%;
+	min-height: 50px;
+	padding: 8px 10px;
+	align-items: center;
+	border: 0;
+	border-radius: 9px;
+	background: transparent;
+	color: var(--text-secondary);
+	text-align: left;
+	cursor: pointer;
+	transition: background 140ms ease, color 140ms ease;
+}
+
+.slash-command-item:hover,
+.slash-command-item.active {
+	background: var(--surface-hover);
+	color: var(--text);
+}
+
+.slash-command-item code {
+	color: var(--accent);
+	font-family: "SF Mono", "Cascadia Code", monospace;
+	font-size: 11.5px;
+	font-weight: 700;
+}
+
+.slash-command-item > span {
+	display: grid;
+	min-width: 0;
+	gap: 1px;
+}
+
+.slash-command-item strong,
+.slash-command-item small {
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.slash-command-item strong {
+	font-size: 12.5px;
+	font-weight: 650;
+}
+
+.slash-command-item small {
+	color: var(--text-muted);
+	font-size: 11px;
+}
+
+.slash-command-empty {
+	padding: 24px 12px;
+	color: var(--text-muted);
+	font-size: 12px;
+	text-align: center;
+}
+
+.composer-meta {
+	position: absolute;
+	right: 12px;
+	bottom: calc(100% + 5px);
+	color: var(--text-muted);
+	font-family: "SF Mono", "Cascadia Code", monospace;
+	font-size: 10px;
+	font-variant-numeric: tabular-nums;
+	pointer-events: none;
+}
+
+.code-block.foldable pre {
+	max-height: 31rem;
+	overflow-y: hidden;
+	mask-image: linear-gradient(to bottom, #000 0, #000 88%, transparent 100%);
+}
+
+.code-block.foldable.is-expanded pre {
+	max-height: none;
+	overflow-y: auto;
+	mask-image: none;
+}
+
+.code-fold-toggle {
+	display: flex;
+	width: 100%;
+	height: 38px;
+	align-items: center;
+	justify-content: center;
+	gap: 8px;
+	border: 0;
+	border-top: 1px solid color-mix(in srgb, var(--border) 74%, transparent);
+	background: var(--code-bg);
+	color: var(--text-secondary);
+	font-size: 11.5px;
+	font-weight: 650;
+	cursor: pointer;
+	transition: background 150ms ease, color 150ms ease;
+}
+
+.code-fold-toggle:hover {
+	background: color-mix(in srgb, var(--surface-hover) 72%, var(--code-bg));
+	color: var(--text);
+}
+
+.code-fold-chevron {
+	width: 7px;
+	height: 7px;
+	border-right: 1.5px solid currentColor;
+	border-bottom: 1.5px solid currentColor;
+	transform: translateY(-2px) rotate(45deg);
+	transition: transform 180ms ease;
+}
+
+.code-block.is-expanded .code-fold-chevron {
+	transform: translateY(2px) rotate(225deg);
+}
+
+.code-copy.copied {
+	animation: codeCopyConfirm 260ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@keyframes codeCopyConfirm {
+	50% {
+		transform: scale(1.12);
+	}
+}
+
+.scroll-controls {
+	position: absolute;
+	right: max(18px, calc((100% - 900px) / 2));
+	bottom: 104px;
+	z-index: 45;
+	display: grid;
+	gap: 7px;
+}
+
+.scroll-control,
+.scroll-control.jump-latest {
+	position: relative;
+	inset: auto;
+	display: grid;
+	width: 40px;
+	height: 40px;
+	padding: 0;
+	place-items: center;
+	border: 1px solid color-mix(in srgb, var(--border) 82%, transparent);
+	border-radius: 12px;
+	background: color-mix(in srgb, var(--chat-raised) 88%, transparent);
+	color: var(--text-secondary);
+	box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18);
+	backdrop-filter: blur(12px);
+	-webkit-backdrop-filter: blur(12px);
+	cursor: pointer;
+	transition: background 160ms ease, border-color 160ms ease, color 160ms ease,
+		transform 160ms ease;
+}
+
+.scroll-control:hover {
+	border-color: color-mix(in srgb, var(--accent) 34%, var(--border));
+	background: var(--chat-raised);
+	color: var(--text);
+	transform: translateY(-1px);
+}
+
+.scroll-control:active {
+	transform: translateY(1px) scale(0.97);
+}
+
+.scroll-control .lucide {
+	width: 17px;
+	height: 17px;
+}
+
+.scroll-unread {
+	position: absolute;
+	top: 5px;
+	right: 5px;
+	width: 7px;
+	height: 7px;
+	border: 2px solid var(--chat-raised);
+	border-radius: 50%;
+	background: var(--accent);
+	animation: scrollUnreadPulse 1.2s ease-in-out infinite;
+}
+
+@keyframes scrollUnreadPulse {
+	50% {
+		opacity: 0.45;
+		transform: scale(0.82);
+	}
+}
+
+@media (max-width: 760px) {
+	.topbar-context {
+		flex: 1 1 auto;
+	}
+
+	.topbar-model-control {
+		width: auto;
+		min-width: 100px;
+		flex: 1 1 150px;
+	}
+
+	.streaming-metrics-badge {
+		gap: 7px;
+		padding-inline: 9px;
+	}
+
+	.streaming-metrics-badge > span:not(.streaming-metrics-dot) + span {
+		padding-left: 7px;
+	}
+
+	.streaming-metrics-badge > span:nth-of-type(4) {
+		display: none;
+	}
+
+	.scroll-controls {
+		right: 12px;
+		bottom: 84px;
+	}
+}
+
+@media (max-width: 520px) {
+	.top-bar {
+		gap: 7px;
+	}
+
+	.topbar-context {
+		gap: 8px;
+	}
+
+	.topbar-model-control {
+		min-width: 0;
+	}
+
+	.topbar-model-control > .lucide {
+		display: none;
+	}
+
+	.topbar-model-select {
+		padding-left: 9px;
+		font-size: 11.5px;
+	}
+
+	.streaming-metrics-badge {
+		flex: 0 0 auto;
+	}
+
+	.streaming-metrics-badge > span:nth-of-type(3),
+	.streaming-metrics-badge > span:nth-of-type(4) {
+		display: none;
+	}
+
+	.slash-command-item {
+		grid-template-columns: 82px minmax(0, 1fr);
+	}
+
+	.drag-overlay {
+		padding: 12px;
+	}
+
+	.drag-overlay::before {
+		inset: 12px;
+	}
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.streaming-metrics-dot,
+	.scroll-unread,
+	.code-copy.copied {
+		animation: none;
+	}
+}

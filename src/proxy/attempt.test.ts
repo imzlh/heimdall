@@ -63,7 +63,7 @@ Deno.test("isRetryableUpstreamStatus covers proxy overload variants", () => {
 Deno.test("isMissingEndpointStatus only covers statuses that precede inference", () => {
 	// The endpoint/verb does not exist: the request never reached a model, so
 	// another channel cannot produce a second billable generation.
-	for (const status of [404, 405]) {
+	for (const status of [404, 405, 421]) {
 		assertEquals(isMissingEndpointStatus(status), true, `status ${status}`)
 	}
 	// A real request error (400/422), a credential problem (401/403), quota
@@ -96,6 +96,41 @@ Deno.test("runAttempt marks only missing-endpoint 4xx as failover-safe", async (
 				await result.response.body?.cancel()
 			}
 		}
+	} finally {
+		globalThis.fetch = originalFetch
+	}
+})
+
+Deno.test("runAttempt switches on upstream account and proxy-auth rejections", async () => {
+	const { inbound, route } = standardAttempt()
+	const originalFetch = globalThis.fetch
+	try {
+		for (const status of [402, 407]) {
+			globalThis.fetch = (() =>
+				Promise.resolve(
+					new Response(JSON.stringify({ error: { message: "upstream account rejected" } }), {
+						status,
+						headers: { "content-type": "application/json" },
+					}),
+				)) as typeof fetch
+			const result = await runAttempt(inbound, route)
+			assertEquals(result.kind, "switch", `status ${status}`)
+			if (result.kind === "switch") assertEquals(result.failure.status, status)
+		}
+	} finally {
+		globalThis.fetch = originalFetch
+	}
+})
+
+Deno.test("runAttempt switches channels on a misdirected upstream response", async () => {
+	const { inbound, route } = standardAttempt()
+	const originalFetch = globalThis.fetch
+	globalThis.fetch =
+		(() => Promise.resolve(new Response("wrong origin", { status: 421 }))) as typeof fetch
+	try {
+		const result = await runAttempt(inbound, route)
+		assertEquals(result.kind, "switch")
+		if (result.kind === "switch") assertEquals(result.failure.status, 421)
 	} finally {
 		globalThis.fetch = originalFetch
 	}
@@ -408,6 +443,40 @@ Deno.test("Responses-only routing uploads images and forwards only file ids", as
 			{ method: "POST", url: "https://standard.example/v1/responses" },
 			{ method: "DELETE", url: "https://standard.example/v1/files/file_img_1" },
 		])
+	} finally {
+		globalThis.fetch = originalFetch
+	}
+})
+
+Deno.test("Responses file-upload response failures remain failover-safe upstream errors", async () => {
+	const { inbound, route } = standardAttempt()
+	route.requiresConversion = true
+	route.target = "openai.responses"
+	inbound.bodyBytes = new TextEncoder().encode(JSON.stringify({
+		model: "m",
+		messages: [{
+			role: "user",
+			content: [{ type: "image_url", image_url: { url: "data:image/png;base64,AAAA" } }],
+		}],
+	}))
+	const originalFetch = globalThis.fetch
+	globalThis.fetch = (() =>
+		Promise.resolve(
+			new Response("{}", {
+				status: 200,
+				headers: { "content-type": "application/json", "content-length": "65537" },
+			}),
+		)) as typeof fetch
+	try {
+		const result = await runAttempt(inbound, route)
+		assertEquals(result.kind, "switch")
+		if (result.kind === "switch") {
+			assertEquals(result.failure.status, undefined)
+			assertEquals(
+				result.failure.error?.includes("upstream file upload response could not be read"),
+				true,
+			)
+		}
 	} finally {
 		globalThis.fetch = originalFetch
 	}

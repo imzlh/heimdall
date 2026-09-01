@@ -62,6 +62,7 @@ Deno.test({
 			assertEquals(caps.openai?.reachable, false)
 			assertEquals(caps.pluginHealth?.healthy, false)
 			assertEquals(caps.openai?.error, "health endpoint returned HTTP 503")
+			assertEquals(caps.openai?.errorCode, "plugin_unhealthy")
 		} finally {
 			globalThis.fetch = originalFetch
 		}

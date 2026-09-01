@@ -16,6 +16,7 @@ import { BodyTooLargeError, readResponseBody } from "../util/http.ts"
 import {
 	expectedArrayField,
 	gatewayErrorResponse,
+	hasValidResultItemShape,
 	isJsonObject,
 	isNegativeProviderWrapper,
 	loggableUpstreamCode,
@@ -23,6 +24,7 @@ import {
 	MAX_LOGGED_UPSTREAM_CHARS,
 	providerEnvelopeResponse,
 	providerMessageFromPayload,
+	retryableProviderErrorStatus,
 	safeJson,
 	safeProviderMessage,
 	sseHeaders,
@@ -233,18 +235,33 @@ export async function buildSuccess(
 			route.channel.apiKey,
 			"upstream reported an error",
 		)
-		// The provider has already returned a complete HTTP 200 body. Do not replay
-		// a potentially non-idempotent generation, but also never count an explicit
-		// OpenAI/Anthropic error envelope as a successful inference.
+		// The provider has already returned a complete HTTP 200 body. Unknown errors
+		// are ambiguous and must not replay a potentially billable generation. A
+		// machine-readable admission rejection (rate limit/overload) is the narrow
+		// exception: it proves no generation ran and can try a healthy sibling just
+		// like the same payload paired with a real HTTP 429/503 status.
+		const providerAdmissionStatus = isJsonObject(data)
+			? retryableProviderErrorStatus(data)
+			: undefined
+		const retryableAdmissionRejection = inbound.endpoint !== "openai.images" &&
+			providerAdmissionStatus !== undefined &&
+			extractUsageFromPayload(data) === undefined
 		await bestEffortHealthUpdate(
 			() =>
 				recordFailure(
 					route.channel,
-					{ error: message, rateLimit: outcome.rateLimit },
+					{ status: providerAdmissionStatus, error: message, rateLimit: outcome.rateLimit },
 					{ protocol: route.upstreamProtocol },
 				),
 			{ channel: route.channel.id, transition: "failure", reason: "error_envelope" },
 		)
+		if (retryableAdmissionRejection) {
+			return {
+				response: providerEnvelopeResponse(inbound, 502, message),
+				route,
+				base: { ...base, status: 502, terminal: "upstream_error" },
+			}
+		}
 		await notifyResult(hooks, {
 			...base,
 			status: 502,
@@ -292,7 +309,15 @@ export async function buildSuccess(
 		return gatewayErrorResponse(inbound, 502, "upstream returned an invalid JSON response")
 	}
 	const requiredArray = expectedArrayField(outcome.target)
-	if (requiredArray !== undefined && !Array.isArray(data[requiredArray])) {
+	const resultArray = requiredArray === undefined ? undefined : data[requiredArray]
+	const invalidResultItems = Array.isArray(resultArray) && resultArray.length > 0 &&
+		!resultArray.every((item) =>
+			isJsonObject(item) && hasValidResultItemShape(outcome.target, item)
+		)
+	const invalidResultArray = requiredArray !== undefined &&
+		(!Array.isArray(resultArray) || resultArray.length === 0 ||
+			invalidResultItems)
+	if (invalidResultArray) {
 		// Log what the upstream actually said. An upstream that answers HTTP 200
 		// with a status envelope instead of a completion usually explains itself in
 		// that body — one returned `{"code":0,"msg":"该接口未接入…"}` — and without it
@@ -311,7 +336,16 @@ export async function buildSuccess(
 		// entry is what an operator reads in the admin plane, and a generic
 		// "missing choices array" gives them nothing to act on when the real
 		// explanation ("this endpoint has been retired") was in the body.
-		const shapeError = shapeReason
+		const emptyResult = Array.isArray(resultArray) && resultArray.length === 0
+		const shapeError = emptyResult
+			? `upstream response returned an empty ${requiredArray} array${
+				shapeReason ? `: ${shapeReason}` : ""
+			}`
+			: invalidResultItems
+			? `upstream response returned invalid ${requiredArray} items${
+				shapeReason ? `: ${shapeReason}` : ""
+			}`
+			: shapeReason
 			? `upstream response is missing a valid ${requiredArray} array: ${shapeReason}`
 			: `upstream response is missing a valid ${requiredArray} array`
 		await bestEffortHealthUpdate(

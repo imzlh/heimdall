@@ -131,6 +131,16 @@ export const ROUTE_SELECTION_TIMEOUT_MS = 1_000
 export const PROXY_CONTROL_PLANE_TIMEOUT_MS = 1_000
 /** Total time allowed to receive a buffered public request body. */
 export const PROXY_REQUEST_BODY_TIMEOUT_MS = 120_000
+/** Total time allowed to receive a buffered Web Chat HTTP request body. */
+export const CHAT_REQUEST_BODY_TIMEOUT_MS = 120_000
+/** Maximum retries owned by one image tool execution after an explicit rate-limit rejection. */
+export const IMAGE_RATE_LIMIT_MAX_RETRIES = 3
+/** Initial exponential-backoff delay when an image rate limit names no Retry-After. */
+export const IMAGE_RATE_LIMIT_BASE_DELAY_MS = 500
+/** Ceiling for one image rate-limit retry delay, including a provider Retry-After. */
+export const IMAGE_RATE_LIMIT_MAX_DELAY_MS = 5_000
+/** Total time one image tool execution may spend waiting to retry rate limits. */
+export const IMAGE_RATE_LIMIT_MAX_TOTAL_WAIT_MS = 10_000
 /** Timeout for downloading generated image URLs before persisting them. */
 export const GENERATED_IMAGE_DOWNLOAD_TIMEOUT_MS = 30_000
 /** Maximum size for a single uploaded or generated chat asset. */

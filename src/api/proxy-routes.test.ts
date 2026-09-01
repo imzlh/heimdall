@@ -472,6 +472,69 @@ Deno.test({
 })
 
 Deno.test({
+	name: "malformed JSON on a known inference endpoint is a 400, not an endpoint 404",
+	permissions: { env: true, read: true, write: true },
+	fn: async () => {
+		const { app, kv } = await freshProxyApp()
+		try {
+			const openai = await app.request("/v1/chat/completions", {
+				method: "POST",
+				headers: { "content-type": "application/json", "x-api-key": "sk-test" },
+				body: '{"model":',
+			})
+			assertEquals(openai.status, 400)
+			assertEquals(await openai.json(), {
+				error: {
+					message: "request body must be a valid JSON object",
+					type: "invalid_request_error",
+				},
+			})
+
+			const anthropic = await app.request("/v1/messages", {
+				method: "POST",
+				headers: {
+					"content-type": "application/json",
+					"x-api-key": "sk-test",
+					"anthropic-version": "2023-06-01",
+				},
+				body: '{"model":',
+			})
+			assertEquals(anthropic.status, 400)
+			assertEquals(await anthropic.json(), {
+				type: "error",
+				error: {
+					message: "request body must be a valid JSON object",
+					type: "invalid_request_error",
+				},
+			})
+		} finally {
+			kv.close()
+		}
+	},
+})
+
+Deno.test({
+	name: "JSON primitives on a known inference endpoint are rejected before routing",
+	permissions: { env: true, read: true, write: true },
+	fn: async () => {
+		const { app, kv } = await freshProxyApp()
+		try {
+			for (const body of ["null", "[]", '"text"', "42"]) {
+				const response = await app.request("/v1/chat/completions", {
+					method: "POST",
+					headers: { "content-type": "application/json", "x-api-key": "sk-test" },
+					body,
+				})
+				assertEquals(response.status, 400)
+				assertEquals((await response.json()).error.type, "invalid_request_error")
+			}
+		} finally {
+			kv.close()
+		}
+	},
+})
+
+Deno.test({
 	name: "/v1: a malformed stored rate limit falls back to the default, not to unlimited",
 	permissions: { env: true, read: true, write: true },
 	fn: async () => {

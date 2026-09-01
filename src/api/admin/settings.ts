@@ -2,8 +2,8 @@ import { Hono } from "hono"
 import type { Settings } from "../../store/settings.ts"
 import { getSettings, updateSettings } from "../../store/settings.ts"
 import { newProxyApiKey } from "../../util/id.ts"
-import { getImageModelCandidates } from "../../core/models/discovery.ts"
 import { normalizeModelId } from "../../core/models/normalize.ts"
+import { getImageModelCandidates } from "../../core/models/discovery.ts"
 
 /**
  * Global settings endpoints. The SMTP password is a secret: it is redacted on
@@ -309,7 +309,11 @@ export function createSettingsApp(): Hono {
 	const app = new Hono()
 
 	app.get("/", async (c) => {
-		return c.json({ settings: present(await getSettings()) })
+		const [settings, imageModelCandidates] = await Promise.all([
+			getSettings(),
+			getImageModelCandidates(),
+		])
+		return c.json({ settings: present(settings), imageModelCandidates })
 	})
 
 	/**
@@ -455,35 +459,12 @@ export function createSettingsApp(): Hono {
 		if (patch.imageGenerationModel !== undefined) {
 			const selected = normalizeModelId(patch.imageGenerationModel)
 			if (!selected) {
-				// Clearing the field hands the choice back to the gateway. Use
-				// `imageGenerationEnabled: false` to switch generation off instead.
+				// Clearing the preference hands the choice back to the gateway. Store a
+				// real empty value so UI placeholder text can never become a model id.
 				patch.imageGenerationModel = ""
 			} else {
-				// Only a pin the operator is actually changing is validated. Rejecting an
-				// unchanged one locked the whole settings page whenever the pinned
-				// channel went down: the console resends every field on every save, so
-				// editing the log size failed with an error about image generation, and
-				// the documented remedy — switching generation off — failed the same way
-				// because that request carries the pin too. The runtime already falls
-				// back to automatic selection when a pin stops being served, so a stale
-				// pin costs nothing until someone edits it.
-				const current = await getSettings()
-				const changed = normalizeModelId(current.imageGenerationModel) !== selected
-				if (changed) {
-					const candidates = await getImageModelCandidates()
-					if (!candidates.includes(selected)) {
-						return c.json({
-							error: {
-								message: candidates.length === 0
-									? "no reachable endpoint can generate images"
-									: `imageGenerationModel is not served by a reachable image-generation endpoint (available: ${
-										candidates.join(", ")
-									})`,
-								type: "invalid_request_error",
-							},
-						}, 400)
-					}
-				}
+				// The catalog is advisory and may be stale or unavailable. Persist the
+				// operator's model id so runtime can test it against the real upstream.
 				patch.imageGenerationModel = selected
 			}
 		}

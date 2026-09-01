@@ -285,6 +285,53 @@ function pluginFieldInputType(f) {
 	if (!f || f.type === "select" || f.type === "boolean") return ""
 	return f.type === "password" ? "password" : (f.type === "number" ? "number" : "text")
 }
+
+/**
+ * Turn stable validation tokens into instructions an operator can act on.
+ *
+ * The backend prose includes upstream detail, but it is not a UI contract and
+ * cannot reliably distinguish a spent quota from a missing endpoint. Branching
+ * on it previously meant that rewording or translating a rejection could remove
+ * the only useful next step. Unknown tokens are ignored so an older UI remains
+ * compatible with a newer server.
+ */
+function channelValidationHints(details) {
+	if (!Array.isArray(details)) return []
+	const hints = new Set()
+	for (const detail of details) {
+		switch (detail?.probeCode ?? detail?.code) {
+			case "auth_rejected":
+				hints.add("请核对 API 密钥，并确认源站或 WAF 未拒绝能力探测请求。")
+				break
+			case "quota_exhausted":
+				hints.add("请检查上游账户余额、配额或限额是否已用尽。")
+				break
+			case "no_usable_completion":
+				hints.add("上游端点有响应但未返回可用结果，请核对端点路径和模型路由。")
+				break
+			case "endpoints_unreachable":
+				hints.add("请检查 baseUrl、网络连通性和源站可用性。")
+				break
+			case "probe_incomplete":
+				hints.add("能力探测未完成，请稍后重试并检查源站响应速度。")
+				break
+			case "plugin_unhealthy":
+				hints.add("自定义健康探测判定渠道不可用，请检查插件配置和健康端点。")
+				break
+			case "no_inference_endpoint":
+				hints.add("请在高级配置中指定 onlyEndpoint。")
+				break
+			case "not_enumerable":
+				hints.add("请手动填写模型，或检查自定义模型目录的地址、认证和返回格式。")
+				break
+			case "no_base_url":
+				hints.add("请至少配置一个协议的 baseUrl。")
+				break
+		}
+	}
+	return [...hints]
+}
+
 /**
  * How long a revealed proxy key stays on screen.
  *
@@ -351,6 +398,7 @@ function app() {
 		logs: [],
 		recentRequests: [],
 		settings: {},
+		imageModelCandidates: [],
 		memoryNotes: [],
 		memoryCount: 0,
 		memoryLimit: 0,
@@ -415,9 +463,21 @@ function app() {
 		// ── Init ──────────────────────────────────────────────────────────────────
 
 		async init() {
+			// Alpine has taken ownership of the page. Do this before network work so
+			// API latency cannot be mistaken for a missing CDN runtime.
+			document.documentElement.dataset.adminRuntime = "ready"
+			document.documentElement.classList.remove("admin-runtime-failed")
 			// Initialize theme preference
-			this.theme = localStorage.getItem("hm_theme") || "dark"
+			// `hm_theme` predates the JSON preference helpers and is intentionally a
+			// raw string. Keep reading that key directly so existing users retain
+			// their choice, while treating blocked storage as the default theme.
+			try {
+				this.theme = localStorage.getItem("hm_theme") === "light" ? "light" : "dark"
+			} catch {
+				this.theme = "dark"
+			}
 			this.applyTheme()
+			this.bindOptionalRuntimes()
 
 			this.restorePreferences()
 
@@ -438,10 +498,11 @@ function app() {
 
 			// Sync theme changes instantly from other tabs (e.g. Chat page)
 			const onStorage = (e) => {
-				if (e.key === "hm_theme" && e.newValue) {
-					this.theme = e.newValue
-					this.applyTheme()
-				}
+				if (e.key !== "hm_theme") return
+				const nextTheme = e.newValue === "light" ? "light" : "dark"
+				if (nextTheme === this.theme) return
+				this.theme = nextTheme
+				this.applyTheme()
 			}
 			window.addEventListener("storage", onStorage)
 			this._cleanups.push(() => window.removeEventListener("storage", onStorage))
@@ -701,6 +762,28 @@ function app() {
 			return Boolean(this.loadErrors[key])
 		},
 
+		/** Repaint optional visual affordances if their independent CDN loads late. */
+		bindOptionalRuntimes() {
+			const bind = (id, available, repaint) => {
+				if (available()) return
+				const script = document.getElementById(id)
+				if (!script) return
+				const onLoad = () => this.$nextTick(repaint)
+				script.addEventListener("load", onLoad, { once: true })
+				this._cleanups.push(() => script.removeEventListener("load", onLoad))
+			}
+			bind(
+				"admin-lucide-runtime",
+				() => Boolean(globalThis.lucide),
+				() => globalThis.lucide?.createIcons(),
+			)
+			bind(
+				"admin-chart-runtime",
+				() => Boolean(globalThis.Chart),
+				() => this.renderTrendChart(),
+			)
+		},
+
 		applyTheme() {
 			document.documentElement.setAttribute("data-theme", this.theme)
 			this.$nextTick(() => {
@@ -714,8 +797,10 @@ function app() {
 		},
 
 		setTheme(theme) {
-			this.theme = theme
-			localStorage.setItem("hm_theme", this.theme)
+			this.theme = theme === "light" ? "light" : "dark"
+			try {
+				localStorage.setItem("hm_theme", this.theme)
+			} catch { /* storage unavailable or quota exceeded */ }
 			this.applyTheme()
 		},
 
@@ -784,8 +869,11 @@ function app() {
 		},
 
 		async loadSettings() {
-			const _sd = await api("/settings")
-			this.applySettings(_sd.settings ?? _sd)
+			const response = await api("/settings")
+			this.imageModelCandidates = Array.isArray(response.imageModelCandidates)
+				? response.imageModelCandidates
+				: []
+			this.applySettings(response.settings ?? response)
 		},
 
 		/**
@@ -824,13 +912,19 @@ function app() {
 
 		async deleteMemory(note) {
 			if (!note?.id || this.memoryActionLoading[note.id] || this.memoryClearing) return
-			if (!confirm(`确认删除这条长期记忆？\n\n${note.content}`)) return
+			if (
+				!confirm(
+					"确认删除 1 条长期记忆？删除后无法恢复，且这条记忆将不再影响后续所有对话。",
+				)
+			) return
 			this.memoryActionLoading = { ...this.memoryActionLoading, [note.id]: true }
 			try {
-				await api(`/memory/${encodeURIComponent(note.id)}`, { method: "DELETE" })
-				this.memoryNotes = this.memoryNotes.filter((item) => item.id !== note.id)
-				this.memoryCount = this.memoryNotes.length
-				this.showToast("长期记忆已删除", "ok")
+				const result = await api(`/memory/${encodeURIComponent(note.id)}`, { method: "DELETE" })
+				if (result.deleted === true) {
+					this.memoryNotes = this.memoryNotes.filter((item) => item.id !== note.id)
+					this.memoryCount = Math.max(0, this.memoryCount - 1)
+					this.showToast("已删除 1 条长期记忆", "ok")
+				}
 			} catch (e) {
 				this.reportError(e, "删除长期记忆")
 			} finally {
@@ -840,13 +934,18 @@ function app() {
 
 		async clearMemory() {
 			if (this.memoryClearing || this.memoryLoading || this.memoryNotes.length === 0) return
-			if (!confirm(`确认清空全部 ${this.memoryNotes.length} 条长期记忆？此操作不可撤销。`)) return
+			if (
+				!confirm(
+					`确认删除全部 ${this.memoryCount} 条长期记忆？删除后无法恢复，且这些记忆将不再影响后续所有对话。`,
+				)
+			) return
 			this.memoryClearing = true
 			try {
 				const result = await api("/memory", { method: "DELETE" })
+				const deleted = Number.isFinite(result.deleted) ? result.deleted : 0
 				this.memoryNotes = []
 				this.memoryCount = 0
-				this.showToast(`已清空 ${result.deleted ?? 0} 条长期记忆`, "ok")
+				this.showToast(`已删除 ${deleted} 条长期记忆`, "ok")
 			} catch (e) {
 				this.reportError(e, "清空长期记忆")
 			} finally {
@@ -971,13 +1070,17 @@ function app() {
 		},
 		async clearLogs() {
 			if (this.logsClearing || this.logsLoading) return
-			if (!confirm("确认清空所有日志？此操作不可撤销。")) return
+			if (
+				!confirm(
+					"确认清空全部日志？这会删除文件日志和全部最近请求记录，删除数量由实际存储内容决定，且无法恢复。",
+				)
+			) return
 			this.logsClearing = true
 			try {
 				await api("/logs", { method: "DELETE" })
 				this.logs = []
 				this.recentRequests = []
-				this.showToast("日志已清空", "ok")
+				this.showToast("已清空文件日志和最近请求记录", "ok")
 			} catch (e) {
 				this.reportError(e, "清空日志")
 			} finally {
@@ -1101,13 +1204,37 @@ function app() {
 				this.modal.saving || this.modal.fetchingModelSuggestions ||
 				!this.validateChannelBeforeSave()
 			) return
+			this.modal.probeFailureMessage = ""
 			this.modal.saving = true
 			const wasNew = this.modal.isNew
 			const method = this.modal.isNew ? "POST" : "PUT"
 			const url = this.modal.isNew ? "/channels" : `/channels/${this.modal.data.id}`
 			const body = buildChannelBody(this.modal.data, this.modal.mappingRows)
 			try {
-				const resp = await api(url, { method, body })
+				let resp
+				try {
+					resp = await api(url, { method, body })
+				} catch (error) {
+					const validation = error?.payload?.error
+					const hints = channelValidationHints(validation?.details)
+					const guidance = hints.length > 0 ? `\n\n建议：\n• ${hints.join("\n• ")}` : ""
+					const override = validation?.override
+					if (override?.allowed !== true || override?.token !== "probe_failure") {
+						if (guidance) error.message += guidance
+						throw error
+					}
+					const reasons = Array.isArray(error.reasons) ? error.reasons.join("\n• ") : error.message
+					this.modal.probeFailureMessage = `端点探测失败：\n• ${reasons}${guidance}`
+					const accepted = confirm(
+						`${this.modal.probeFailureMessage}\n\n` +
+							"仅可依据已填写的手工模型和端点声明保存，渠道将保持禁用。是否确认？",
+					)
+					if (!accepted) return
+					resp = await api(url, {
+						method,
+						body: { ...body, probeFailureOverride: true },
+					})
+				}
 				const saved = adaptChannel(resp.channel ?? resp)
 				this.modal.open = false
 				this.channels = wasNew
@@ -2502,6 +2629,7 @@ function newChannelModal(channels) {
 		saving: false,
 		modelSuggestionsLoaded: false,
 		modelSuggestionsError: "",
+		probeFailureMessage: "",
 		activeMapping: { rowIndex: -1, field: "" },
 		initialSnapshot: "",
 		pluginFields: [],

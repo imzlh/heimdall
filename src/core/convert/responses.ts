@@ -18,8 +18,13 @@ function decodeDataUrl(
 	raw: string,
 	index: number,
 ): { mime: string; bytes: Uint8Array; name: string } {
-	const match = /^data:([^;,]+);base64,(.*)$/s.exec(raw)
+	const match = /^data:([^;,]+);base64,(.*)$/is.exec(raw)
 	if (!match) throw new Error("Responses image input must be a base64 data URL")
+	const mime = match[1].toLowerCase()
+	if (!mime.startsWith("image/")) {
+		throw new Error("Responses image input must use an image/* MIME type")
+	}
+	if (!match[2].trim()) throw new Error("Responses image input contains empty base64 data")
 	let binary: string
 	try {
 		binary = atob(match[2])
@@ -28,7 +33,6 @@ function decodeDataUrl(
 	}
 	const bytes = new Uint8Array(binary.length)
 	for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i)
-	const mime = match[1].toLowerCase()
 	const extension = mime === "image/jpeg"
 		? "jpg"
 		: mime.startsWith("image/")
@@ -50,12 +54,26 @@ async function responseContent(
 			out.push({ type: "input_text", text: part.text })
 			continue
 		}
-		const decoded = decodeDataUrl(part.image_url.url, imageIndex++)
-		out.push({
-			type: "input_image",
-			file_id: await upload(decoded),
-			...(part.image_url.detail ? { detail: part.image_url.detail } : {}),
-		})
+		const imageUrl = part.image_url.url.trim()
+		const detail = part.image_url.detail ? { detail: part.image_url.detail } : {}
+		if (imageUrl.toLowerCase().startsWith("data:")) {
+			const decoded = decodeDataUrl(imageUrl, imageIndex++)
+			out.push({ type: "input_image", file_id: await upload(decoded), ...detail })
+			continue
+		}
+		let protocol: string
+		try {
+			protocol = new URL(imageUrl).protocol
+		} catch {
+			throw new Error("Responses image input must be an absolute http(s) URL or data URL")
+		}
+		if (protocol !== "http:" && protocol !== "https:") {
+			throw new Error("Responses image input URL must use http or https")
+		}
+		// Responses accepts remote images directly. Uploading only data URLs keeps
+		// binary inputs compatible with relays that require file ids without turning
+		// a valid remote URL into an unnecessary file-service dependency.
+		out.push({ type: "input_image", image_url: imageUrl, ...detail })
 	}
 	return out
 }

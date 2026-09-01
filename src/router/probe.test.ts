@@ -446,6 +446,56 @@ Deno.test({
 })
 
 Deno.test({
+	name: "probeOne does not seed a missing split-origin row from aggregate health",
+	permissions: { env: true, read: true, write: true },
+	fn: async () => {
+		const kv = await Deno.openKv(":memory:")
+		setKvForTesting(kv)
+		const split = channel("probe-split-origin-seed")
+		split.compat = {
+			openai: { baseUrl: "https://openai-seed.example", models: ["model"] },
+			anthropic: { baseUrl: "https://anthropic-seed.example", models: ["model"] },
+		}
+
+		try {
+			await kv.atomic()
+				.set(KV_KEYS.channel(split.id), split)
+				// This aggregate row represents the other origin's old failures. There
+				// are intentionally no protocol rows yet, as on a migrated store.
+				.set(KV_KEYS.health(split.id), {
+					channelId: split.id,
+					status: "cooldown",
+					consecutiveFailures: 7,
+					cooldownUntil: Date.now() + 60_000,
+					lastFailureAt: Date.now(),
+				})
+				.commit()
+
+			await probeOne(split, async () => ({
+				probedAt: 1,
+				openai: {
+					reachable: false,
+					endpoints: {},
+					error: "upstream inference endpoints are unavailable",
+				},
+				anthropic: { reachable: true, endpoints: { messages: true }, models: ["model"] },
+			}))
+
+			const openai = await kv.get<ChannelHealth>(
+				KV_KEYS.protocolHealth(split.id, "openai"),
+			)
+			const anthropic = await kv.get<ChannelHealth>(
+				KV_KEYS.protocolHealth(split.id, "anthropic"),
+			)
+			assertEquals(openai.value?.consecutiveFailures, 1)
+			assertEquals(anthropic.value?.consecutiveFailures, 0)
+		} finally {
+			closeKv()
+		}
+	},
+})
+
+Deno.test({
 	name: "repeated probe sweeps never remove an idle channel from the pool",
 	permissions: { env: true, read: true, write: true },
 	fn: async () => {

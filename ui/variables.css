@@ -8,71 +8,85 @@
 
 :root,
 [data-theme="dark"] {
-	--bg: #080b10;
-	--surface: #111622;
-	--surface-hover: #181d2c;
-	--surface-2: #1b2234;
-	--border: rgba(195, 214, 255, 0.08);
-	--text: #f1f5f9;
-	--text-secondary: #94a3b8;
-	--text-muted: #64748b;
-	--accent: #3b82f6;
-	--accent-hover: #2563eb;
-	--ok: #10b981;
-	--warn: #f59e0b;
-	--danger: #ef4444;
-	--radius: 12px;
-	--radius-sm: 8px;
-	--shadow: 0 8px 30px rgba(0, 0, 0, 0.35);
-	--shadow-lg: 0 12px 40px rgba(0, 0, 0, 0.45);
+	--bg: #0d0e12;
+	--surface: #15181e;
+	--surface-hover: #1b1f26;
+	--surface-2: #20242c;
+	--border: #2b3039;
+	--border-strong: #3b414c;
+	--text: #f3f4f6;
+	--text-secondary: #b2b6bd;
+	--text-muted: #7d838e;
+	--accent: #2b89ff;
+	--accent-hover: #5aa3ff;
+	--accent-soft: rgba(43, 137, 255, 0.12);
+	--ok: #36c997;
+	--warn: #e5a84b;
+	--danger: #f06b72;
+	--radius: 24px;
+	--radius-sm: 16px;
+	--shadow: 0 1px 1px rgba(0, 0, 0, 0.16), 0 2px 2px rgba(0, 0, 0, 0.08);
+	--shadow-lg: 0 18px 50px rgba(0, 0, 0, 0.32);
 
-	/* Chart and special states */
-	--chart-grid: rgba(255, 255, 255, 0.05);
-	--chart-text: #64748b;
-	--user-bg: rgba(59, 130, 246, 0.15);
+	/* Chart, status, and product surfaces */
+	--chart-grid: rgba(178, 182, 189, 0.1);
+	--chart-text: #7d838e;
+	--user-bg: #20242c;
 	--assistant-bg: transparent;
-	--input-bg: rgba(17, 22, 34, 0.85);
-	--sidebar-bg: rgba(12, 17, 25, 0.9);
-	--sidebar-hover: rgba(255, 255, 255, 0.04);
-	--sidebar-active: rgba(59, 130, 246, 0.08);
-	--sidebar-border: rgba(195, 214, 255, 0.06);
-	--code-bg: #090c13;
-	--code-border: rgba(195, 214, 255, 0.08);
-	--error-bg: rgba(239, 68, 68, 0.1);
-	--error-text: #ef4444;
+	--input-bg: #15181e;
+	--sidebar-bg: #111318;
+	--sidebar-hover: #1b1f26;
+	--sidebar-active: rgba(43, 137, 255, 0.12);
+	--sidebar-border: #2b3039;
+	--code-bg: #090a0d;
+	--code-border: #2b3039;
+	--error-bg: #2c0b0d;
+	--error-text: #f06b72;
+	--chat-canvas: #0b0d12;
+	--chat-sidebar: #11151d;
+	--chat-raised: #191e28;
+	--chat-teal: #42c9b4;
+	--chat-gold: #e3b45b;
 }
 
 [data-theme="light"] {
-	--bg: #f8fafc;
+	--bg: #f5f6f7;
 	--surface: #ffffff;
-	--surface-hover: #f1f5f9;
-	--surface-2: #e2e8f0;
-	--border: #e2e8f0;
-	--text: #0f172a;
-	--text-secondary: #475569;
-	--text-muted: #64748b;
-	--accent: #3b82f6;
-	--accent-hover: #2563eb;
-	--ok: #10b981;
-	--warn: #f59e0b;
-	--danger: #ef4444;
-	--radius: 12px;
-	--radius-sm: 8px;
-	--shadow: 0 8px 30px rgba(0, 0, 0, 0.04);
-	--shadow-lg: 0 12px 40px rgba(0, 0, 0, 0.06);
+	--surface-hover: #f1f2f3;
+	--surface-2: #e9ebee;
+	--border: #d9dce1;
+	--border-strong: #b9bec7;
+	--text: #15181e;
+	--text-secondary: #4d525c;
+	--text-muted: #6d737e;
+	--accent: #2264d6;
+	--accent-hover: #174da9;
+	--accent-soft: rgba(34, 100, 214, 0.09);
+	--ok: #117a54;
+	--warn: #9a5b08;
+	--danger: #b53b45;
+	--radius: 24px;
+	--radius-sm: 16px;
+	--shadow: 0 1px 1px rgba(97, 104, 117, 0.05), 0 2px 2px rgba(97, 104, 117, 0.05);
+	--shadow-lg: 0 18px 48px rgba(42, 47, 55, 0.14);
 
-	/* Chart and special states */
-	--chart-grid: rgba(0, 0, 0, 0.05);
-	--chart-text: #64748b;
-	--user-bg: #f1f5f9;
+	/* Chart, status, and product surfaces */
+	--chart-grid: rgba(21, 24, 30, 0.08);
+	--chart-text: #6d737e;
+	--user-bg: #f1f2f3;
 	--assistant-bg: transparent;
 	--input-bg: #ffffff;
 	--sidebar-bg: #ffffff;
-	--sidebar-hover: #f1f5f9;
-	--sidebar-active: #e2e8f0;
-	--sidebar-border: #e2e8f0;
-	--code-bg: #f8fafc;
-	--code-border: #e2e8f0;
-	--error-bg: rgba(239, 68, 68, 0.06);
-	--error-text: #dc2626;
+	--sidebar-hover: #f1f2f3;
+	--sidebar-active: rgba(34, 100, 214, 0.09);
+	--sidebar-border: #d9dce1;
+	--code-bg: #f5f6f7;
+	--code-border: #d9dce1;
+	--error-bg: #f9eff0;
+	--error-text: #b53b45;
+	--chat-canvas: #ffffff;
+	--chat-sidebar: #f3f5f8;
+	--chat-raised: #f1f4f8;
+	--chat-teal: #087e70;
+	--chat-gold: #9a6205;
 }

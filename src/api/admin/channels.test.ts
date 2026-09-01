@@ -1273,3 +1273,78 @@ Deno.test({
 		}
 	},
 })
+
+Deno.test({
+	name: "probe failure override requires confirmation and preserves the failed capability",
+	permissions: { env: true, read: true, write: true },
+	fn: async () => {
+		const originalFetch = globalThis.fetch
+		const kv = await Deno.openKv(":memory:")
+		setKvForTesting(kv)
+		globalThis.fetch = (() =>
+			Promise.resolve(
+				Response.json(
+					{ error: { message: "probing is disabled by origin policy" } },
+					{ status: 403 },
+				),
+			)) as typeof fetch
+		try {
+			const app = createChannelsApp()
+			const input = {
+				name: "manual probe override",
+				enabled: true,
+				apiKey: "secret-never-return",
+				compat: {
+					openai: {
+						baseUrl: "https://provider.example",
+						onlyEndpoint: "chat",
+						models: ["manual-model"],
+					},
+				},
+			}
+
+			const first = await app.request("/", {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify(input),
+			})
+			assertEquals(first.status, 400)
+			const rejected = await first.json()
+			assertEquals(rejected.error.type, "validation_error")
+			assertEquals(rejected.error.details, [{
+				protocol: "openai",
+				code: "unreachable",
+				probeCode: "auth_rejected",
+			}])
+			assertEquals(rejected.error.override, { allowed: true, token: "probe_failure" })
+			assertEquals(
+				rejected.error.reasons.some((reason: string) =>
+					reason.includes("probing is disabled by origin policy")
+				),
+				true,
+			)
+			assertEquals(JSON.stringify(rejected).includes("secret-never-return"), false)
+			assertEquals(await listChannels(), [])
+
+			const confirmed = await app.request("/", {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ ...input, probeFailureOverride: true }),
+			})
+			assertEquals(confirmed.status, 201)
+			const saved = await confirmed.json()
+			assertEquals(saved.channel.enabled, false)
+			assertEquals(saved.channel.capabilities.openai.reachable, false)
+			assertEquals(
+				saved.channel.capabilities.openai.error.includes(
+					"probing is disabled by origin policy",
+				),
+				true,
+			)
+			assertEquals(JSON.stringify(saved).includes("secret-never-return"), false)
+		} finally {
+			globalThis.fetch = originalFetch
+			closeKv()
+		}
+	},
+})

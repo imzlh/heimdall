@@ -239,13 +239,22 @@ function modalitySource(
 	return caps?.[protocol]
 }
 
-/** Can the channel serve `model` over `protocol`? */
+/**
+ * Can the channel serve `model` over `protocol`?
+ *
+ * A discovered catalogue is evidence for suggestions, not an exhaustive denial.
+ * An explicit mapping is the operator's instruction to try its target even when
+ * an incomplete `/models` response omitted it. Manual protocol models already
+ * replace discovery through `effectiveModels`; keeping that path preserves the
+ * configured protocol and endpoint checks performed by `explainRoute`.
+ */
 export function canServeModel(
 	channel: Channel,
 	protocol: WireProtocol,
 	model: string,
 	caps: ChannelCapabilities | undefined,
 ): boolean {
+	if (Object.prototype.hasOwnProperty.call(channel.modelMap ?? {}, model)) return true
 	return effectiveModels(channel, protocol, caps).includes(mapRequestedModel(channel, model))
 }
 
@@ -272,9 +281,44 @@ export function deriveLevel(
 // Save-time validation (probe-on-save reject rules)
 // ---------------------------------------------------------------------------
 
+/** Stable machine token for one save-time rejection. */
+export type ValidationReasonCode =
+	/** No protocol on the channel has a usable baseUrl. */
+	| "no_base_url"
+	/** The protocol was probed and nothing confirmed it reachable. */
+	| "unreachable"
+	/** Reachable, but no endpoint that can carry inference was confirmed. */
+	| "no_inference_endpoint"
+	/** Reachable, but the set of models it serves cannot be established. */
+	| "not_enumerable"
+
+/**
+ * One rejection, decomposed.
+ *
+ * `errors` carries the same information as prose, and prose was all the save path
+ * had: `save.ts` recovered the protocol by testing whether the message started
+ * with "OpenAI", so a reworded message silently stopped attaching the probe's own
+ * explanation, and translating the admin UI would have broken it outright. The
+ * protocol and code are the parts callers are allowed to branch on.
+ *
+ * `protocol` is absent only for `no_base_url`, which is a verdict about the
+ * channel rather than about one protocol.
+ */
+export interface ValidationReason {
+	protocol?: WireProtocol
+	code: ValidationReasonCode
+	message: string
+}
+
 export interface ValidationResult {
 	ok: boolean
+	/**
+	 * Human-readable rejections, in the same order as `details`. Kept as its own
+	 * field, and kept in Chinese, because the admin UI and the existing tests both
+	 * consume it directly; `details[].message` is the same string.
+	 */
 	errors: string[]
+	details: ValidationReason[]
 }
 
 /**
@@ -291,44 +335,66 @@ export function validateChannel(
 	channel: Channel,
 	caps: ChannelCapabilities | undefined,
 ): ValidationResult {
-	const errors: string[] = []
+	const details: ValidationReason[] = []
+	const reject = (code: ValidationReasonCode, message: string, protocol?: WireProtocol) => {
+		details.push({ protocol, code, message })
+	}
+	const result = (): ValidationResult => ({
+		ok: details.length === 0,
+		errors: details.map((detail) => detail.message),
+		details,
+	})
 	const oa = channel.compat.openai
 	const an = channel.compat.anthropic
 
 	if (!isServable(oa) && !isServable(an)) {
-		errors.push("渠道未配置任何可用协议的 baseUrl")
-		return { ok: false, errors }
+		reject("no_base_url", "渠道未配置任何可用协议的 baseUrl")
+		return result()
 	}
 
 	if (isServable(oa)) {
 		if (caps?.openai && !caps.openai.reachable) {
-			errors.push("OpenAI 源探测不可达（baseUrl 或密钥无效），已打回")
+			reject("unreachable", "OpenAI 源探测不可达（baseUrl 或密钥无效），已打回", "openai")
 		} else if (
 			caps?.openai &&
 			!hasInferenceEndpoint("openai", effectiveEndpoints("openai", oa, caps.openai))
 		) {
-			errors.push("OpenAI 源未探测到可用推理端点，请指定 onlyEndpoint，已打回")
+			reject(
+				"no_inference_endpoint",
+				"OpenAI 源未探测到可用推理端点，请指定 onlyEndpoint，已打回",
+				"openai",
+			)
 		} else if (!isEnumerable(channel, "openai", caps)) {
-			errors.push("OpenAI 源无 /v1/models 且未手动指定模型，无法枚举，已打回")
+			reject(
+				"not_enumerable",
+				"OpenAI 源无 /v1/models 且未手动指定模型，无法枚举，已打回",
+				"openai",
+			)
 		}
 	}
 
 	if (isServable(an)) {
 		if (caps?.anthropic && !caps.anthropic.reachable) {
-			errors.push("Anthropic 源探测不可达（baseUrl 或密钥无效），已打回")
+			reject("unreachable", "Anthropic 源探测不可达（baseUrl 或密钥无效），已打回", "anthropic")
 		} else if (
 			caps?.anthropic &&
 			!hasInferenceEndpoint("anthropic", effectiveEndpoints("anthropic", an, caps.anthropic))
 		) {
-			errors.push("Anthropic 源未探测到可用推理端点，请指定 onlyEndpoint，已打回")
+			reject(
+				"no_inference_endpoint",
+				"Anthropic 源未探测到可用推理端点，请指定 onlyEndpoint，已打回",
+				"anthropic",
+			)
 		} else if (!isEnumerable(channel, "anthropic", caps)) {
-			errors.push(
+			reject(
+				"not_enumerable",
 				"Anthropic 源未手动指定模型，且无完全兼容（可枚举）的 OpenAI 源可继承，已打回",
+				"anthropic",
 			)
 		}
 	}
 
-	return { ok: errors.length === 0, errors }
+	return result()
 }
 
 // ---------------------------------------------------------------------------

@@ -278,9 +278,27 @@ export async function forwardInference(
 			// Re-select rather than replaying the old list: the wait is long enough for
 			// a cooldown to expire or another channel to be enabled, and the health a
 			// candidate carried is now stale.
-			const refreshed = await selectCandidatesDetailed(inbound.endpoint, inbound.model, {
-				imageOperation: inbound.imageOperation,
-			})
+			let refreshed: Awaited<ReturnType<typeof selectCandidatesDetailed>>
+			try {
+				refreshed = await withRouteSelectionDeadline(
+					() =>
+						selectCandidatesDetailed(inbound.endpoint, inbound.model!, {
+							imageOperation: inbound.imageOperation,
+						}),
+					ROUTE_SELECTION_TIMEOUT_MS,
+					options.signal,
+				)
+			} catch (err) {
+				if (options.signal?.aborted) break
+				// The original 429 remains the most accurate answer when the control
+				// plane cannot refresh after the wait. Do not turn a poisoned KV read
+				// into an unbounded request or an uncaught 500.
+				log.warn("upstream re-selection failed after rate-limit wait", {
+					model: inbound.model,
+					error: String(err),
+				})
+				break
+			}
 			if (refreshed.candidates.length === 0) break
 			candidates = refreshed.candidates
 			exclusions = refreshed.exclusions

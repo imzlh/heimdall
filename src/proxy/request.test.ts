@@ -106,6 +106,32 @@ Deno.test("parseInbound records which image operation the caller asked for", () 
 	assertEquals(chat?.imageOperation, undefined)
 })
 
+Deno.test("parseInbound rejects JSON primitives and arrays for mutating requests", () => {
+	const headers = new Headers({ "content-type": "application/json" })
+	for (const body of ["null", "[]", '"text"', "42"]) {
+		assertEquals(
+			parseInbound({
+				method: "POST",
+				path: "/v1/chat/completions",
+				headers,
+				bodyBytes: new TextEncoder().encode(body),
+			}),
+			null,
+		)
+	}
+	// Model extraction is also safe when called directly with a primitive body.
+	// The route-level parser remains the owner of the 400 response.
+	assertEquals(
+		parseInbound({
+			method: "GET",
+			path: "/v1/models",
+			headers,
+			bodyBytes: new TextEncoder().encode("null"),
+		})?.endpoint,
+		"openai.models",
+	)
+})
+
 Deno.test("multipart image edits retain scalar and binary parts", async () => {
 	const form = new FormData()
 	form.set("model", "gpt-image-1")

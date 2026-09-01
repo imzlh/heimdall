@@ -407,6 +407,11 @@ Deno.test("admin UI lists and manages durable memory with complete states", asyn
 	assertEquals(js.includes('api("/memory")'), true)
 	assertEquals(js.includes("encodeURIComponent(note.id)"), true)
 	assertEquals(js.includes('method: "DELETE"'), true)
+	assertEquals(js.includes("确认删除 1 条长期记忆"), true)
+	assertEquals(js.includes("note.content"), false)
+	assertEquals(js.includes("result.deleted === true"), true)
+	assertEquals(js.includes("Number.isFinite(result.deleted)"), true)
+	assertEquals(js.includes("这些记忆将不再影响后续所有对话"), true)
 	assertEquals(js.includes('setLoadError("memory"'), true)
 	assertEquals(js.includes("memoryTimestamp(note)"), true)
 	assertEquals(css.includes(".memory-list li"), true)
@@ -443,10 +448,38 @@ Deno.test("admin UI owns image generation while chat exposes only conversational
 		Deno.readTextFile(new URL("../../../ui/style.css", import.meta.url)),
 	])
 	assertEquals(adminHtml.includes('id="settings-image-generation-model"'), true)
+	assertEquals(adminHtml.includes("默认图片模型（可选）"), true)
+	assertEquals(adminHtml.includes('type="search"'), true)
+	assertEquals(adminHtml.includes('list="settings-image-generation-model-options"'), true)
+	assertEquals(adminHtml.includes('value="">自动选择</option>'), true)
+	assertEquals(adminHtml.includes('x-for="model in imageModelCandidates"'), true)
+	assertEquals(adminHtml.includes('placeholder="自动选择（留空）"'), true)
+	assertEquals(adminHtml.includes("可搜索后端能力目录中的候选"), true)
+	assertEquals(adminHtml.includes("未验证的自定义值保存前会要求确认"), true)
+	assertEquals(adminHtml.includes("运行时不可用仍会自动回退"), true)
+	assertEquals(adminHtml.includes("聊天页不能指定图片模型"), true)
+	assertEquals(adminHtml.includes("聊天页始终选择文本模型"), false)
 	assertEquals(chatHtml.includes("image-model-select"), false)
 	assertEquals(chatHtml.includes("setMode('image')"), false)
 	assertEquals(chatJs.includes("imageModelList"), false)
 	assertEquals(chatJs.includes("imageModel: this.imageModel"), false)
+	assertEquals(chatHtml.includes('class="topbar-model-select"'), false)
+	assertEquals(chatHtml.includes('role="combobox"'), true)
+	assertEquals(chatHtml.includes('role="listbox"'), true)
+	assertEquals(chatHtml.includes('role="option"'), true)
+	assertEquals(chatHtml.includes('aria-controls="topbar-model-listbox"'), true)
+	assertEquals(chatHtml.includes(':aria-expanded="modelPickerOpen'), true)
+	assertEquals(chatHtml.includes(':aria-activedescendant="modelPickerOpen'), true)
+	assertEquals(chatHtml.includes(':aria-selected="m.id === model'), true)
+	assertEquals(chatHtml.includes('@click.outside="closeModelPicker()"'), true)
+	assertEquals(chatHtml.includes('class="settings-label">模型'), false)
+	assertEquals(chatJs.includes('case "ArrowDown"'), true)
+	assertEquals(chatJs.includes('case "ArrowUp"'), true)
+	assertEquals(chatJs.includes('case "Home"'), true)
+	assertEquals(chatJs.includes('case "End"'), true)
+	assertEquals(chatJs.includes('case "Enter"'), true)
+	assertEquals(chatJs.includes('case "Escape"'), true)
+	assertEquals(chatJs.includes('case "Tab"'), true)
 
 	// Channel forms must fit their overlay instead of inheriting the narrow
 	// generic modal width or allowing grid children to force horizontal overflow.
@@ -485,4 +518,289 @@ Deno.test("admin UI initial loads are isolated from sibling failures", async () 
 
 	assertEquals(completed, ["设置"])
 	assertEquals(failures.map((failure) => failure.label), ["渠道"])
+})
+
+Deno.test("admin UI recovers cleanly when Alpine cannot take ownership", async () => {
+	const [html, app, boot, css] = await Promise.all([
+		Deno.readTextFile(new URL("../../../ui/index.html", import.meta.url)),
+		Deno.readTextFile(new URL("../../../ui/app.js", import.meta.url)),
+		Deno.readTextFile(new URL("../../../ui/admin-boot.js", import.meta.url)),
+		Deno.readTextFile(new URL("../../../ui/style.css", import.meta.url)),
+	])
+
+	assertEquals(html.includes('class="admin-runtime-gate"'), true)
+	assertEquals(html.includes('class="admin-runtime-failure" role="alert"'), true)
+	assertEquals(html.includes("<noscript>"), true)
+	assertEquals(html.includes('x-init="init()"'), false)
+	assertEquals(html.indexOf("/ui/admin-boot.js") < html.indexOf("https://"), true)
+	for (const runtime of ["lucide@0.468.0", "chart.js@4.4.3"]) {
+		const at = html.indexOf(runtime)
+		const tag = html.slice(html.lastIndexOf("<script", at), html.indexOf(">", at) + 1)
+		assertEquals(tag.includes("async"), true)
+		assertEquals(tag.includes("defer"), false)
+	}
+	assertEquals(boot.includes('root.classList.add("admin-runtime-failed")'), true)
+	assertEquals(boot.includes('root.dataset.adminRuntime === "ready"'), true)
+	assertEquals(boot.includes("globalThis.setTimeout"), true)
+	assertEquals(boot.includes("8000"), true)
+	assertEquals(boot.includes('"pagehide"'), true)
+
+	const init = app.slice(app.indexOf("async init()"), app.indexOf("\n\t\tdestroy()"))
+	const readyAt = init.indexOf('dataset.adminRuntime = "ready"')
+	const firstLoadAt = init.indexOf("await runIndependentLoads")
+	assertEquals(readyAt >= 0, true)
+	assertEquals(firstLoadAt >= 0, true)
+	assertEquals(readyAt < firstLoadAt, true)
+	assertEquals(init.includes('classList.remove("admin-runtime-failed")'), true)
+
+	assertEquals(
+		/html:not\(\[data-admin-runtime="ready"\]\)[\s\S]*body\[x-data="app\(\)"\][\s\S]*visibility:\s*hidden/
+			.test(
+				css,
+			),
+		true,
+	)
+	assertEquals(css.includes('[data-admin-runtime="ready"] .admin-runtime-gate'), true)
+	assertEquals(css.includes(".admin-runtime-failed .admin-runtime-loading"), true)
+	assertEquals(css.includes(".admin-runtime-failed .admin-runtime-failure"), true)
+})
+
+Deno.test("chat UI starts its recovery timer before CDN dependencies", async () => {
+	const [html, boot, css, chat] = await Promise.all([
+		Deno.readTextFile(new URL("../../../ui/chat.html", import.meta.url)),
+		Deno.readTextFile(new URL("../../../ui/chat-boot.js", import.meta.url)),
+		Deno.readTextFile(new URL("../../../ui/chat.css", import.meta.url)),
+		Deno.readTextFile(new URL("../../../ui/chat.js", import.meta.url)),
+	])
+
+	assertEquals(html.includes('class="runtime-fallback" role="alert"'), true)
+	assertEquals(html.includes("<noscript>"), true)
+	assertEquals(html.includes('x-init="init()"'), false)
+	assertEquals(html.indexOf("/ui/chat-boot.js") < html.indexOf("https://"), true)
+	assertEquals(html.indexOf("/ui/chat.css") < html.indexOf("https://"), true)
+	assertEquals(/<link\b[^>]*href="https:\/\/[^>]*highlight/i.test(html), false)
+	const scripts = ["marked@12", "/ui/utils.js", "/ui/chat.js", "alpinejs@3"]
+	let previous = -1
+	for (const script of scripts) {
+		const at = html.indexOf(script)
+		assertEquals(at > previous, true)
+		const tag = html.slice(html.lastIndexOf("<script", at), html.indexOf(">", at) + 1)
+		assertEquals(tag.includes("defer"), true)
+		previous = at
+	}
+	for (const runtime of ["highlight.min.js", "lucide@0.468.0"]) {
+		const at = html.indexOf(runtime)
+		const tag = html.slice(html.lastIndexOf("<script", at), html.indexOf(">", at) + 1)
+		assertEquals(tag.includes("async"), true)
+		assertEquals(tag.includes("defer"), false)
+	}
+	assertEquals(css.includes(".hljs-comment,"), true)
+	assertEquals(boot.includes('root.classList.add("chat-runtime-failed")'), true)
+	assertEquals(boot.includes('root.dataset.chatRuntime === "ready"'), true)
+	assertEquals(boot.includes("globalThis.setTimeout"), true)
+	assertEquals(boot.includes("8000"), true)
+	assertEquals(boot.includes('"pagehide"'), true)
+	const init = chat.slice(chat.indexOf("async init()"), chat.indexOf("\n\t\tasync loadModels"))
+	assertEquals(init.indexOf('dataset.chatRuntime = "ready"') >= 0, true)
+	assertEquals(
+		init.indexOf('dataset.chatRuntime = "ready"') < init.indexOf("await this.loadModels()"),
+		true,
+	)
+	assertEquals(
+		/html:not\(\[data-chat-runtime="ready"\]\)[\s\S]*body\[x-data="chat\(\)"\][\s\S]*visibility:\s*hidden/
+			.test(css),
+		true,
+	)
+	assertEquals(css.includes(".chat-runtime-failed .runtime-fallback"), true)
+	assertEquals(css.includes(".chat-runtime-failed .loading-overlay"), true)
+	assertEquals(chat.includes('globalThis.addEventListener("storage"'), true)
+	assertEquals(chat.includes('event.newValue === "light" ? "light" : "dark"'), true)
+	assertEquals(chat.includes('getElementById("chat-lucide-runtime")'), true)
+})
+
+Deno.test("theme bootstrap and admin controls survive unavailable browser storage", async () => {
+	const themeSource = await Deno.readTextFile(new URL("../../../ui/theme.js", import.meta.url))
+	const runThemeBootstrap = (getItem: () => string | null) => {
+		let applied = ""
+		new Function("document", "localStorage", themeSource)(
+			{
+				documentElement: {
+					setAttribute: (_name: string, value: string) => applied = value,
+				},
+			},
+			{ getItem },
+		)
+		return applied
+	}
+	assertEquals(runThemeBootstrap(() => "light"), "light")
+	assertEquals(runThemeBootstrap(() => "not-a-theme"), "dark")
+	assertEquals(
+		runThemeBootstrap(() => {
+			throw new DOMException("blocked", "SecurityError")
+		}),
+		"dark",
+	)
+
+	const appSource = await Deno.readTextFile(new URL("../../../ui/app.js", import.meta.url))
+	type Listener = (event: { key?: string; newValue?: string | null }) => void
+	const listeners = new Map<string, Listener[]>()
+	const fakeWindow = {
+		loadPref: () => null,
+		getAdminToken: () => "",
+		explainError: () => "",
+		addEventListener(type: string, listener: Listener) {
+			listeners.set(type, [...(listeners.get(type) ?? []), listener])
+		},
+		removeEventListener() {},
+	}
+	const attributes = new Map<string, string>()
+	const fakeDocument = {
+		hidden: false,
+		documentElement: {
+			dataset: {} as Record<string, string>,
+			classList: { remove() {} },
+			setAttribute(name: string, value: string) {
+				attributes.set(name, value)
+			},
+		},
+		getElementById() {
+			return null
+		},
+		addEventListener() {},
+		removeEventListener() {},
+	}
+	const blockedStorage = {
+		getItem(): string | null {
+			throw new DOMException("blocked", "SecurityError")
+		},
+		setItem(): void {
+			throw new DOMException("full", "QuotaExceededError")
+		},
+		removeItem(): void {
+			throw new DOMException("blocked", "SecurityError")
+		},
+	}
+	interface TestAdminApp {
+		theme: string
+		$nextTick(callback: () => void): void
+		renderTrendChart(): void
+		registerShortcuts(): void
+		startStatsPolling(): void
+		loadChannels(): Promise<void>
+		loadSettings(): Promise<void>
+		loadMemory(): Promise<void>
+		loadPlugins(): Promise<void>
+		loadRecentRequests(): Promise<void>
+		loadStats(): Promise<void>
+		init(): Promise<void>
+		setTheme(theme: string): void
+	}
+	const buildApp = new Function(
+		"globalThis",
+		"document",
+		"localStorage",
+		"window",
+		`${appSource}; return app`,
+	)(
+		{ location: { host: "localhost" } },
+		fakeDocument,
+		blockedStorage,
+		fakeWindow,
+	) as () => TestAdminApp
+	const state = buildApp()
+	state.$nextTick = (callback) => callback()
+	state.renderTrendChart = () => {}
+	state.registerShortcuts = () => {}
+	state.startStatsPolling = () => {}
+	state.loadChannels = () => Promise.resolve()
+	state.loadSettings = () => Promise.resolve()
+	state.loadMemory = () => Promise.resolve()
+	state.loadPlugins = () => Promise.resolve()
+	state.loadRecentRequests = () => Promise.resolve()
+	state.loadStats = () => Promise.resolve()
+	await state.init()
+	assertEquals(state.theme, "dark")
+	assertEquals(attributes.get("data-theme"), "dark")
+	assertEquals(fakeDocument.documentElement.dataset.adminRuntime, "ready")
+
+	// Quota/private-mode write failures must not prevent an in-memory theme change.
+	state.setTheme("light")
+	assertEquals(state.theme, "light")
+	assertEquals(attributes.get("data-theme"), "light")
+	state.setTheme("invalid")
+	assertEquals(state.theme, "dark")
+
+	// Cross-tab storage events use the same validation as initial page bootstrap.
+	const onStorage = listeners.get("storage")?.[0]
+	assertEquals(Boolean(onStorage), true)
+	onStorage?.({ key: "hm_theme", newValue: "light" })
+	assertEquals(state.theme, "light")
+	onStorage?.({ key: "hm_theme", newValue: "invalid" })
+	assertEquals(state.theme, "dark")
+
+	const chatSource = await Deno.readTextFile(new URL("../../../ui/chat.js", import.meta.url))
+	const prefStart = chatSource.indexOf('const CHAT_PREF_PREFIX = "hm_"')
+	const prefEnd = chatSource.indexOf("// ── Small Utilities", prefStart)
+	assertEquals(prefStart >= 0 && prefEnd > prefStart, true)
+	const chatPrefs = new Function(
+		"localStorage",
+		`${chatSource.slice(prefStart, prefEnd)}; return { readPref, writePref, removePref }`,
+	)(blockedStorage) as {
+		readPref(name: string, fallback: string): string
+		writePref(name: string, value: string): void
+		removePref(name: string): void
+	}
+	assertEquals(chatPrefs.readPref("hm_theme", "dark"), "dark")
+	chatPrefs.writePref("hm_theme", "light")
+	chatPrefs.removePref("hm_theme")
+})
+
+Deno.test("chat UI distinguishes upstream shape failures from gateway timeouts", async () => {
+	const source = await Deno.readTextFile(new URL("../../../ui/chat.js", import.meta.url))
+	const start = source.indexOf("function httpErrorText(")
+	const end = source.indexOf("\n}\n", start)
+	assertEquals(start >= 0 && end > start, true)
+	const httpErrorText = new Function(`${source.slice(start, end + 2)}; return httpErrorText`)() as (
+		status: number,
+		detail?: string,
+		retryAfter?: string | null,
+	) => string
+	assertEquals(
+		httpErrorText(502, "upstream returned an incompatible response"),
+		"上游返回了无法识别的结果：请检查渠道协议、模型与端点配置",
+	)
+	assertEquals(httpErrorText(502), "上游无响应：网关超时，请稍后重试")
+})
+
+Deno.test("chat markdown rendering keeps code readable without Highlight.js", async () => {
+	const source = await Deno.readTextFile(new URL("../../../ui/chat.js", import.meta.url))
+	assertEquals(source.includes("const highlighter = globalThis.hljs"), true)
+	assertEquals(source.includes("highlighter?.getLanguage"), true)
+	assertEquals(source.includes("highlighter.highlight(text, { language }).value"), true)
+})
+
+Deno.test("channel save keeps probe failures visible and only retries an acknowledged override", async () => {
+	const source = await Deno.readTextFile(new URL("../../../ui/app.js", import.meta.url))
+	const markup = await Deno.readTextFile(new URL("../../../ui/index.html", import.meta.url))
+	assertEquals(source.includes('override?.token !== "probe_failure"'), true)
+	assertEquals(source.includes("if (!accepted) return"), true)
+	assertEquals(source.includes("body: { ...body, probeFailureOverride: true }"), true)
+	assertEquals(source.includes('error.reasons.join("\\n• ")'), true)
+	assertEquals(source.includes("`端点探测失败：\\n• ${reasons}${guidance}`"), true)
+	assertEquals(markup.includes('x-show="modal.probeFailureMessage"'), true)
+	assertEquals(markup.includes('x-text="modal.probeFailureMessage"'), true)
+	assertEquals(markup.includes('role="alert"'), true)
+})
+
+Deno.test("channel save explains structured validation codes with actionable guidance", async () => {
+	const source = await Deno.readTextFile(new URL("../../../ui/app.js", import.meta.url))
+	assertEquals(source.includes('case "auth_rejected"'), true)
+	assertEquals(source.includes("核对 API 密钥"), true)
+	assertEquals(source.includes('case "quota_exhausted"'), true)
+	assertEquals(source.includes("账户余额、配额或限额"), true)
+	assertEquals(source.includes('case "no_inference_endpoint"'), true)
+	assertEquals(source.includes("指定 onlyEndpoint"), true)
+	assertEquals(source.includes('case "not_enumerable"'), true)
+	assertEquals(source.includes("手动填写模型"), true)
+	assertEquals(source.includes("channelValidationHints(validation?.details)"), true)
 })

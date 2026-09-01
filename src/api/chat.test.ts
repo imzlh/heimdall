@@ -23,18 +23,94 @@ async function upload(
 	return await app.request("/assets", { method: "POST", body: form })
 }
 
-async function withChatStore(fn: (app: ReturnType<typeof createChatApi>) => Promise<void>) {
+async function withChatStore(
+	fn: (app: ReturnType<typeof createChatApi>) => Promise<void>,
+	options: { maxStoredAssetBytes?: number } = {},
+) {
 	const { initChatStore, resetChatStoreForTesting } = await import("../store/chat.ts")
 	resetChatStoreForTesting()
 	const dir = await Deno.makeTempDir()
 	try {
-		await initChatStore({ dbPath: `${dir}/chat.sqlite3`, filesDir: `${dir}/files` })
+		await initChatStore({
+			dbPath: `${dir}/chat.sqlite3`,
+			filesDir: `${dir}/files`,
+			...options,
+		})
 		await fn(createChatApi())
 	} finally {
 		resetChatStoreForTesting()
 		await Deno.remove(dir, { recursive: true })
 	}
 }
+
+Deno.test({
+	name: "chat asset uploads report exhausted server storage as 507",
+	permissions: { env: true, ffi: true, read: true, write: true },
+	fn: async () => {
+		await withChatStore(async (app) => {
+			assertEquals((await upload(app, "first.png", "image/png", PNG_BYTES)).status, 200)
+
+			const full = await upload(app, "second.png", "image/png", PNG_BYTES)
+			assertEquals(full.status, 507)
+			const body = await full.json()
+			assertEquals(body.error.type, "insufficient_storage")
+			assertEquals(String(body.error.message).includes("store is full"), true)
+		}, { maxStoredAssetBytes: PNG_BYTES.byteLength })
+	},
+})
+
+Deno.test({
+	name: "chat asset uploads report storage failures as server errors",
+	permissions: { env: true, ffi: true, read: true, write: true },
+	fn: async () => {
+		await withChatStore(async (app) => {
+			const { closeChatStore } = await import("../store/chat.ts")
+			closeChatStore()
+
+			const failed = await upload(app, "image.png", "image/png", PNG_BYTES)
+			assertEquals(failed.status, 500)
+			assertEquals(await failed.json(), {
+				error: { message: "internal server error", type: "server_error" },
+			})
+		})
+	},
+})
+
+Deno.test("chat asset uploads keep malformed multipart input as a client error", () => {
+	return withChatStore(async (app) => {
+		const response = await app.request("/assets", {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: "{}",
+		})
+		assertEquals(response.status, 400)
+		assertEquals((await response.json()).error.type, "invalid_request_error")
+	})
+})
+
+Deno.test({
+	name: "chat request bodies time out instead of holding a connection indefinitely",
+	permissions: { env: true, ffi: true, read: true, write: true },
+	fn: async () => {
+		await withChatStore(async () => {
+			const app = createChatApi({ requestBodyTimeoutMs: 5 })
+			const stalledBody = () =>
+				new ReadableStream<Uint8Array>({
+					start(controller) {
+						controller.enqueue(new TextEncoder().encode("{"))
+					},
+				})
+
+			for (const path of ["/conversations", "/assets"]) {
+				const response = await app.request(path, { method: "POST", body: stalledBody() })
+				assertEquals(response.status, 408)
+				const body = await response.json()
+				assertEquals(body.error.type, "request_timeout")
+				assertEquals(String(body.error.message).includes("timed out"), true)
+			}
+		})
+	},
+})
 
 /**
  * Seed a KV with one image-capable channel, one text-only channel, and one the

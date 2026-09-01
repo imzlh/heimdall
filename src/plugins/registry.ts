@@ -229,16 +229,23 @@ async function runPluginAccountHook<T>(
 	}
 }
 
+/** Result of optional plugin model discovery, including a safe operator-facing failure reason. */
+export interface ModelDiscoveryResult {
+	models: string[] | null
+	error?: string
+}
+
 /**
- * Plugin-provided model discovery, if any. Errors are swallowed (returns null)
- * since discovery is best-effort and must not break routing.
+ * Plugin-provided model discovery, if any. Failures remain best-effort for
+ * routing, but carry a credential-redacted reason so save-time validation can
+ * explain why a configured custom catalogue could not be used.
  */
 export async function discoverChannelModels(
 	channel: Channel,
 	options: PluginOperationOptions = {},
-): Promise<string[] | null> {
+): Promise<ModelDiscoveryResult> {
 	const plugin = getPlugin(channel.pluginId)
-	if (!plugin?.discoverModels) return null
+	if (!plugin?.discoverModels) return { models: null }
 	const timeoutMs = options.timeoutMs ?? PLUGIN_DISCOVERY_TIMEOUT_MS
 	if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
 		throw new RangeError("plugin discovery timeout must be positive")
@@ -259,17 +266,19 @@ export async function discoverChannelModels(
 		)
 		const raw = await Promise.race([hook, aborted.promise])
 		if (!Array.isArray(raw)) {
-			log.warn(`plugin ${plugin.id} returned an invalid model list`, { channel: channel.id })
-			return null
+			const error = `plugin ${plugin.id} returned an invalid model list`
+			log.warn(error, { channel: channel.id })
+			return { models: null, error }
 		}
 		const models = normalizeModelIds(raw)
-		return models.length > 0 ? models : null
+		return { models: models.length > 0 ? models : null }
 	} catch (err) {
+		const error = redactValues(String(err), collectChannelSecrets(plugin, channel))
 		log.warn(`plugin ${plugin.id} discoverModels failed`, {
 			channel: channel.id,
-			error: String(err),
+			error,
 		})
-		return null
+		return { models: null, error }
 	} finally {
 		if (timer) clearTimeout(timer)
 		aborted.dispose()

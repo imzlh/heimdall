@@ -304,14 +304,12 @@ Deno.test({
 })
 
 Deno.test({
-	name: "HTTP 200 negative wrappers are terminal upstream failures and are not replayed",
+	name: "unknown HTTP 200 negative wrappers are terminal failures and are not replayed",
 	permissions: { env: true, read: true, write: true },
 	fn: async (t) => {
 		const cases: Array<[string, Record<string, unknown>]> = [
 			["success false", { success: false, message: "success flag failed" }],
 			["ok false", { ok: false, message: "ok flag failed" }],
-			["numeric 5xx code", { code: 503, message: "numeric code failed" }],
-			["string 4xx code", { code: "429", message: "string code failed" }],
 			["failed status", { status: "failed", message: "failed status" }],
 			["error status", { status: "ERROR", message: "error status" }],
 			["cancelled status", { status: "cancelled", message: "cancelled status" }],
@@ -357,6 +355,123 @@ Deno.test({
 					)
 					assertEquals(protocolHealth.value?.status, "cooldown")
 					assertEquals(await getHealth(fallback.id), null)
+				} finally {
+					globalThis.fetch = originalFetch
+					kv.close()
+				}
+			})
+		}
+	},
+})
+
+Deno.test({
+	name: "machine-readable retryable HTTP 200 errors can fail over without losing their fallback",
+	permissions: { env: true, read: true, write: true },
+	fn: async (t) => {
+		const cases: Array<[string, Record<string, unknown>]> = [
+			["numeric 503", { code: 503, message: "numeric overload" }],
+			["string 429", { code: "429", message: "string rate limit" }],
+			["OpenAI rate limit", {
+				error: { type: "rate_limit_error", message: "OpenAI admission rejected" },
+			}],
+			["Anthropic overload", {
+				type: "error",
+				error: { type: "overloaded_error", message: "Anthropic admission rejected" },
+			}],
+		]
+
+		for (const [label, payload] of cases) {
+			await t.step(`${label} reaches a healthy sibling`, async () => {
+				const kv = await Deno.openKv(":memory:")
+				const model = `retryable-wrapper-${label.replaceAll(" ", "-")}`
+				const primary = makeChannel("retryable-wrapper-primary", model, "openai", 2)
+				const fallback = makeChannel("retryable-wrapper-fallback", model, "openai", 1)
+				await seedEndpoint(kv, primary, "openai.chat")
+				await seedEndpoint(kv, fallback, "openai.chat")
+				const originalFetch = globalThis.fetch
+				let calls = 0
+				globalThis.fetch = ((input: RequestInfo | URL) => {
+					calls++
+					return Promise.resolve(
+						new URL(String(input)).hostname.startsWith(primary.id)
+							? Response.json(payload)
+							: Response.json({
+								choices: [{ message: { role: "assistant", content: "fallback served" } }],
+							}),
+					)
+				}) as typeof fetch
+				try {
+					const response = await forwardInference(inbound("openai.chat", model))
+					assertEquals(response.status, 200)
+					assertEquals((await response.json()).choices[0].message.content, "fallback served")
+					assertEquals(calls, 2)
+					assertEquals((await getHealth(primary.id))?.status, "cooldown")
+				} finally {
+					globalThis.fetch = originalFetch
+					kv.close()
+				}
+			})
+		}
+
+		await t.step("the first provider error remains final when every candidate fails", async () => {
+			const kv = await Deno.openKv(":memory:")
+			const model = "retryable-wrapper-all-fail"
+			await seedEndpoint(
+				kv,
+				makeChannel("retryable-wrapper-first", model, "openai", 2),
+				"openai.chat",
+			)
+			await seedEndpoint(
+				kv,
+				makeChannel("retryable-wrapper-second", model, "openai", 1),
+				"openai.chat",
+			)
+			const originalFetch = globalThis.fetch
+			let calls = 0
+			globalThis.fetch = (() => {
+				calls++
+				return Promise.resolve(Response.json({
+					error: { type: "rate_limit_error", message: `rejected-${calls}` },
+				}))
+			}) as typeof fetch
+			try {
+				const response = await forwardInference(inbound("openai.chat", model))
+				assertEquals(response.status, 502)
+				assertEquals((await response.json()).error.message, "rejected-1")
+				assertEquals(calls, 2)
+			} finally {
+				globalThis.fetch = originalFetch
+				kv.close()
+			}
+		})
+
+		for (
+			const [label, endpoint, payload] of [
+				["usage-bearing", "openai.chat", {
+					error: { type: "rate_limit_error", message: "ambiguous after usage" },
+					usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+				}],
+				["billable image", "openai.images", {
+					error: { type: "rate_limit_error", message: "image admission rejected" },
+				}],
+			] as const
+		) {
+			await t.step(`${label} errors remain single-attempt`, async () => {
+				const kv = await Deno.openKv(":memory:")
+				const model = `retryable-wrapper-${label}`
+				const id = label.replaceAll(" ", "-")
+				await seedEndpoint(kv, makeChannel(`${id}-primary`, model, "openai", 2), endpoint)
+				await seedEndpoint(kv, makeChannel(`${id}-fallback`, model, "openai", 1), endpoint)
+				const originalFetch = globalThis.fetch
+				let calls = 0
+				globalThis.fetch = (() => {
+					calls++
+					return Promise.resolve(Response.json(payload))
+				}) as typeof fetch
+				try {
+					const response = await forwardInference(inbound(endpoint, model))
+					assertEquals(response.status, 502)
+					assertEquals(calls, 1)
 				} finally {
 					globalThis.fetch = originalFetch
 					kv.close()
@@ -453,6 +568,100 @@ Deno.test({
 			} finally {
 				globalThis.fetch = originalFetch
 				kv.close()
+			}
+		})
+
+		await t.step("an empty result array is not a completion", async () => {
+			const kv = await Deno.openKv(":memory:")
+			const model = "empty-result-array"
+			const channel = makeChannel("empty-result-array", model, "openai")
+			await seedEndpoint(kv, channel, "openai.chat")
+			const originalFetch = globalThis.fetch
+			globalThis.fetch = (() => Promise.resolve(Response.json({ choices: [] }))) as typeof fetch
+			try {
+				const response = await forwardInference(inbound("openai.chat", model))
+				assertEquals(response.status, 502)
+				assertEquals(await response.json(), {
+					error: {
+						message: "upstream returned an incompatible response",
+						type: "upstream_error",
+					},
+				})
+				assertEquals(
+					(await getHealth(channel.id))?.lastError,
+					"upstream response returned an empty choices array",
+				)
+			} finally {
+				globalThis.fetch = originalFetch
+				kv.close()
+			}
+		})
+
+		await t.step("placeholder result objects are not completions", async (t) => {
+			const cases: Array<[InferenceEndpoint, string]> = [
+				["openai.chat", "choices"],
+				["openai.completions", "choices"],
+				["openai.responses", "output"],
+				["openai.embeddings", "data"],
+				["openai.images", "data"],
+				["anthropic.messages", "content"],
+			]
+			for (const [endpoint, field] of cases) {
+				await t.step(endpoint, async () => {
+					const kv = await Deno.openKv(":memory:")
+					const model = `placeholder-${endpoint.replace(".", "-")}`
+					const protocol = endpoint.startsWith("anthropic.") ? "anthropic" : "openai"
+					const channel = makeChannel("placeholder-result", model, protocol)
+					await seedEndpoint(kv, channel, endpoint)
+					const originalFetch = globalThis.fetch
+					globalThis.fetch = (() =>
+						Promise.resolve(Response.json({ [field]: [{}] }))) as typeof fetch
+					try {
+						const response = await forwardInference(inbound(endpoint, model))
+						assertEquals(response.status, 502)
+						assertEquals(
+							(await getHealth(channel.id))?.lastError,
+							`upstream response returned invalid ${field} items`,
+						)
+					} finally {
+						globalThis.fetch = originalFetch
+						kv.close()
+					}
+				})
+			}
+		})
+
+		await t.step("known result types require their indispensable payload", async (t) => {
+			const cases: Array<[InferenceEndpoint, string, Record<string, unknown>]> = [
+				["openai.chat", "choices", { message: {} }],
+				["openai.completions", "choices", { text: 42 }],
+				["openai.responses", "output", { type: "message" }],
+				["openai.embeddings", "data", { embedding: [] }],
+				["openai.images", "data", { url: "" }],
+				["anthropic.messages", "content", { type: "text" }],
+			]
+			for (const [endpoint, field, item] of cases) {
+				await t.step(endpoint, async () => {
+					const kv = await Deno.openKv(":memory:")
+					const model = `empty-payload-${endpoint.replace(".", "-")}`
+					const protocol = endpoint.startsWith("anthropic.") ? "anthropic" : "openai"
+					const channel = makeChannel("empty-result-payload", model, protocol)
+					await seedEndpoint(kv, channel, endpoint)
+					const originalFetch = globalThis.fetch
+					globalThis.fetch = (() =>
+						Promise.resolve(Response.json({ [field]: [item] }))) as typeof fetch
+					try {
+						const response = await forwardInference(inbound(endpoint, model))
+						assertEquals(response.status, 502)
+						assertEquals(
+							(await getHealth(channel.id))?.lastError,
+							`upstream response returned invalid ${field} items`,
+						)
+					} finally {
+						globalThis.fetch = originalFetch
+						kv.close()
+					}
+				})
 			}
 		})
 	},

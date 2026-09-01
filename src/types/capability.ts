@@ -89,6 +89,39 @@ export interface ModelLimits {
 	maxOutputTokens?: number
 }
 
+/**
+ * Stable machine token for why a protocol probe could not confirm the upstream.
+ *
+ * `error` alone is prose written for a human and has already been reworded once;
+ * the admin UI cannot switch on it without breaking the next time the wording
+ * improves, so a rejected save could only ever say "探测不可达" and left the
+ * operator guessing between a wrong key, a spent quota, and a WAF that refuses
+ * probe-shaped requests. This token is the part that is safe to branch on.
+ *
+ * Explanation only — NEVER an authorization input. In particular, this codebase
+ * maps HTTP 403 onto the same `unauthorized` verdict as 401 (see `classifyPost`
+ * in `core/probe/capability.ts`), so `auth_rejected` covers both "the credential
+ * is wrong" and "the origin/WAF rejected the probe request itself". Those two
+ * demand opposite decisions from an operator, which is exactly why the
+ * manual-override eligibility in `core/probe/save.ts` must keep deciding on
+ * "manual `models` + `onlyEndpoint` are declared" alone. Narrowing the override
+ * to a code subset would lock out the WAF case — the one case a manual
+ * declaration exists for — with no operator-visible way back.
+ */
+export type ProbeFailureCode =
+	/** Credential accepted, upstream declared its quota or balance spent for now. */
+	| "quota_exhausted"
+	/** 401/403 on inference endpoints: a bad credential OR an origin refusing the probe. */
+	| "auth_rejected"
+	/** Endpoints answered, but never with something shaped like a completion. */
+	| "no_usable_completion"
+	/** Inference endpoints could not be reached at all, or gave no usable verdict. */
+	| "endpoints_unreachable"
+	/** The probe itself never finished: timed out, aborted, or threw. */
+	| "probe_incomplete"
+	/** A trusted plugin health hook declared this protocol unusable. */
+	| "plugin_unhealthy"
+
 /** Probe outcome for one wire protocol on a channel. */
 export interface ProbedProtocol {
 	/** True when inference checks, or a same-origin health override, make this protocol usable. */
@@ -131,6 +164,15 @@ export interface ProbedProtocol {
 	modelsUnreadable?: boolean
 	/** Error summary when the protocol probe failed outright. */
 	error?: string
+	/**
+	 * Machine-readable companion to `error`, present whenever `error` is.
+	 *
+	 * Kept beside the prose rather than replacing it: the upstream's own words are
+	 * the part an operator acts on, and the code is the part a UI branches on.
+	 * Optional because snapshots written before this field existed have none, and
+	 * absence must read as "unclassified", never as a specific cause.
+	 */
+	errorCode?: ProbeFailureCode
 }
 
 /** Full capability snapshot for a channel, persisted separately from health. */
@@ -145,6 +187,27 @@ export interface ChannelCapabilities {
 		message?: string
 		/** Origin selected as the plugin's probe scope (when known). */
 		scopeOrigin?: string
+	}
+	/**
+	 * Whether the channel's configured custom model catalogue could be read, and
+	 * why not when it could not.
+	 *
+	 * Persisted because a failed plugin catalogue is deliberately non-fatal for
+	 * routing — `mergePluginModels` simply leaves `/v1/models` alone — so the only
+	 * trace it ever left was its absence. A channel pointed at a panel that
+	 * answers 403, serves HTML, or sits behind a mistyped `models_path` therefore
+	 * failed validation with "无 /v1/models 且未手动指定模型，无法枚举" and nothing
+	 * else: the one field the operator had just configured was the cause, and the
+	 * rejection never mentioned it.
+	 *
+	 * `error` is stored exactly as `discoverChannelModels` produced it, already
+	 * redacted by exact secret value. It must never be re-derived from raw
+	 * upstream text here, or a panel token would reach the admin API.
+	 */
+	modelDiscovery?: {
+		pluginId: string
+		ok: boolean
+		error?: string
 	}
 	/** Epoch ms when this snapshot was produced. */
 	probedAt: number

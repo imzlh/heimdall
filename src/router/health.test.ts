@@ -638,3 +638,13 @@ Deno.test("a 403 declaring a quota is rate limited, not a dead credential", () =
 	assertEquals(classifyFailure({ status: 403 }, false), { kind: "auth", dead: true })
 	assertEquals(classifyFailure({ status: 401 }, false), { kind: "auth", dead: true })
 })
+
+Deno.test("upstream billing and proxy-auth failures are never client failures", () => {
+	assertEquals(
+		classifyFailure({ status: 402, quotaExhausted: true }, false),
+		{ kind: "rate_limit", dead: false },
+	)
+	assertEquals(classifyFailure({ status: 402 }, false), { kind: "auth", dead: true })
+	assertEquals(classifyFailure({ status: 407 }, true), { kind: "auth", dead: true })
+	assertEquals(classifyFailure({ status: 421 }, false), { kind: "network", dead: false })
+})

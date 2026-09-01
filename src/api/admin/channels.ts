@@ -124,6 +124,7 @@ interface ChannelInput {
 	pluginId?: string
 	pluginExtra?: Record<string, unknown>
 	checkinEnabled?: boolean
+	probeFailureOverride?: boolean
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -175,7 +176,14 @@ function channelInputError(value: unknown): string | null {
 		}
 	}
 	if (typeof value.name === "string" && !value.name.trim()) return "name must not be empty"
-	for (const key of ["enabled", "treat401AsCooldown", "checkinEnabled"] as const) {
+	for (
+		const key of [
+			"enabled",
+			"treat401AsCooldown",
+			"checkinEnabled",
+			"probeFailureOverride",
+		] as const
+	) {
 		if (value[key] !== undefined && typeof value[key] !== "boolean") {
 			return `${key} must be a boolean`
 		}
@@ -594,7 +602,22 @@ function buildChannel(input: ChannelInput, existing: Channel | null): Channel {
 function validationError(c: Context, err: unknown) {
 	if (err instanceof ChannelValidationError) {
 		return c.json({
-			error: { message: err.message, type: "validation_error", reasons: err.errors },
+			error: {
+				message: err.message,
+				type: "validation_error",
+				reasons: err.errors,
+				// Tokens only, alongside the prose in `reasons`: the UI needs to turn a
+				// rejection into one actionable instruction ("re-enter the key" vs "fill
+				// in models by hand"), and its previous option was to substring-match a
+				// Chinese sentence. No capability text is copied here — an upstream body
+				// may quote the credential it just rejected.
+				details: err.details.map((detail) => ({
+					protocol: detail.protocol,
+					code: detail.code,
+					probeCode: detail.probeCode,
+				})),
+				override: err.overrideAllowed ? { allowed: true, token: "probe_failure" } : undefined,
+			},
 		}, 400)
 	}
 	if (err instanceof ChannelWriteConflictError) {
@@ -816,6 +839,7 @@ export function createChannelsApp(): Hono {
 			const { channel: saved, capabilities } = await saveChannelWithProbe(channel, {
 				signal: c.req.raw.signal,
 				expectedVersionstamp: null,
+				probeFailureOverride: input.probeFailureOverride === true,
 			})
 			// Read back the committed version so the client can immediately save
 			// again without a separate refresh.
@@ -933,6 +957,7 @@ export function createChannelsApp(): Hono {
 			const { channel: saved, capabilities } = await saveChannelWithProbe(channel, {
 				signal: c.req.raw.signal,
 				expectedVersionstamp: existingEntry.versionstamp,
+				probeFailureOverride: input.probeFailureOverride === true,
 			})
 			const committed = await getChannelEntry(saved.id)
 			return c.json({

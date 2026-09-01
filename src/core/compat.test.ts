@@ -75,14 +75,19 @@ Deno.test("openai manual model list is enumerable (advanced override)", () => {
 	assertEquals(canServeModel(ch, "openai", "m1", undefined), true)
 })
 
-Deno.test("modelMap aliases participate in model serving and route resolution", () => {
+Deno.test("explicit model mappings remain routable when discovery omits the target", () => {
 	const ch = channel({
-		compat: { openai: { baseUrl: "https://x", models: ["provider-model"] } },
+		compat: { openai: { baseUrl: "https://x" } },
 		modelMap: { friendly: "provider-model", dangling: "missing-model" },
 	})
-	assertEquals(canServeModel(ch, "openai", "friendly", undefined), true)
-	assertEquals(canServeModel(ch, "openai", "dangling", undefined), false)
-	assertEquals(resolveRoute(ch, "openai.chat", "friendly", undefined)?.channel.id, ch.id)
+	const c = caps({
+		openai: probed({ endpoints: { chat: true, models: true }, models: ["catalogue-model"] }),
+	})
+	assertEquals(canServeModel(ch, "openai", "friendly", c), true)
+	assertEquals(canServeModel(ch, "openai", "dangling", c), true)
+	assertEquals(resolveRoute(ch, "openai.chat", "friendly", c)?.channel.id, ch.id)
+	assertEquals(resolveRoute(ch, "openai.chat", "dangling", c)?.channel.id, ch.id)
+	assertEquals(canServeModel(ch, "openai", "unconfigured", c), false)
 })
 
 Deno.test("anthropic partial inherits openai discovered models", () => {
@@ -111,6 +116,11 @@ Deno.test("REJECT: openai without /v1/models and no manual models", () => {
 	const c = caps({ openai: probed({ endpoints: { chat: true } }) })
 	const res = validateChannel(ch, c)
 	assertEquals(res.ok, false)
+	assertEquals(res.details, [{
+		protocol: "openai",
+		code: "not_enumerable",
+		message: "OpenAI 源无 /v1/models 且未手动指定模型，无法枚举，已打回",
+	}])
 })
 
 Deno.test("ACCEPT: openai with /v1/models", () => {

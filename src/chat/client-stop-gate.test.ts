@@ -67,7 +67,7 @@ Deno.test({
 		assertEquals(html.includes('class="reasoning-control"'), false)
 		assertEquals(html.includes('class="reasoning-menu"'), false)
 		assertEquals(source.includes("showReasoningMenu"), false)
-		assertStringIncludes(html, 'class="settings-select"')
+		assertEquals(html.includes('class="settings-select"'), false)
 		assertStringIncludes(html, 'x-model="conversationTitle"')
 		assertStringIncludes(html, '@click.prevent="clearSystemPrompt()"')
 		assertStringIncludes(css, ".reasoning-options")
@@ -335,5 +335,57 @@ Deno.test({
 		assertStringIncludes(source, "removePref(this.pendingDraftKey(conversationId))")
 		assertStringIncludes(source, "this.acknowledgePendingComposer(this.currentMessages)")
 		assertStringIncludes(source, "stored.text.slice(0, MAX_PENDING_TEXT_CHARS)")
+	},
+})
+
+Deno.test({
+	name: "chat UI exposes the planned navigation, composer, metrics, and code ergonomics",
+	permissions: { read: true },
+	fn: async () => {
+		const [source, html, css] = await Promise.all([
+			Deno.readTextFile(new URL("../../ui/chat.js", import.meta.url)),
+			Deno.readTextFile(new URL("../../ui/chat.html", import.meta.url)),
+			Deno.readTextFile(new URL("../../ui/chat.css", import.meta.url)),
+		])
+
+		assertEquals(html.includes('class="topbar-model-select"'), false)
+		assertStringIncludes(html, 'class="custom-combobox-trigger"')
+		assertStringIncludes(html, 'role="combobox"')
+		assertStringIncludes(html, 'class="streaming-metrics-badge"')
+		assertStringIncludes(source, "startStreamingMetrics()")
+		assertStringIncludes(source, "recordStreamingDelta(text)")
+		assertStringIncludes(source, "estimateOutputTokens(text)")
+		assertStringIncludes(html, "输出 token 为实时估算，不作为计费依据")
+
+		assertStringIncludes(html, 'class="conv-search-box"')
+		assertStringIncludes(html, "groupedConversations")
+		assertStringIncludes(source, "get groupedConversations()")
+		for (const label of ["今天", "昨天", "过去 7 天", "更早"]) {
+			assertStringIncludes(source, `label: "${label}"`)
+		}
+		assertStringIncludes(html, 'class="sidebar-scrim"')
+
+		assertStringIncludes(html, '@dragenter.prevent="handleDragEnter($event)"')
+		assertStringIncludes(html, '@drop.prevent="handleDrop($event)"')
+		assertStringIncludes(html, '@paste="handlePaste($event)"')
+		assertStringIncludes(source, "acceptComposerFiles(files)")
+		assertStringIncludes(html, 'class="slash-command-menu"')
+		assertStringIncludes(source, "const SLASH_COMMANDS = [")
+		for (const command of ["/code", "/translate", "/summarize", "/explain", "/refactor"]) {
+			assertStringIncludes(source, `command: "${command}"`)
+		}
+		assertStringIncludes(html, 'class="composer-meta"')
+
+		assertStringIncludes(source, "const CODE_FOLD_LINES = 20")
+		assertStringIncludes(source, 'class="code-fold-toggle"')
+		assertStringIncludes(source, '"data-fold-key"')
+		assertStringIncludes(source, '"aria-expanded"')
+		assertStringIncludes(css, ".code-block.foldable pre")
+		assertStringIncludes(css, ".code-copy.copied")
+		assertStringIncludes(html, 'class="scroll-control scroll-top-btn"')
+		assertStringIncludes(html, 'class="scroll-control scroll-bottom-btn jump-latest"')
+		assertStringIncludes(source, "scrollToTop()")
+		assertStringIncludes(source, "this.pendingBelow = true")
+		assertStringIncludes(css, ".scroll-unread")
 	},
 })

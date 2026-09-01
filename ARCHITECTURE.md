@@ -4,8 +4,8 @@
 > 而非固定类型，将其路由到可用的上游渠道，必要时
 > 在协议之间做格式转换，并提供管理后台、计费/统计、插件、对话记录等能力。
 
-本项目是对旧实现的继续演进，但迁移已经结束：仓库里不再有 `heimdall/` 参考目录，
-`src/` 与 `ui/` 是唯一实现。运行时数据目录（`DATA_DIR`，默认 `./data`，已 gitignore）下若出现一份
+本项目是对旧实现的继续演进，但迁移已经结束：仓库里不再有 `heimdall/` 参考目录， `src/` 与 `ui/`
+是唯一实现。运行时数据目录（`DATA_DIR`，默认 `./data`，已 gitignore）下若出现一份
 旧代码快照，那是过期残留而**不是**事实来源——它的目录结构与转换层文件名都与本文档所述不一致，
 照它改代码只会改到一份谁都不加载的副本。
 
@@ -66,18 +66,18 @@ interface ChannelCompat {
 转换层职责单一、可组合，放在 `core/convert/`。**非流式与流式是两套代码**，按「产出哪种形状」
 而不是按「哪个方向」分文件：
 
-- `to-openai.ts`：产出 OpenAI Chat 形状的非流式转换——messages 请求 → chat 请求，以及
-  Anthropic 上游回包 → 交给客户端的 OpenAI 回包。
+- `to-openai.ts`：产出 OpenAI Chat 形状的非流式转换——messages 请求 → chat 请求，以及 Anthropic
+  上游回包 → 交给客户端的 OpenAI 回包。
 - `to-anthropic.ts`：反向，产出 Anthropic Messages 形状。
-- `stream.ts`：SSE 转换与它的派发口。与上面两个纯映射不同，这里是有状态事件机
-  （`OpenAIToAnthropic` / `AnthropicToOpenAI`）：消费解析后的上游事件、产出已编码的客户端帧，块
-  index 与 tool-call index 都要跨事件维护。`getStreamConverter()` 按 `inbound → target` 选一个，
-  Responses 那一对取自 `responses.ts`。
+- `stream.ts`：SSE 转换与它的派发口。与上面两个纯映射不同，这里是有状态事件机 （`OpenAIToAnthropic`
+  / `AnthropicToOpenAI`）：消费解析后的上游事件、产出已编码的客户端帧，块 index 与 tool-call index
+  都要跨事件维护。`getStreamConverter()` 按 `inbound → target` 选一个， Responses 那一对取自
+  `responses.ts`。
 - `responses.ts`：Chat ↔ Responses——`chatRequestToResponses`（顺带把图片上传成 `file_id`）、
   `responsesResponseToChat`，以及流式的 `ResponsesToChatStream`。
 - `shared.ts`：公共的角色/内容块/工具调用/用量字段映射。
-- `types.ts`：两种协议的请求/回包形状，只覆盖我们真的会转换的字段；`index.ts` 的 `getConverter()`
-  按 `inbound → target` 挑非流式转换对。
+- `types.ts`：两种协议的请求/回包形状，只覆盖我们真的会转换的字段；`index.ts` 的 `getConverter()` 按
+  `inbound → target` 挑非流式转换对。
 
 转换只是**格式映射**，工作量不大但必须细致：覆盖 system、多模态内容块、 tool_use /
 tool_result、stop_reason、流式增量帧、usage 字段。每个映射都配单测。
@@ -251,10 +251,10 @@ deadline，失败按 5min backoff 重试，只有所有 due channel 成功才写
 
 任何失败转换产生的 cooldown 都不低于 `MIN_COOLDOWN_MS`：写下即已过期的 cooldown 会被
 `promoteExpired` 立刻提升，刚失败的渠道在下一次选择就回到轮转，把硬失败上游变成热重试循环。
-`Retry-After: 0` 按「未设置」处理并回落到计算出的 backoff；管理员显式配置的
-`cooldownMs: 0` 则表示**完全不 bench**：失败渠道立即以较低优先级的 `uncertain` 状态回到路由池，
-且**不会**因连续失败升级为 `dead`——否则「不冷却」会在第 8 次 503 后变成 30 分钟空候选
-（`tried=[]` / `no available upstream`），与旋钮语义相反。
+`Retry-After: 0` 按「未设置」处理并回落到计算出的 backoff；管理员显式配置的 `cooldownMs: 0`
+则表示**完全不 bench**：失败渠道立即以较低优先级的 `uncertain` 状态回到路由池，
+且**不会**因连续失败升级为 `dead`——否则「不冷却」会在第 8 次 503 后变成 30 分钟空候选 （`tried=[]` /
+`no available upstream`），与旋钮语义相反。
 
 **限流维度**是**真实传输层 peer IP**，见 §3.7。
 
@@ -521,8 +521,8 @@ label 匹配的，重复的 label 等于一个谁都无法归属的答案。
 「解析不出可用模型就不提供」这一步——`schema()` 无条件返回，它是这一轮工具集里唯一如此的一个（工具集
 如何组装见 §3.5）。会让它消失的只有三件事，且三者都不是它自己的原因：`ToolRejectingModels`（某模型带
 `tools` 被 4xx 且错误文本确实在抱怨 tools 时，该模型此后不再收到任何工具）、轮数上限触顶时那个
-`toolsAllowed = false`——它是按整个 tools 数组撤回的，配图和反问一起没了——以及
-`WebToolAvailability` 那条通路整体不可用时并不影响它（那只撤回搜索、抓取与笔记）。
+`toolsAllowed = false`——它是按整个 tools 数组撤回的，配图和反问一起没了——以及 `WebToolAvailability`
+那条通路整体不可用时并不影响它（那只撤回搜索、抓取与笔记）。
 
 **它不是「执行完返回结果」，而是「结束这一轮」。** 这是与 `generate_image`
 根本不同的地方，也是整节的关键。配图工具在同一个 for 循环里执行完、把 `{role:"tool"}`
@@ -621,13 +621,13 @@ DOM 里消失，因为 CSS 靠 `:has()` 判断它们在不在：`x-show` 只是�
 **五个工具的提供条件与每 run 预算。** 预算属于这一次回答而不是某一次调用，所以它们记在 run 上、由
 `schema()` 读；花光时工具从下一轮的 offer 中撤回，而不是留在那里拒绝。
 
-| 工具           | 何时提供                                                        | 预算与上限                                                                               |
-| -------------- | --------------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
+| 工具           | 何时提供                                                        | 预算与上限                                                                                                                                                   |
+| -------------- | --------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `web_search`   | `webSearchEnabled` 的三态判定（见本节末）                       | 按轮补充：付费后端 `MAX_PAID_SEARCHES_PER_ROUND`（1）、抓取式 `MAX_SCRAPED_SEARCHES_PER_ROUND`（3）；每次至多 `MAX_WEB_SEARCH_RESULTS`（5）条，查询词 400 字 |
-| `fetch_url`    | `fetchUrlEnabled` 未显式关闭，**且**本轮已有可抓的 URL 或有搜索 | `MAX_PAGE_FETCHES_PER_RUN`（4）；单页正文 `MAX_TOOL_TEXT_CHARS`（20k 字），URL 2048 字   |
-| `current_time` | 无条件                                                          | 无——它不出网，也没有「读不到时间」的部署                                                 |
-| `remember`     | `memoryEnabled` 显式为真，且本 run 成功读出了笔记               | store 侧 `MAX_MEMORY_NOTES`（20）、单条 `MAX_MEMORY_NOTE_CHARS`（240 字）                |
-| `forget`       | 同上，且至少有一条可点名的笔记（含本轮刚存下的）                | 同上                                                                                     |
+| `fetch_url`    | `fetchUrlEnabled` 未显式关闭，**且**本轮已有可抓的 URL 或有搜索 | `MAX_PAGE_FETCHES_PER_RUN`（4）；单页正文 `MAX_TOOL_TEXT_CHARS`（20k 字），URL 2048 字                                                                       |
+| `current_time` | 无条件                                                          | 无——它不出网，也没有「读不到时间」的部署                                                                                                                     |
+| `remember`     | `memoryEnabled` 显式为真，且本 run 成功读出了笔记               | store 侧 `MAX_MEMORY_NOTES`（20）、单条 `MAX_MEMORY_NOTE_CHARS`（240 字）                                                                                    |
+| `forget`       | 同上，且至少有一条可点名的笔记（含本轮刚存下的）                | 同上                                                                                                                                                         |
 
 搜索与抓取的预算是**独立于轮数上限**存在的，因为轮数上限拦不住它们：轮数上限（只用非图工具时是
 `MAX_TEXT_TOOL_ROUNDS`（6），一旦涉及配图则收紧为 `MAX_IMAGE_TOOL_ROUNDS`（3））配上
@@ -696,15 +696,15 @@ Hostname` 的严格档，只放行 `public`。两档都拒 loopback 与 `.local`
 输入本身也先被切到 `MAX_EXTRACT_INPUT_CHARS`（1 MiB）。
 
 **HTML 页面如今走的是另一条路**：`readable-markdown.ts` 用真 DOM（`@b-fuze/deno-dom` +
-`@mozilla/readability`）按文本密度打分选出正文并转成 Markdown，因为 `html-text.ts`
-只能问「有没有 `<main>`/`<article>`」，而大量真实
-页面答否、于是回落到 `<body>`、把导航与 cookie 横幅摆在正文之前。这条路径**不在主线程上跑**：
-`extract-host.ts` 把它放进一个零权限 worker（入口 `extract-worker.ts`），提取跑在 body 读完之后、
-**在 fetch 的墙钟 deadline 之外**，而同步调用是打不断的——跨 worker 边界才有 `terminate()`
-这个能兑现 deadline 的手段。整个网关共用一个 worker（一个 fetch 一个的话每次都付约 200ms 冷启动），
-请求因此串行；超过 `SLOW_EXTRACT_WARN_MS`（1s）带着 URL 告警，否则一次卡住的提取与「网关挂了」在
-外部完全无法区分。非 HTML 的 body（JSON、Markdown）仍走 `html-text.ts` 的线性内联路径。
-字符集也照声明解码而不是一律按 UTF-8：GB18030/GBK 与 Shift_JIS 的页面按 UTF-8
+`@mozilla/readability`）按文本密度打分选出正文并转成 Markdown，因为 `html-text.ts` 只能问「有没有
+`<main>`/`<article>`」，而大量真实 页面答否、于是回落到 `<body>`、把导航与 cookie
+横幅摆在正文之前。这条路径**不在主线程上跑**： `extract-host.ts` 把它放进一个零权限 worker（入口
+`extract-worker.ts`），提取跑在 body 读完之后、 **在 fetch 的墙钟 deadline
+之外**，而同步调用是打不断的——跨 worker 边界才有 `terminate()` 这个能兑现 deadline
+的手段。整个网关共用一个 worker（一个 fetch 一个的话每次都付约 200ms 冷启动）， 请求因此串行；超过
+`SLOW_EXTRACT_WARN_MS`（1s）带着 URL 告警，否则一次卡住的提取与「网关挂了」在 外部完全无法区分。非
+HTML 的 body（JSON、Markdown）仍走 `html-text.ts` 的线性内联路径。 字符集也照声明解码而不是一律按
+UTF-8：GB18030/GBK 与 Shift_JIS 的页面按 UTF-8
 解出来是一堆替换字符，模型随后会把乱码当内容来推理，且读者看不到任何提示。
 
 **笔记是全局的，既不按用户也不按会话**（`store/memory.ts`）。不按用户，是因为这个代码库里**没有用户
@@ -1015,9 +1015,9 @@ heimdall-next/
 设计约束：单文件单一职责；避免 350 行的「上帝函数」（旧 `proxy.forward`）；
 纯逻辑（compat、convert、usage）与 IO（fetch、kv、sqlite）分离，便于测试。
 
-这条约束是**目标而非现状**：几个模块今天已经远超它，按体量依次是
-`chat/orchestrator.ts`（约 4600 行）、`store/chat.ts`（约 2100）、`proxy/forward.ts`（约 1430）、
-`core/probe/capability.ts`（约 1290）与 `api/admin/channels.ts`（约 1040），均待拆分。
+这条约束是**目标而非现状**：几个模块今天已经远超它，按体量依次是 `chat/orchestrator.ts`（约 4600
+行）、`store/chat.ts`（约 2100）、`proxy/forward.ts`（约 1430）、 `core/probe/capability.ts`（约
+1290）与 `api/admin/channels.ts`（约 1040），均待拆分。
 写在这里是为了本文档不暗示该规则已经守住——读到它们时应知道那是欠账，而不是可以照抄的先例。
 
 ---
@@ -1360,9 +1360,8 @@ bearer-等价的凭据送到最不可撤销的目的地。
 - **时间与取消**：一个渠道的 OpenAI/Anthropic、Azure deployment wave、模型发现和健康插件共享
   `CHANNEL_PROBE_TIMEOUT_MS`（45s，单个上游请求另受 `PROBE_TIMEOUT_MS` 30s 约束——探测的时限必须与
   数据面的量级相称，否则量到的是「这个渠道快不快」而不是「能不能用」；交互式调用方另传更短预算）
-  总墙钟 deadline；调用方的 `AbortSignal`
-  会联动取消上游请求。手动/后台 `probeOne` 在返回后再次检查 caller abort，取消结果不写入
-  capabilities 或 health。
+  总墙钟 deadline；调用方的 `AbortSignal` 会联动取消上游请求。手动/后台 `probeOne` 在返回后再次检查
+  caller abort，取消结果不写入 capabilities 或 health。
 - **结果**：写入 `capabilities`（与 health 分离存储），`core/compat.ts` 据此推导 effective level /
   endpoints / models。
 - **并发代际**：发布 capabilities、协议 health 和聚合 health 时同时检查 channel/versionstamp、旧

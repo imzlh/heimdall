@@ -126,7 +126,14 @@ export async function probeOne(
 		}
 		const transitionAt = Date.now()
 		const states = protocols.map((protocol, index) => {
-			const prior = protocolEntries[index].value ?? healthEntry.value
+			// A split-origin channel has independent health state per protocol. The
+			// aggregate row is a projection of those siblings, so using it as the
+			// initial state for a missing protocol row would import another origin's
+			// failure count/cooldown into this one. Keep the legacy aggregate fallback
+			// only for a channel that has a single protocol, where it is the old row
+			// for that same origin.
+			const prior = protocolEntries[index].value ??
+				(protocols.length === 1 ? healthEntry.value : null)
 			const protocolCaps = caps[protocol]
 			const next = protocolCaps?.reachable
 				? healthAfterSuccess(currentChannel.id, prior, { probe: true }, transitionAt)

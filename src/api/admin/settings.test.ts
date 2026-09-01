@@ -333,15 +333,18 @@ Deno.test({
 			assertEquals(custom.status, 200)
 			assertEquals((await getSettings()).imageGenerationModel, "custom-painter")
 
+			// Explicit operator pins are persisted even when discovery classifies the
+			// model as text-only or does not currently publish it. The catalog is
+			// advisory; runtime selection tests the configured id against the upstream.
 			for (const model of ["chat-only", "missing"]) {
-				const rejected = await app.request("/", {
+				const selected = await app.request("/", {
 					method: "PUT",
 					headers: { "content-type": "application/json" },
 					body: JSON.stringify({ imageGenerationModel: model }),
 				})
-				assertEquals(rejected.status, 400, model)
+				assertEquals(selected.status, 200, model)
+				assertEquals((await getSettings()).imageGenerationModel, model)
 			}
-			assertEquals((await getSettings()).imageGenerationModel, "custom-painter")
 
 			const disabled = await app.request("/", {
 				method: "PUT",
@@ -392,15 +395,15 @@ Deno.test({
 			assertEquals(disable.status, 200)
 			assertEquals((await getSettings()).imageGenerationEnabled, false)
 
-			// Naming a *different* unreachable model is still refused, so an operator
-			// who mistypes one learns immediately.
+			// A different unverified preference is also accepted directly. Discovery
+			// is advisory, so the operator pin must survive a stale or incomplete catalog.
 			const changed = await app.request("/", {
 				method: "PUT",
 				headers: { "content-type": "application/json" },
 				body: JSON.stringify({ imageGenerationModel: "typo-painter" }),
 			})
-			assertEquals(changed.status, 400)
-			assertEquals((await getSettings()).imageGenerationModel, "legacy-painter")
+			assertEquals(changed.status, 200)
+			assertEquals((await getSettings()).imageGenerationModel, "typo-painter")
 		} finally {
 			closeKv()
 		}

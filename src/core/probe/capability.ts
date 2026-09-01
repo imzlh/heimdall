@@ -9,6 +9,7 @@ import type {
 	ModelLimits,
 	ModelModality,
 	ProbedProtocol,
+	ProbeFailureCode,
 } from "../../types/capability.ts"
 import type { Channel } from "../../types/channel.ts"
 import { isServable, normalizeBaseUrl } from "../compat.ts"
@@ -16,7 +17,12 @@ import { drain, fetchWithTimeout, readResponseBody } from "../../util/http.ts"
 import { boundText, log, redactText, redactValues } from "../../util/log.ts"
 import { normalizeModelId, normalizeModelIds } from "../models/normalize.ts"
 import { modelIdLooksLikeImageGenerator } from "../models/discovery.ts"
-import { discoverChannelModels, probeChannelHealth } from "../../plugins/registry.ts"
+import {
+	discoverChannelModels,
+	getPlugin,
+	type ModelDiscoveryResult,
+	probeChannelHealth,
+} from "../../plugins/registry.ts"
 import { resolvePluginBaseUrl } from "../../plugins/context.ts"
 import { buildUpstreamTarget, transportConfiguredModels } from "../upstream-transport.ts"
 
@@ -933,6 +939,7 @@ async function probeOpenAI(
 			upstream: upstreamMessages,
 		})
 	}
+	const failure = reachable ? undefined : unreachableReason(inference, upstreamMessages)
 	return {
 		reachable,
 		endpoints,
@@ -940,7 +947,8 @@ async function probeOpenAI(
 		modelModalities: models.modelModalities,
 		modelLimits: models.modelLimits,
 		modelsUnreadable: models.unreadable,
-		error: reachable ? undefined : unreachableReason(inference, upstreamMessages),
+		error: failure?.message,
+		errorCode: failure?.code,
 	}
 }
 
@@ -986,6 +994,10 @@ async function probeAnthropic(
 		models: models.exists,
 	}
 	const reachable = messages.existence === "exists"
+	const failure = reachable ? undefined : unreachableReason(
+		[messages.existence],
+		messages.message ? [messages.message] : [],
+	)
 	return {
 		reachable,
 		endpoints,
@@ -993,9 +1005,8 @@ async function probeAnthropic(
 		modelModalities: models.modelModalities,
 		modelLimits: models.modelLimits,
 		modelsUnreadable: models.unreadable,
-		error: reachable
-			? undefined
-			: unreachableReason([messages.existence], messages.message ? [messages.message] : []),
+		error: failure?.message,
+		errorCode: failure?.code,
 	}
 }
 
@@ -1046,11 +1057,48 @@ function carryForwardModels(
 function failedProbe(err: unknown): ProbedProtocol {
 	// A probe that never completed says nothing about the model listing either, so
 	// the previous one is still the best available answer.
-	return { reachable: false, endpoints: {}, modelsUnreadable: true, error: String(err) }
+	//
+	// `probe_incomplete` rather than an upstream verdict: nothing here observed the
+	// upstream refusing anything. Reporting this as unreachable-by-the-upstream
+	// sent operators to check a credential when the real cause was a probe budget
+	// too tight for a slow origin.
+	return {
+		reachable: false,
+		endpoints: {},
+		modelsUnreadable: true,
+		error: String(err),
+		errorCode: "probe_incomplete",
+	}
 }
 
 function mergeModels(existing: string[] | undefined, discovered: string[]): string[] {
 	return [...new Set([...(existing ?? []), ...discovered])]
+}
+
+/**
+ * Record whether the configured custom catalogue answered, so a rejected save can
+ * name it.
+ *
+ * A plugin catalogue failure is intentionally non-fatal for routing, which is
+ * exactly what made it invisible: the channel kept whatever `/v1/models` gave
+ * (often nothing), validation said "无法枚举", and the mistyped `models_url` or
+ * the panel answering 403 was never mentioned. Only the fact and the registry's
+ * already-redacted reason are stored — the raw upstream body never reaches here,
+ * because a panel token in it would then be handed to the admin API.
+ *
+ * Written for every channel that configured the hook, success included: an
+ * operator debugging a model list needs to distinguish "the catalogue was read
+ * and had nothing new" from "the catalogue was never read".
+ */
+function recordModelDiscovery(
+	channel: Channel,
+	caps: ChannelCapabilities,
+	result: ModelDiscoveryResult,
+): void {
+	const pluginId = channel.pluginId
+	if (!pluginId || !getPlugin(pluginId)?.discoverModels) return
+	const ok = !result.error && result.models !== null
+	caps.modelDiscovery = { pluginId, ok, error: result.error }
 }
 
 /**
@@ -1109,6 +1157,10 @@ function mergePluginHealth(
 		if (result.healthy && current.error === "upstream authentication rejected") continue
 		current.reachable = result.healthy
 		current.error = result.healthy ? undefined : error
+		// Cleared together with `error`: a stale code left behind on a protocol the
+		// hook just declared healthy would have the UI explain a failure that is no
+		// longer recorded anywhere else.
+		current.errorCode = result.healthy ? undefined : "plugin_unhealthy"
 	}
 }
 
@@ -1138,7 +1190,7 @@ export async function probeChannel(
 
 	let openaiResult: ProbedProtocol | undefined
 	let anthropicResult: ProbedProtocol | undefined
-	let pluginModelsResult: string[] | null = null
+	let pluginModelsResult: Awaited<ReturnType<typeof discoverChannelModels>> = { models: null }
 	let pluginModelsSettled = false
 	let pluginHealthResult: Awaited<ReturnType<typeof probeChannelHealth>> = null
 	let pluginHealthSettled = false
@@ -1219,7 +1271,10 @@ export async function probeChannel(
 			: undefined,
 		error: outcome === "aborted" ? stopMessage : undefined,
 	}
-	if (pluginModelsSettled) mergePluginModels(channel, caps, pluginModelsResult)
+	if (pluginModelsSettled) {
+		recordModelDiscovery(channel, caps, pluginModelsResult)
+		mergePluginModels(channel, caps, pluginModelsResult.models)
+	}
 	if (pluginHealthSettled) mergePluginHealth(channel, caps, pluginHealthResult)
 	carryForwardModels(caps, options.previous)
 	log.info("probed channel capabilities", {
@@ -1240,11 +1295,15 @@ export async function probeChannel(
  * reported as "authentication rejected", sending the operator to check a
  * credential that was never the problem — and a channel rejected at save time
  * serves no request that would log the truth later.
+ *
+ * Returns the code alongside the prose so both come from this one ranking. Two
+ * independent classifications of the same tally would drift, and the drift would
+ * show up as a UI hint contradicting the message printed next to it.
  */
 function unreachableReason(
 	inference: readonly Existence[],
 	upstreamMessages: readonly string[],
-): string {
+): { code: ProbeFailureCode; message: string } {
 	const tally = (kind: Existence) => inference.filter((result) => result === kind).length
 	const exhausted = tally("exhausted")
 	const unauthorized = tally("unauthorized")
@@ -1254,22 +1313,34 @@ function unreachableReason(
 	// endpoints answer 200 with a status envelope while one reports a spent quota
 	// is misconfigured, not throttled, and naming the minority reason sends the
 	// operator to fix the wrong thing.
+	let code: ProbeFailureCode
 	let reason: string
 	if (exhausted > 0 && exhausted >= unavailable + errored && exhausted >= unauthorized) {
+		code = "quota_exhausted"
 		reason = "upstream quota is exhausted for now"
 	} else if (unauthorized > 0 && unauthorized >= unavailable + errored) {
+		// Covers a rejected credential AND an origin that refuses probe-shaped
+		// requests, because 403 lands on `unauthorized` too. Deliberately not used
+		// to gate the manual override in `save.ts`: see `ProbeFailureCode`.
+		code = "auth_rejected"
 		reason = "upstream authentication rejected"
 	} else if (unavailable > 0) {
 		// The common shape behind this: HTTP 200 carrying a status envelope instead
 		// of a completion, which is what a retired or unrouted endpoint returns.
+		code = "no_usable_completion"
 		reason = "upstream endpoints did not answer with a usable completion"
 	} else if (errored > 0) {
+		code = "endpoints_unreachable"
 		reason = "upstream inference endpoints could not be reached"
 	} else {
+		code = "endpoints_unreachable"
 		reason = "upstream inference endpoints are unavailable"
 	}
 	// The upstream's own words are the part an operator can act on.
-	return upstreamMessages.length > 0 ? `${reason}: ${upstreamMessages.join(" | ")}` : reason
+	const message = upstreamMessages.length > 0
+		? `${reason}: ${upstreamMessages.join(" | ")}`
+		: reason
+	return { code, message }
 }
 
 /** Endpoints an OpenAI-compatible deployment probe classifies. */

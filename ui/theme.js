@@ -8,4 +8,8 @@
 //
 // Must stay a blocking script in `<head>`: applied any later, the page paints in
 // the default theme first and a dark-theme reader gets a white flash.
-document.documentElement.setAttribute("data-theme", localStorage.getItem("hm_theme") || "dark")
+let initialTheme = "dark"
+try {
+	initialTheme = localStorage.getItem("hm_theme") === "light" ? "light" : "dark"
+} catch { /* storage may be blocked by privacy settings */ }
+document.documentElement.setAttribute("data-theme", initialTheme)

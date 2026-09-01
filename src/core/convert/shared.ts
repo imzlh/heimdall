@@ -195,9 +195,9 @@ export function anthropicStopToOpenAI(
 
 /** Parse a `data:<mime>;base64,<data>` URL into an Anthropic base64 source. */
 export function parseDataUrl(url: string): { media_type: string; data: string } | null {
-	const m = /^data:([^;,]+);base64,(.*)$/s.exec(url)
+	const m = /^data:([^;,]+);base64,(.*)$/is.exec(url)
 	if (!m) return null
-	return { media_type: m[1], data: m[2] }
+	return { media_type: m[1].toLowerCase(), data: m[2] }
 }
 
 export function antImageSourceToUrl(source: AntImageSource): string {
@@ -222,6 +222,9 @@ export function urlToAntImageSource(url: string): AntImageSource {
 			throw new Error(
 				"image_url is a malformed data URL (expected data:<mime>;base64,<data>)",
 			)
+		}
+		if (!parsed.media_type.startsWith("image/")) {
+			throw new Error("image_url data URL must use an image/* MIME type")
 		}
 		return { type: "base64", ...parsed }
 	}

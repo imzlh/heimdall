@@ -98,6 +98,19 @@ export function classifyFailure(
 ): { kind: FailureKind; dead: boolean } {
 	const s = info.status
 	if (s === 429) return { kind: "rate_limit", dead: false }
+	if (s === 402) {
+		// Payment Required is about the gateway operator's upstream account, never
+		// the end client's request. Only an explicit quota code is temporary; card,
+		// subscription, and other billing failures need the persistent-fault path.
+		return info.quotaExhausted ? { kind: "rate_limit", dead: false } : { kind: "auth", dead: true }
+	}
+	if (s === 407) {
+		// Proxy authentication is channel transport configuration. The public
+		// client cannot repair it and the `treat401AsCooldown` compatibility escape
+		// hatch must not keep a broken proxy credential in hot rotation.
+		return { kind: "auth", dead: true }
+	}
+	if (s === 421) return { kind: "network", dead: false }
 	if (s === 401 || s === 403) {
 		// An upstream that answers with an auth status but declares a quota problem
 		// in its body is rate limited, not misconfigured. Shared free pools do this:

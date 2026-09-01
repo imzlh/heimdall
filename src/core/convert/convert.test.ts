@@ -1,4 +1,4 @@
-import { assertEquals, assertThrows } from "@std/assert"
+import { assertEquals, assertRejects, assertThrows } from "@std/assert"
 import type { AntRequest, AntResponse, OAIChatRequest, OAIChatResponse } from "./types.ts"
 import {
 	anthropicRequestToOpenAI,
@@ -60,6 +60,24 @@ Deno.test("openai chat -> responses: images become uploaded file ids", async () 
 	assertEquals((out.input as Array<Record<string, unknown>>)[0].content, [
 		{ type: "input_text", text: "look" },
 		{ type: "input_image", file_id: "file_1" },
+	])
+})
+
+Deno.test("openai chat -> responses: remote images stay remote", async () => {
+	let uploaded = false
+	const out = await chatRequestToResponses({
+		model: "m",
+		messages: [{
+			role: "user",
+			content: [{ type: "image_url", image_url: { url: " https://example.com/cat.png " } }],
+		}],
+	}, () => {
+		uploaded = true
+		return Promise.resolve("unexpected")
+	})
+	assertEquals(uploaded, false)
+	assertEquals((out.input as Array<Record<string, unknown>>)[0].content, [
+		{ type: "input_image", image_url: "https://example.com/cat.png" },
 	])
 })
 
@@ -139,6 +157,39 @@ Deno.test("openai->anthropic: an unusable image_url is rejected, not forwarded",
 			`expected a rejection for ${JSON.stringify(url)}`,
 		)
 	}
+})
+
+Deno.test("image data URLs require an image MIME type and accept case variants", async () => {
+	const req = (url: string): OAIChatRequest => ({
+		model: "m",
+		messages: [{
+			role: "user",
+			content: [{ type: "image_url", image_url: { url } }] as never,
+		}],
+	})
+	assertThrows(
+		() => openAIRequestToAnthropic(req("data:text/plain;base64,AAAA")),
+		Error,
+		"image_url data URL must use an image/* MIME type",
+	)
+	const converted = openAIRequestToAnthropic(req("data:IMAGE/PNG;BASE64,AAAA"))
+	const block = (converted.messages[0].content as unknown as Array<Record<string, unknown>>)[0]
+	assertEquals(block, {
+		type: "image",
+		source: { type: "base64", media_type: "image/png", data: "AAAA" },
+	})
+	await assertRejects(
+		() =>
+			chatRequestToResponses({
+				model: "m",
+				messages: [{
+					role: "user",
+					content: [{ type: "image_url", image_url: { url: "data:text/plain;base64,AAAA" } }],
+				}],
+			}, () => Promise.resolve("unused")),
+		Error,
+		"Responses image input must use an image/* MIME type",
+	)
 })
 
 Deno.test("anthropic->openai: tool_use becomes tool_calls, tool_result becomes tool message", () => {

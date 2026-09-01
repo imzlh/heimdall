@@ -11,6 +11,9 @@ const renderer = new marked.Renderer()
 const copyPayloads = new Map()
 let copyKeySeq = 0
 const MAX_COPY_PAYLOADS = 500
+const foldableCodeKeys = new Map()
+const expandedCodeKeys = new Set()
+const CODE_FOLD_LINES = 20
 
 /**
  * Marked <=12 calls renderer.code(code, infostring); newer releases pass one
@@ -26,12 +29,18 @@ renderer.code = (codeOrToken, legacyLang) => {
 	// An info string may contain metadata after the language name. Highlight.js
 	// only accepts the first word as a language id.
 	const requestedLanguage = info.split(/\s+/, 1)[0]
-	const language = requestedLanguage && hljs.getLanguage(requestedLanguage)
+	// Highlight.js is an optional CDN enhancement. A failed download must leave
+	// code readable as escaped plaintext rather than throwing during rendering.
+	const highlighter = globalThis.hljs
+	const language = requestedLanguage && typeof highlighter?.getLanguage === "function" &&
+			highlighter.getLanguage(requestedLanguage)
 		? requestedLanguage
 		: "plaintext"
 	const highlighted = language === "plaintext"
 		? escHtml(text)
-		: hljs.highlight(text, { language }).value
+		: typeof highlighter?.highlight === "function"
+		? highlighter.highlight(text, { language }).value
+		: escHtml(text)
 	// The text to copy is held here rather than in a DOM attribute. Markdown
 	// rendering passes a model's raw HTML through, and the sanitizer admits
 	// `button`, `class` and `data-*`, so a model could otherwise emit its own
@@ -44,7 +53,19 @@ renderer.code = (codeOrToken, legacyLang) => {
 		const oldest = copyPayloads.keys().next().value
 		if (oldest !== undefined) copyPayloads.delete(oldest)
 	}
-	return `<div class="code-block">
+	const lineCount = text ? text.split("\n").length : 1
+	const foldKey = `f${hashText(`${language}\u0000${text}`)}`
+	const foldable = lineCount > CODE_FOLD_LINES
+	if (foldable) foldableCodeKeys.set(foldKey, lineCount)
+	if (foldableCodeKeys.size > MAX_COPY_PAYLOADS) {
+		const oldest = foldableCodeKeys.keys().next().value
+		if (oldest !== undefined) {
+			foldableCodeKeys.delete(oldest)
+			expandedCodeKeys.delete(oldest)
+		}
+	}
+	const expanded = foldable && expandedCodeKeys.has(foldKey)
+	return `<div class="code-block${foldable ? " foldable" : ""}${expanded ? " is-expanded" : ""}">
         <div class="code-header">
             <span class="code-lang">${escHtml(info || language)}</span>
             <button class="code-copy" data-copy-key="${
@@ -54,6 +75,17 @@ renderer.code = (codeOrToken, legacyLang) => {
 		</button>
         </div>
         <pre><code class="hljs language-${escAttr(language)}">${highlighted}</code></pre>
+		${
+		foldable
+			? `<button class="code-fold-toggle" data-fold-key="${
+				escAttr(foldKey)
+			}" type="button" aria-expanded="${expanded ? "true" : "false"}" aria-label="${
+				expanded ? "折叠代码" : `展开 ${lineCount} 行代码`
+			}"><span>${
+				expanded ? "折叠代码" : `展开代码（${lineCount} 行）`
+			}</span><span class="code-fold-chevron" aria-hidden="true"></span></button>`
+			: ""
+	}
     </div>`
 }
 
@@ -99,6 +131,23 @@ document.addEventListener("click", (event) => {
 	}).catch(() => {})
 })
 
+document.addEventListener("click", (event) => {
+	const button = event.target.closest?.(".code-fold-toggle")
+	if (!button) return
+	const key = button.dataset.foldKey ?? ""
+	const lineCount = foldableCodeKeys.get(key)
+	const block = button.closest(".code-block.foldable")
+	if (!lineCount || !block) return
+	const expanded = !block.classList.contains("is-expanded")
+	block.classList.toggle("is-expanded", expanded)
+	button.setAttribute("aria-expanded", expanded ? "true" : "false")
+	button.setAttribute("aria-label", expanded ? "折叠代码" : `展开 ${lineCount} 行代码`)
+	const label = button.querySelector("span")
+	if (label) label.textContent = expanded ? "折叠代码" : `展开代码（${lineCount} 行）`
+	if (expanded) expandedCodeKeys.add(key)
+	else expandedCodeKeys.delete(key)
+})
+
 // ── Tunables ────────────────────────────────────────────────────────────────
 
 /** Bounded reconnect budget for an unexpected drop during a live run. */
@@ -133,6 +182,39 @@ const MAX_ASK_ANSWER_CHARS = 2000
 /** Only these render inline server-side, so reject the rest before uploading. */
 const ACCEPTED_ASSET_TYPES = ["image/png", "image/jpeg", "image/webp", "image/gif"]
 const ACCEPTED_ASSET_LABEL = "PNG / JPEG / WebP / GIF"
+
+const SLASH_COMMANDS = [
+	{
+		command: "/code",
+		label: "分析代码",
+		description: "定位问题、解释原因并给出修改建议",
+		prompt: "请分析下面的代码，指出问题、解释原因，并给出可直接采用的修改方案：\n\n",
+	},
+	{
+		command: "/translate",
+		label: "翻译内容",
+		description: "保留原意、结构和专业术语",
+		prompt: "请翻译下面的内容，保留原意、结构和专业术语：\n\n",
+	},
+	{
+		command: "/summarize",
+		label: "总结内容",
+		description: "提炼结论、要点与待办事项",
+		prompt: "请总结下面的内容，提炼关键结论、重要细节和待办事项：\n\n",
+	},
+	{
+		command: "/explain",
+		label: "解释概念",
+		description: "从直观理解到关键细节",
+		prompt: "请解释下面的概念，先给直观理解，再说明关键细节并提供一个例子：\n\n",
+	},
+	{
+		command: "/refactor",
+		label: "重构代码",
+		description: "保持行为不变并提升可维护性",
+		prompt: "请重构下面的代码，保持行为不变，并说明可维护性、性能或安全性方面的改进：\n\n",
+	},
+]
 
 // ── Preference Persistence ──────────────────────────────────────────────────
 
@@ -291,6 +373,14 @@ function isTransientErrorMessage(message) {
 /** Translate transport failures into actionable Chinese copy. */
 function httpErrorText(status, detail = "", retryAfter = null) {
 	const wait = Number(retryAfter)
+	const detailText = String(detail).toLowerCase()
+	const upstreamShapeFailure = status === 502 && (
+		detailText.includes("incompatible response") ||
+		detailText.includes("invalid json") ||
+		detailText.includes("empty response") ||
+		detailText.includes("no completion") ||
+		detailText.includes("response conversion failed")
+	)
 	// Both statuses can carry a gateway refusal: a pool that is entirely rate
 	// limited answers 429, everything else answers 503.
 	const refusal = status === 503 || status === 429 ? upstreamRefusalText(detail) : ""
@@ -321,7 +411,9 @@ function httpErrorText(status, detail = "", retryAfter = null) {
 		// is the right thing to check for only one of them.
 		? (refusal
 			? `服务不可用：${refusal}`
-			: "服务不可用：当前没有可用渠道，请检查渠道是否启用/健康后重试")
+			: "服务暂时不可用，请稍后重试；如果问题持续，请联系管理员检查服务配置。")
+		: upstreamShapeFailure
+		? "上游返回了无法识别的结果：请检查渠道协议、模型与端点配置"
 		: status === 502 || status === 504
 		? "上游无响应：网关超时，请稍后重试"
 		: status >= 500
@@ -329,7 +421,7 @@ function httpErrorText(status, detail = "", retryAfter = null) {
 		: `请求失败（HTTP ${status}）`
 	// Recognised refusals are already stated in full above; appending the English
 	// original would only repeat it. An unrecognised detail still gets shown.
-	const extra = refusal ? "" : detail ? detail.slice(0, 160) : ""
+	const extra = refusal || upstreamShapeFailure ? "" : detail ? detail.slice(0, 160) : ""
 	return extra && !base.includes(extra) ? `${base}（${extra}）` : base
 }
 
@@ -471,6 +563,7 @@ function normalizeComposerAssets(assets) {
 function chat() {
 	return {
 		conversations: [],
+		searchQuery: "",
 		currentId: null,
 		currentConv: null,
 		model: "",
@@ -484,7 +577,14 @@ function chat() {
 		selectedAssets: [],
 		uploadingAssets: false,
 		uploadFailures: [],
+		dragActive: false,
+		dragDepth: 0,
+		slashOpen: false,
+		slashQuery: "",
+		slashIndex: 0,
 		modelList: [],
+		modelPickerOpen: false,
+		modelPickerIndex: 0,
 		modelsFailed: false,
 		loading: true,
 		conversationLoading: false,
@@ -527,7 +627,20 @@ function chat() {
 		pendingComposer: null,
 		atBottom: true,
 		pendingBelow: false,
+		canScrollTop: false,
 		scrollBound: false,
+		streamingMetrics: {
+			active: false,
+			settled: false,
+			tokenCount: 0,
+			tokensPerSec: 0,
+			elapsedSec: 0,
+		},
+		streamingMetricsText: "",
+		streamingMetricsStartedAt: 0,
+		streamingMetricsFirstTokenAt: 0,
+		streamingMetricsTimer: null,
+		streamingMetricsHideTimer: null,
 		askDockResizeTimer: null,
 		badFrames: 0,
 		badFrameNotifiedAt: 0,
@@ -541,6 +654,14 @@ function chat() {
 		async init() {
 			document.documentElement.dataset.chatRuntime = "ready"
 			document.documentElement.classList.remove("chat-runtime-failed")
+			const lucideRuntime = document.getElementById("chat-lucide-runtime")
+			if (!globalThis.lucide && lucideRuntime) {
+				lucideRuntime.addEventListener(
+					"load",
+					() => this.$nextTick(() => globalThis.lucide?.createIcons()),
+					{ once: true },
+				)
+			}
 			this.theme = readPref("hm_theme", "dark") === "light" ? "light" : "dark"
 			this.model = readPref("hm_model", "")
 			this.systemPrompt = ""
@@ -564,6 +685,13 @@ function chat() {
 			this.$nextTick(() => {
 				this.bindScrollTracking()
 			})
+			globalThis.addEventListener("storage", (event) => {
+				if (event.key !== "hm_theme") return
+				const nextTheme = event.newValue === "light" ? "light" : "dark"
+				if (nextTheme === this.theme) return
+				this.theme = nextTheme
+				this.applyTheme()
+			})
 			globalThis.addEventListener("online", () => {
 				if (this.connection === "failed") this.retryConnection()
 			})
@@ -574,7 +702,9 @@ function chat() {
 			try {
 				const data = await apiChat("/api/chat/models")
 				this.modelList = Array.isArray(data.data)
-					? data.data.map((m) => ({ id: m.id, name: m.id }))
+					? data.data
+						.filter((m) => m?.id && m.id !== "选择模型")
+						.map((m) => ({ id: m.id, name: m.id }))
 					: []
 				this.reconcileSelectedModel()
 			} catch {
@@ -598,6 +728,97 @@ function chat() {
 			return true
 		},
 
+		selectedModelLabel() {
+			const selected = this.modelList.find((item) => item.id === this.model)
+			if (selected) return selected.name
+			if (this.modelsFailed) return "模型加载失败"
+			return this.modelList.length === 0 ? "暂无可用模型" : "选择模型"
+		},
+
+		openModelPicker(index) {
+			if (this.modelList.length === 0) return
+			const selectedIndex = this.modelList.findIndex((item) => item.id === this.model)
+			this.modelPickerIndex = index ?? Math.max(0, selectedIndex)
+			this.modelPickerOpen = true
+			this.$nextTick(() => {
+				document.getElementById(`topbar-model-option-${this.modelPickerIndex}`)?.scrollIntoView({
+					block: "nearest",
+				})
+			})
+		},
+
+		closeModelPicker() {
+			this.modelPickerOpen = false
+		},
+
+		toggleModelPicker() {
+			if (this.modelPickerOpen) this.closeModelPicker()
+			else this.openModelPicker()
+		},
+
+		moveModelPickerSelection(delta) {
+			if (!this.modelList.length) return
+			this.modelPickerIndex = Math.min(
+				this.modelList.length - 1,
+				Math.max(0, this.modelPickerIndex + delta),
+			)
+			this.$nextTick(() => {
+				document.getElementById(`topbar-model-option-${this.modelPickerIndex}`)?.scrollIntoView({
+					block: "nearest",
+				})
+			})
+		},
+
+		selectModel(id) {
+			if (!this.modelList.some((item) => item.id === id)) return
+			const changed = this.model !== id
+			this.model = id
+			this.closeModelPicker()
+			if (changed) this.scheduleSettingsSave(0)
+			this.$nextTick(() => this.$refs.modelCombobox?.focus())
+		},
+
+		handleModelPickerKeydown(event) {
+			switch (event.key) {
+				case "ArrowDown":
+					event.preventDefault()
+					if (!this.modelPickerOpen) this.openModelPicker()
+					else this.moveModelPickerSelection(1)
+					break
+				case "ArrowUp":
+					event.preventDefault()
+					if (!this.modelPickerOpen) this.openModelPicker(this.modelList.length - 1)
+					else this.moveModelPickerSelection(-1)
+					break
+				case "Home":
+					event.preventDefault()
+					this.openModelPicker(0)
+					break
+				case "End":
+					event.preventDefault()
+					this.openModelPicker(this.modelList.length - 1)
+					break
+				case "Enter":
+				case " ":
+					event.preventDefault()
+					if (this.modelPickerOpen) {
+						const active = this.modelList[this.modelPickerIndex]
+						if (active) this.selectModel(active.id)
+					} else this.openModelPicker()
+					break
+				case "Escape":
+					if (this.modelPickerOpen) {
+						event.preventDefault()
+						event.stopPropagation()
+						this.closeModelPicker()
+					}
+					break
+				case "Tab":
+					this.closeModelPicker()
+					break
+			}
+		},
+
 		handleGlobalEscape() {
 			if (this.imagePreview.open) {
 				this.closeImagePreview()
@@ -605,6 +826,11 @@ function chat() {
 			}
 			if (this.editor.open) {
 				this.closeMessageEditor()
+				return
+			}
+			if (this.slashOpen) {
+				this.closeSlashMenu()
+				this.$nextTick(() => this.$refs.inputEl?.focus())
 				return
 			}
 			if (this.showMoreMenu) {
@@ -720,6 +946,8 @@ function chat() {
 			this.animateListRemoval(this.$refs.uploadFailureStrip, () => {
 				this.uploadFailures = []
 			})
+			this.closeSlashMenu()
+			this.resetStreamingMetrics()
 			this.currentId = id
 			this.error = ""
 			this.lastNotice = ""
@@ -1103,6 +1331,47 @@ function chat() {
 
 		get currentMessages() {
 			return this.currentConv?.messages || []
+		},
+
+		get groupedConversations() {
+			const query = this.searchQuery.trim().toLocaleLowerCase("zh-CN")
+			const filtered = query
+				? this.conversations.filter((conversation) =>
+					String(conversation.title || "").toLocaleLowerCase("zh-CN").includes(query)
+				)
+				: this.conversations
+			const today = new Date()
+			today.setHours(0, 0, 0, 0)
+			const yesterday = new Date(today)
+			yesterday.setDate(yesterday.getDate() - 1)
+			const previousWeek = new Date(today)
+			previousWeek.setDate(previousWeek.getDate() - 7)
+			const groups = [
+				{ key: "today", label: "今天", conversations: [] },
+				{ key: "yesterday", label: "昨天", conversations: [] },
+				{ key: "week", label: "过去 7 天", conversations: [] },
+				{ key: "older", label: "更早", conversations: [] },
+			]
+			for (const conversation of filtered) {
+				const updatedAt = Number(conversation.updatedAt) || 0
+				const group = updatedAt >= today.getTime()
+					? groups[0]
+					: updatedAt >= yesterday.getTime()
+					? groups[1]
+					: updatedAt >= previousWeek.getTime()
+					? groups[2]
+					: groups[3]
+				group.conversations.push(conversation)
+			}
+			return groups.filter((group) => group.conversations.length > 0)
+		},
+
+		get slashSuggestions() {
+			const query = this.slashQuery.toLocaleLowerCase("zh-CN")
+			return SLASH_COMMANDS.filter((item) =>
+				!query || item.command.slice(1).includes(query) ||
+				item.label.toLocaleLowerCase("zh-CN").includes(query)
+			)
 		},
 
 		get pendingAskPart() {
@@ -1514,10 +1783,12 @@ function chat() {
 					webSearch: this.webSearch,
 					askResponse: { requestId: part.requestId, answers },
 				}))
+				this.startStreamingMetrics()
 				this.saveDraft()
 				this.setConnection("online")
 			} catch {
 				this.streaming = false
+				this.finishStreamingMetrics()
 				this.setNotice("回答未发送，请检查连接后重试")
 			}
 		},
@@ -1570,12 +1841,6 @@ function chat() {
 
 		applyTheme() {
 			document.documentElement.setAttribute("data-theme", this.theme)
-			const darkLink = document.getElementById("hljs-dark")
-			const lightLink = document.getElementById("hljs-light")
-			if (darkLink && lightLink) {
-				darkLink.disabled = this.theme === "light"
-				lightLink.disabled = this.theme === "dark"
-			}
 			this.$nextTick(() => globalThis.lucide?.createIcons())
 		},
 
@@ -1584,7 +1849,54 @@ function chat() {
 		async chooseFiles(event) {
 			const files = Array.from(event.target.files || [])
 			event.target.value = ""
-			if (!files.length || this.uploadingAssets || this.streaming || this.pendingComposer) return
+			await this.acceptComposerFiles(files)
+		},
+
+		handleDragEnter(event) {
+			if (this.streaming || this.uploadingAssets || this.pendingComposer || this.pendingAskPart) {
+				return
+			}
+			const types = Array.from(event.dataTransfer?.types || [])
+			if (!types.includes("Files")) return
+			this.dragDepth += 1
+			this.dragActive = true
+		},
+
+		handleDragLeave() {
+			this.dragDepth = Math.max(0, this.dragDepth - 1)
+			if (this.dragDepth === 0) this.dragActive = false
+		},
+
+		handleDragOver(event) {
+			if (event.dataTransfer) event.dataTransfer.dropEffect = "copy"
+		},
+
+		async handleDrop(event) {
+			this.dragActive = false
+			this.dragDepth = 0
+			await this.acceptComposerFiles(Array.from(event.dataTransfer?.files || []))
+		},
+
+		async handlePaste(event) {
+			const itemFiles = Array.from(event.clipboardData?.items || [])
+				.filter((item) => item.kind === "file" && item.type.startsWith("image/"))
+				.map((item) => item.getAsFile())
+				.filter(Boolean)
+			const files = itemFiles.length
+				? itemFiles
+				: Array.from(event.clipboardData?.files || []).filter((file) =>
+					file.type.startsWith("image/")
+				)
+			if (!files.length) return
+			event.preventDefault()
+			await this.acceptComposerFiles(files)
+		},
+
+		async acceptComposerFiles(files) {
+			if (
+				!files.length || this.uploadingAssets || this.streaming || this.pendingComposer ||
+				this.pendingAskPart
+			) return
 			this.error = ""
 			const rejected = []
 			const accepted = []
@@ -1749,10 +2061,72 @@ function chat() {
 
 		// ── Composer ────────────────────────────────────────────────────────
 
+		handleComposerInput(element) {
+			this.autoResize(element)
+			this.saveDraft()
+			const match = this.input.match(/^\/([^\s\n]*)$/)
+			if (!match || this.pendingAskPart) {
+				this.closeSlashMenu()
+				return
+			}
+			this.slashQuery = match[1]
+			this.slashOpen = true
+			this.slashIndex = Math.min(this.slashIndex, Math.max(0, this.slashSuggestions.length - 1))
+		},
+
+		closeSlashMenu() {
+			this.slashOpen = false
+			this.slashQuery = ""
+			this.slashIndex = 0
+		},
+
+		moveSlashSelection(delta) {
+			const count = this.slashSuggestions.length
+			if (!count) return
+			this.slashIndex = (this.slashIndex + delta + count) % count
+			this.$nextTick(() => {
+				document.getElementById(`slash-command-${this.slashIndex}`)?.scrollIntoView({
+					block: "nearest",
+				})
+			})
+		},
+
+		applySlashCommand(item) {
+			if (!item) return
+			this.input = item.prompt
+			this.closeSlashMenu()
+			this.saveDraft()
+			this.$nextTick(() => {
+				const element = this.$refs.inputEl
+				this.autoResize(element)
+				if (!element) return
+				element.focus()
+				element.selectionStart = element.selectionEnd = this.input.length
+			})
+		},
+
 		handleComposerKeydown(event) {
 			// keyCode 229 and isComposing both mark an active IME composition:
 			// committing a candidate with Enter must never send the message.
-			if (event.key !== "Enter" || event.isComposing || event.keyCode === 229) return
+			if (event.isComposing || event.keyCode === 229) return
+			if (this.slashOpen) {
+				if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+					event.preventDefault()
+					this.moveSlashSelection(event.key === "ArrowDown" ? 1 : -1)
+					return
+				}
+				if (event.key === "Escape") {
+					event.preventDefault()
+					this.closeSlashMenu()
+					return
+				}
+				if ((event.key === "Tab" || event.key === "Enter") && this.slashSuggestions.length) {
+					event.preventDefault()
+					this.applySlashCommand(this.slashSuggestions[this.slashIndex])
+					return
+				}
+			}
+			if (event.key !== "Enter") return
 			// Newline: Shift+Enter and Ctrl/Cmd+Enter (matches the composer hint).
 			if (event.shiftKey || event.ctrlKey || event.metaKey) {
 				event.preventDefault()
@@ -1875,6 +2249,7 @@ function chat() {
 			}
 			const draftConversationId = this.currentId
 			const assetIds = selectedAssets.map((a) => a.id)
+			this.closeSlashMenu()
 			this.input = ""
 			this.selectedAssets = []
 			this.saveDraft()
@@ -2021,9 +2396,11 @@ function chat() {
 			this.streaming = true
 			try {
 				this.ws.send(JSON.stringify(payload))
+				this.startStreamingMetrics()
 				this.saveDraft()
 			} catch {
 				this.streaming = false
+				this.finishStreamingMetrics()
 				this.setNotice("消息未发送，请检查连接后重试")
 				return false
 			}
@@ -2079,9 +2456,11 @@ function chat() {
 			this.streaming = true
 			try {
 				this.ws.send(JSON.stringify(payload))
+				this.startStreamingMetrics()
 				this.saveDraft()
 			} catch {
 				this.streaming = false
+				this.finishStreamingMetrics()
 				this.setNotice("重试未发送，请检查连接后重试")
 				return false
 			}
@@ -2124,8 +2503,10 @@ function chat() {
 			this.streaming = true
 			try {
 				this.ws.send(JSON.stringify(payload))
+				this.startStreamingMetrics()
 			} catch {
 				this.streaming = false
+				this.finishStreamingMetrics()
 				this.setNotice("继续请求未发送，请检查连接后重试")
 				return false
 			}
@@ -2231,6 +2612,7 @@ function chat() {
 			this.wsIntentionalClose = false
 			if (intentional || !wasStreaming) {
 				this.streaming = false
+				this.finishStreamingMetrics()
 				this.setConnection("idle")
 				return
 			}
@@ -2331,6 +2713,7 @@ function chat() {
 					const stillActive = this.applyRemoteConversation(data.conversation)
 					if (!stillActive) {
 						this.streaming = false
+						this.finishStreamingMetrics?.()
 						this.detachedRun = false
 						this.detachedStopRequested = false
 						// REST is authoritative for the detached run. If it reached a terminal
@@ -2352,6 +2735,7 @@ function chat() {
 				}
 				if (this.pendingComposer?.conversationId === id) {
 					this.streaming = false
+					this.finishStreamingMetrics?.()
 					this.detachedRun = false
 					this.detachedStopRequested = false
 					this.restorePendingComposer()
@@ -2439,6 +2823,7 @@ function chat() {
 				this.discardDeltas(event.message?.id)
 				this.mergeMessage(event.message)
 				this.streaming = false
+				this.finishStreamingMetrics()
 				this.detachedRun = false
 				this.detachedStopRequested = false
 				this.clearPendingComposer()
@@ -2459,6 +2844,7 @@ function chat() {
 				this.discardDeltas(event.message?.id)
 				if (event.message) this.mergeMessage(event.message)
 				this.streaming = false
+				this.finishStreamingMetrics()
 				this.detachedRun = false
 				this.detachedStopRequested = false
 				this.clearPendingComposer()
@@ -2473,6 +2859,7 @@ function chat() {
 				this.restorePendingComposer()
 				this.error = event.message || "生成失败，请稍后重试"
 				this.streaming = false
+				this.finishStreamingMetrics()
 				this.detachedRun = false
 				this.detachedStopRequested = false
 				this.cancelReconnect()
@@ -2533,6 +2920,7 @@ function chat() {
 
 		queueDelta(messageId, text, type = "text") {
 			if (!messageId || typeof text !== "string" || !text) return
+			this.recordStreamingDelta(text)
 			const entries = deltaBuffer.get(messageId) || []
 			const tail = entries[entries.length - 1]
 			if (tail?.type === type) tail.text += text
@@ -3070,6 +3458,87 @@ function chat() {
 			return this.imagePreview.items[this.imagePreview.index] || null
 		},
 
+		// ── Streaming metrics ───────────────────────────────────────────────
+
+		startStreamingMetrics() {
+			globalThis.clearInterval(this.streamingMetricsTimer)
+			globalThis.clearTimeout(this.streamingMetricsHideTimer)
+			this.streamingMetricsText = ""
+			this.streamingMetricsStartedAt = Date.now()
+			this.streamingMetricsFirstTokenAt = 0
+			this.streamingMetrics = {
+				active: true,
+				settled: false,
+				tokenCount: 0,
+				tokensPerSec: 0,
+				elapsedSec: 0,
+			}
+			this.streamingMetricsTimer = globalThis.setInterval(
+				() => this.updateStreamingMetrics(),
+				250,
+			)
+		},
+
+		recordStreamingDelta(text) {
+			if (!this.streamingMetrics.active || this.streamingMetrics.settled) {
+				this.startStreamingMetrics()
+			}
+			if (!this.streamingMetricsFirstTokenAt) this.streamingMetricsFirstTokenAt = Date.now()
+			this.streamingMetricsText += text
+			this.streamingMetrics.tokenCount = estimateOutputTokens(this.streamingMetricsText)
+			this.updateStreamingMetrics()
+		},
+
+		updateStreamingMetrics() {
+			if (!this.streamingMetrics.active || !this.streamingMetricsStartedAt) return
+			const now = Date.now()
+			this.streamingMetrics.elapsedSec = Math.max(
+				0,
+				(now - this.streamingMetricsStartedAt) / 1000,
+			)
+			const tokenElapsed = this.streamingMetricsFirstTokenAt
+				? Math.max(0.1, (now - this.streamingMetricsFirstTokenAt) / 1000)
+				: 0
+			this.streamingMetrics.tokensPerSec = tokenElapsed
+				? this.streamingMetrics.tokenCount / tokenElapsed
+				: 0
+		},
+
+		finishStreamingMetrics() {
+			if (!this.streamingMetrics.active) return
+			this.updateStreamingMetrics()
+			globalThis.clearInterval(this.streamingMetricsTimer)
+			globalThis.clearTimeout(this.streamingMetricsHideTimer)
+			this.streamingMetricsTimer = null
+			this.streamingMetrics.settled = true
+			this.streamingMetricsHideTimer = globalThis.setTimeout(
+				() => this.resetStreamingMetrics(),
+				this.streamingMetrics.tokenCount ? 5000 : 1600,
+			)
+		},
+
+		resetStreamingMetrics() {
+			globalThis.clearInterval(this.streamingMetricsTimer)
+			globalThis.clearTimeout(this.streamingMetricsHideTimer)
+			this.streamingMetricsTimer = null
+			this.streamingMetricsHideTimer = null
+			this.streamingMetricsText = ""
+			this.streamingMetricsStartedAt = 0
+			this.streamingMetricsFirstTokenAt = 0
+			this.streamingMetrics = {
+				active: false,
+				settled: false,
+				tokenCount: 0,
+				tokensPerSec: 0,
+				elapsedSec: 0,
+			}
+		},
+
+		formatMetricDuration(seconds) {
+			const value = Number(seconds) || 0
+			return value < 10 ? `${value.toFixed(1)} s` : `${Math.round(value)} s`
+		},
+
 		// ── Scrolling ───────────────────────────────────────────────────────
 
 		/** Track whether the reader is parked at the bottom of the transcript. */
@@ -3079,13 +3548,22 @@ function chat() {
 			this.scrollBound = true
 			el.addEventListener("scroll", () => {
 				this.atBottom = isNearBottom(el)
+				this.canScrollTop = el.scrollTop > Math.max(240, el.clientHeight * 0.5)
 				if (this.atBottom) this.pendingBelow = false
 			}, { passive: true })
 		},
 
 		scrollToBottom() {
 			const el = this.$refs.msgContainer
-			if (el) el.scrollTop = el.scrollHeight
+			if (el) {
+				el.scrollTop = el.scrollHeight
+				this.canScrollTop = el.scrollTop > Math.max(240, el.clientHeight * 0.5)
+			}
+		},
+
+		scrollToTop() {
+			const el = this.$refs.msgContainer
+			if (el) el.scrollTo({ top: 0, behavior: "smooth" })
 		},
 
 		/** Follow new output only while the reader has not scrolled up. */
@@ -3312,6 +3790,24 @@ function assetIdsOf(msg) {
 function previewMessages(messages) {
 	const last = [...messages].reverse().find((m) => plainText(m).trim())
 	return last ? plainText(last).slice(0, 80) : ""
+}
+
+/**
+ * Estimate mixed-language output tokens without shipping a model-specific vocabulary.
+ * The badge is explicitly marked as estimated; this is a live reading aid, not billing data.
+ */
+function estimateOutputTokens(text) {
+	let denseCharacters = 0
+	let spacedText = ""
+	for (const character of String(text || "")) {
+		if (/[^\u0000-\u024f\s]/u.test(character)) denseCharacters += 1
+		else spacedText += character
+	}
+	const spacedTokens = (spacedText.match(/\S+/g) || []).reduce(
+		(total, piece) => total + Math.max(1, Math.ceil(piece.length / 4)),
+		0,
+	)
+	return denseCharacters + spacedTokens
 }
 
 // ── Message Rendering ───────────────────────────────────────────────────────
@@ -3739,6 +4235,7 @@ function sanitizeHtml(html) {
 		// A key, not a payload: it only resolves for a code block this page
 		// rendered, so a model-authored copy button carries nothing to copy.
 		"data-copy-key",
+		"data-fold-key",
 		"data-reasoning-id",
 		"data-preview-asset-id",
 		"type",
@@ -3746,6 +4243,7 @@ function sanitizeHtml(html) {
 		"role",
 		"aria-label",
 		"aria-hidden",
+		"aria-expanded",
 		"open",
 	])
 	doc.body.querySelectorAll("*").forEach((el) => {

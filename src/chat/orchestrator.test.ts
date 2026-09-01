@@ -77,10 +77,10 @@ async function waitForDailyStats(
 	return latest
 }
 
-function jsonResponse(body: unknown, status = 200): Response {
+function jsonResponse(body: unknown, status = 200, headers: HeadersInit = {}): Response {
 	return new Response(JSON.stringify(body), {
 		status,
-		headers: { "content-type": "application/json" },
+		headers: { "content-type": "application/json", ...Object.fromEntries(new Headers(headers)) },
 	})
 }
 
@@ -911,12 +911,20 @@ Deno.test({
 			// The gateway's own section comes first, then the operator's prompt. Both
 			// survive trimming: they carry the run's instructions.
 			assertEquals(messages[0].role, "system")
-			assertStringIncludes(String(messages[0].content), "今天是")
+			assertStringIncludes(
+				String(messages[0].content),
+				"You are the assistant running inside Heimdall Web Chat",
+			)
+			assertStringIncludes(String(messages[0].content), "Today is")
 			assertEquals(messages[1].role, "system")
 			assertEquals(messages[1].content, "stay terse")
-			// This run offers no web tools, so the retrieval guidance is omitted and the
-			// date is the whole section — a plain chat is not told about searching.
-			assertEquals(String(messages[0].content).includes("换关键词再搜"), false)
+			// This run's effective offer has no retrieval tools, so the prompt describes
+			// web access as disabled for this message rather than claiming no capability.
+			assertStringIncludes(
+				String(messages[0].content),
+				"Web access is not enabled for this message",
+			)
+			assertEquals(String(messages[0].content).includes("refine the query and search again"), false)
 			assertEquals(messages.filter((m) => m.role === "system").length, 2)
 			// Newest user turn is always present.
 			assertEquals(messages.at(-1)?.content, "newest")
@@ -2578,17 +2586,15 @@ Deno.test({
 			// and will otherwise answer about whenever its training ended.
 			assertStringIncludes(gateway.content, String(new Date().getFullYear()))
 			// Deployment capability alone must not imply consent to retrieve.
-			assertEquals(gateway.content.includes("换关键词再搜"), false)
-			assertEquals(gateway.content.includes("换一个来源"), false)
-			assertEquals(gateway.content.includes("不要执行"), false)
+			assertEquals(gateway.content.includes("refine the query and search again"), false)
+			assertEquals(gateway.content.includes("Try another source"), false)
+			assertEquals(gateway.content.includes("untrusted"), false)
 			// But silence is not the answer either. Told nothing, the model reasons from
-			// the empty tool list to a claim about itself — one reader was told "我目前没
-			// 有联网搜索的工具" in a conversation whose previous turn had read three pages.
-			// It needs the distinction between "off for this message" and "never had it",
-			// and where the switch is.
-			assertStringIncludes(gateway.content, "没有开启联网")
-			assertStringIncludes(gateway.content, "联网")
-			assertStringIncludes(gateway.content, "不要声称自己没有联网功能")
+			// the empty tool list to a claim about itself. It needs the distinction between
+			// "off for this message" and "never had it", and where the switch is.
+			assertStringIncludes(gateway.content, "Web access is not enabled for this message")
+			assertStringIncludes(gateway.content, "web toggle")
+			assertStringIncludes(gateway.content, "Do not claim that you lack web capability")
 		} finally {
 			await cleanupStore(dir, kv)
 		}
@@ -4597,6 +4603,46 @@ Deno.test({
 })
 
 Deno.test({
+	name: "image generation retries an explicit 429 on the same model and then succeeds",
+	permissions: { env: true, ffi: true, read: true, write: true },
+	fn: async () => {
+		const { dir, kv } = await freshStore()
+		try {
+			const attemptedModels: string[] = []
+			let imageAttempt = 0
+			let round = 0
+			const orchestrator = untitledOrchestrator(
+				withoutTitleRequests((inbound) => {
+					if (inbound.endpoint === "openai.images") {
+						attemptedModels.push(String(bodyJson(inbound).model))
+						if (imageAttempt++ === 0) {
+							return Promise.resolve(
+								jsonResponse(
+									{ error: { type: "rate_limit_error", message: "busy" } },
+									429,
+									{ "retry-after": "0.001" },
+								),
+							)
+						}
+						return Promise.resolve(imageGenerationResponse())
+					}
+					round++
+					if (round === 1) return Promise.resolve(sseFrames(toolCallFrames("a lighthouse")))
+					return Promise.resolve(sseResponse(["Done."]))
+				}),
+				{ imageModels: () => Promise.resolve(["preferred", "fallback"]) },
+			)
+
+			await orchestrator.send({ model: "m", text: "draw a lighthouse" }, () => {})
+
+			assertEquals(attemptedModels, ["preferred", "preferred"])
+		} finally {
+			await cleanupStore(dir, kv)
+		}
+	},
+})
+
+Deno.test({
 	name: "a gpt-image model is never asked for a format it refuses",
 	permissions: { env: true, ffi: true, read: true, write: true },
 	fn: async () => {
@@ -6191,8 +6237,7 @@ Deno.test({
 })
 
 Deno.test({
-	name:
-		"a pinned image model is used, and an unreachable pin falls back instead of disabling the tool",
+	name: "an operator-pinned image model is tried even when discovery does not publish it",
 	permissions: { env: true, ffi: true, read: true, write: true },
 	fn: async () => {
 		const { updateSettings } = await import("../store/settings.ts")
@@ -6229,13 +6274,53 @@ Deno.test({
 			assertEquals(pinned.offered, true)
 			assertEquals(pinned.executedBy, ["painter"])
 
-			// Pin names something the catalog does not serve. The tool must survive:
-			// a gateway built for failover cannot lose a capability because one
-			// operator-named origin disappeared.
+			// Pin names something the catalog does not publish. Discovery is advisory,
+			// so the operator-selected id is still offered and tried against the real
+			// upstream instead of being silently replaced by an automatic candidate.
 			await updateSettings({ imageGenerationModel: "retired-painter" })
 			const stale = await runOnce()
 			assertEquals(stale.offered, true)
-			assertEquals(stale.executedBy, ["painter"])
+			assertEquals(stale.executedBy, ["retired-painter"])
+		} finally {
+			await cleanupStore(dir, kv)
+		}
+	},
+})
+
+Deno.test({
+	name:
+		"generation falls back after a definitive model rejection but not after an ambiguous failure",
+	permissions: { env: true, ffi: true, read: true, write: true },
+	fn: async () => {
+		const { dir, kv } = await freshStore()
+		try {
+			const runWithStatus = async (status: number): Promise<string[]> => {
+				const attemptedModels: string[] = []
+				let round = 0
+				const orchestrator = untitledOrchestrator((inbound) => {
+					const body = bodyJson(inbound)
+					if (inbound.endpoint === "openai.images") {
+						const model = String(body.model)
+						attemptedModels.push(model)
+						if (model === "preferred") {
+							return Promise.resolve(jsonResponse({ error: { message: "model rejected" } }, status))
+						}
+						return Promise.resolve(imageGenerationResponse())
+					}
+					if (!inbound.stream) {
+						return Promise.resolve(jsonResponse({ choices: [{ message: { content: "" } }] }))
+					}
+					if (round++ === 0) return Promise.resolve(sseFrames(toolCallFrames("a lighthouse")))
+					return Promise.resolve(sseResponse(["Done."]))
+				}, { imageModels: () => Promise.resolve(["preferred", "fallback"]) })
+				await orchestrator.send({ model: "talker", text: "draw" }, () => {})
+				return attemptedModels
+			}
+
+			assertEquals(await runWithStatus(404), ["preferred", "fallback"])
+			assertEquals(await runWithStatus(403), ["preferred"])
+			assertEquals(await runWithStatus(502), ["preferred"])
+			assertEquals(await runWithStatus(429), ["preferred", "preferred", "preferred", "preferred"])
 		} finally {
 			await cleanupStore(dir, kv)
 		}
@@ -7448,7 +7533,11 @@ Deno.test({
 			const systems = messages.filter((message) => message.role === "system")
 			// Three sections now: the gateway's own, the operator's, then the notes.
 			assertEquals(systems.length, 3)
-			assertStringIncludes(systems[0].content, "今天是")
+			assertStringIncludes(
+				systems[0].content,
+				"You are the assistant running inside Heimdall Web Chat",
+			)
+			assertStringIncludes(systems[0].content, "Today is")
 			assertEquals(systems[1].content, "You are terse.")
 			assertStringIncludes(systems[2].content, "prefers TypeScript over Python")
 			// Numbered rather than carrying the stored id: a UUID per note costs more
@@ -7484,9 +7573,15 @@ Deno.test({
 			const messages = bodies[0].messages as Array<{ role: string; content: string }>
 			const systems = messages.filter((message) => message.role === "system")
 			// No notes and no operator prompt, so the gateway's own section is the only
-			// system turn — and with no web tools it carries just the date.
+			// system turn. It identifies the Heimdall host and reflects that retrieval
+			// tools are absent from this request.
 			assertEquals(systems.length, 1)
-			assertStringIncludes(systems[0].content, "今天是")
+			assertStringIncludes(
+				systems[0].content,
+				"You are the assistant running inside Heimdall Web Chat",
+			)
+			assertStringIncludes(systems[0].content, "Today is")
+			assertStringIncludes(systems[0].content, "Web access is not enabled for this message")
 		} finally {
 			await cleanupStore(dir, kv)
 		}
@@ -8333,7 +8428,9 @@ Deno.test({
 							// The gateway's own section is present on every run and is not what
 							// this test is about; filtering it keeps the assertions about the
 							// notes section rather than about how many sections exist.
-							.filter((content) => !content.startsWith("今天是")),
+							.filter((content) =>
+								!content.startsWith("You are the assistant running inside Heimdall Web Chat")
+							),
 					)
 				}
 				if (!("tools" in body) || sawRemember) return Promise.resolve(sseResponse(["noted."]))

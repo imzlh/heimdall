@@ -25,6 +25,29 @@ let filesRoot = ""
 let transactionDepth = 0
 /** Resolved at init so a test can lower it; defaults to the configured ceiling. */
 let storedBytesCeiling = MAX_CHAT_STORED_ASSET_BYTES
+/**
+ * Serialize asset reservations in this process.
+ *
+ * The byte ceiling is checked before an asset's file and metadata are written,
+ * and both operations await I/O. Without one shared gate, concurrent uploads
+ * can all observe the same free space and collectively exceed the ceiling. The
+ * SQLite connection is process-local too, so an in-process mutex is the right
+ * boundary; deployments that share the database across processes still need
+ * the filesystem/database to be single-owner, as the rest of this store assumes.
+ */
+let assetWriteTail: Promise<void> = Promise.resolve()
+
+async function withAssetWriteLock<T>(fn: () => Promise<T>): Promise<T> {
+	const previous = assetWriteTail
+	let release!: () => void
+	assetWriteTail = new Promise<void>((resolve) => release = resolve)
+	await previous
+	try {
+		return await fn()
+	} finally {
+		release()
+	}
+}
 
 export class ChatRunConflictError extends Error {
 	constructor(readonly conversationId: string) {
@@ -399,6 +422,7 @@ export function resetChatStoreForTesting(): void {
 	storedBytesCeiling = MAX_CHAT_STORED_ASSET_BYTES
 	closeChatStore()
 	filesRoot = ""
+	assetWriteTail = Promise.resolve()
 }
 
 export function closeChatStore(): void {
@@ -1479,72 +1503,74 @@ export async function createChatAsset(input: {
 	if (input.bytes.byteLength > MAX_CHAT_ASSET_BYTES) {
 		throw new Error(`asset exceeds ${MAX_CHAT_ASSET_BYTES} bytes`)
 	}
-	// Per-asset and per-message limits bound one request; neither bounds the total.
-	// Rate limiting bounds the RATE of uploads, not the sum of them, and an asset
-	// attached to a message is never reclaimed by age — only unlinked ones are, and
-	// only after a day. So without a ceiling here, ordinary sustained use fills the
-	// disk, and a full disk takes down the KV store the whole gateway runs on: the
-	// proxy stops routing because a chat attachment could not be written.
-	//
-	// Refusing the write is the only safe response. Evicting somebody's attachment
-	// to make room for a new one would silently destroy conversation content, so
-	// the operator is told to raise the ceiling or delete conversations instead.
-	const storedBytes = storedAssetBytes()
-	if (storedBytes + input.bytes.byteLength > storedBytesCeiling) {
-		log.warn("chat asset store is full; refusing the write", {
-			storedBytes,
-			limitBytes: storedBytesCeiling,
-			incomingBytes: input.bytes.byteLength,
-		})
-		throw new ChatStoreFullError(storedBytes, storedBytesCeiling)
-	}
-	// Digested in place. Copying the bytes into a standalone ArrayBuffer first
-	// duplicated the whole asset (up to MAX_CHAT_ASSET_BYTES) purely in order to
-	// hash it. `digest` reads any byte view; the annotation only narrows
-	// `Uint8Array`'s backing-buffer type parameter, which `BufferSource` pins to
-	// `ArrayBuffer`.
-	const hash = await crypto.subtle.digest("SHA-256", input.bytes as Uint8Array<ArrayBuffer>)
-	const sha256 = [...new Uint8Array(hash)].map((b) => b.toString(16).padStart(2, "0")).join("")
-	const id = newId("asset")
-	const name = input.name?.trim() || id
-	const ext = extensionFor(input.mime, name)
-	const rel = `${sha256.slice(0, 2)}/${id}${ext}`
-	const full = `${filesRoot}/${rel}`
-	await ensureParent(full)
-	await Deno.writeFile(full, input.bytes)
-	const now = Date.now()
-	const asset: ChatAsset = {
-		id,
-		kind: input.kind ?? (input.mime.startsWith("image/") ? "image" : "file"),
-		mime: input.mime || "application/octet-stream",
-		name,
-		size: input.bytes.byteLength,
-		sha256,
-		path: rel,
-		url: `/api/chat/assets/${id}`,
-		createdAt: now,
-		...(input.prompt ? { prompt: input.prompt } : {}),
-	}
-	try {
-		database().prepare(`
-			insert into assets (id, kind, mime, name, size, sha256, path, created_at, prompt)
-			values (?, ?, ?, ?, ?, ?, ?, ?, ?)
-		`).run(
-			asset.id,
-			asset.kind,
-			asset.mime,
-			asset.name,
-			asset.size,
-			asset.sha256,
-			asset.path,
-			asset.createdAt,
-			asset.prompt ?? null,
-		)
-	} catch (err) {
-		await deleteAssetFile(asset).catch(() => {})
-		throw err
-	}
-	return asset
+	return await withAssetWriteLock(async () => {
+		// Per-asset and per-message limits bound one request; neither bounds the total.
+		// Rate limiting bounds the RATE of uploads, not the sum of them, and an asset
+		// attached to a message is never reclaimed by age — only unlinked ones are, and
+		// only after a day. So without a ceiling here, ordinary sustained use fills the
+		// disk, and a full disk takes down the KV store the whole gateway runs on: the
+		// proxy stops routing because a chat attachment could not be written.
+		//
+		// Refusing the write is the only safe response. Evicting somebody's attachment
+		// to make room for a new one would silently destroy conversation content, so
+		// the operator is told to raise the ceiling or delete conversations instead.
+		const storedBytes = storedAssetBytes()
+		if (storedBytes + input.bytes.byteLength > storedBytesCeiling) {
+			log.warn("chat asset store is full; refusing the write", {
+				storedBytes,
+				limitBytes: storedBytesCeiling,
+				incomingBytes: input.bytes.byteLength,
+			})
+			throw new ChatStoreFullError(storedBytes, storedBytesCeiling)
+		}
+		// Digested in place. Copying the bytes into a standalone ArrayBuffer first
+		// duplicated the whole asset (up to MAX_CHAT_ASSET_BYTES) purely in order to
+		// hash it. `digest` reads any byte view; the annotation only narrows
+		// `Uint8Array`'s backing-buffer type parameter, which `BufferSource` pins to
+		// `ArrayBuffer`.
+		const hash = await crypto.subtle.digest("SHA-256", input.bytes as Uint8Array<ArrayBuffer>)
+		const sha256 = [...new Uint8Array(hash)].map((b) => b.toString(16).padStart(2, "0")).join("")
+		const id = newId("asset")
+		const name = input.name?.trim() || id
+		const ext = extensionFor(input.mime, name)
+		const rel = `${sha256.slice(0, 2)}/${id}${ext}`
+		const full = `${filesRoot}/${rel}`
+		await ensureParent(full)
+		await Deno.writeFile(full, input.bytes)
+		const now = Date.now()
+		const asset: ChatAsset = {
+			id,
+			kind: input.kind ?? (input.mime.startsWith("image/") ? "image" : "file"),
+			mime: input.mime || "application/octet-stream",
+			name,
+			size: input.bytes.byteLength,
+			sha256,
+			path: rel,
+			url: `/api/chat/assets/${id}`,
+			createdAt: now,
+			...(input.prompt ? { prompt: input.prompt } : {}),
+		}
+		try {
+			database().prepare(`
+				insert into assets (id, kind, mime, name, size, sha256, path, created_at, prompt)
+				values (?, ?, ?, ?, ?, ?, ?, ?, ?)
+			`).run(
+				asset.id,
+				asset.kind,
+				asset.mime,
+				asset.name,
+				asset.size,
+				asset.sha256,
+				asset.path,
+				asset.createdAt,
+				asset.prompt ?? null,
+			)
+		} catch (err) {
+			await deleteAssetFile(asset).catch(() => {})
+			throw err
+		}
+		return asset
+	})
 }
 
 export function getChatAsset(id: string): ChatAsset | null {

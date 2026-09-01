@@ -280,6 +280,56 @@ export function isNegativeProviderWrapper(data: Record<string, unknown>): boolea
 		["failed", "error", "cancelled", "canceled"].includes(data.status.trim().toLowerCase())
 }
 
+const RETRYABLE_PROVIDER_ERROR_TOKENS = new Set([
+	"rate_limit_error",
+	"rate_limit_exceeded",
+	"rate_limited",
+	"too_many_requests",
+	"overloaded",
+	"overloaded_error",
+	"insufficient_quota",
+])
+
+/**
+ * Recover the status an HTTP-200 error wrapper says was hidden by that 200,
+ * when it explicitly describes a retryable admission rejection.
+ *
+ * This deliberately accepts only machine-readable status/type/code fields.
+ * Error prose is neither stable nor proof that no generation ran, so matching
+ * words such as "quota" in a message could duplicate a billed request.
+ */
+export function retryableProviderErrorStatus(
+	data: Record<string, unknown>,
+): 429 | 503 | undefined {
+	const error = isJsonObject(data.error) ? data.error : undefined
+	const response = isJsonObject(data.response) ? data.response : undefined
+	const responseError = isJsonObject(response?.error) ? response.error : undefined
+	const candidates = [
+		data.status,
+		data.status_code,
+		data.code,
+		data.type,
+		error?.status,
+		error?.status_code,
+		error?.code,
+		error?.type,
+		responseError?.status,
+		responseError?.status_code,
+		responseError?.code,
+		responseError?.type,
+	]
+	for (const candidate of candidates) {
+		if (candidate === 429 || candidate === 503) return candidate
+		if (typeof candidate !== "string") continue
+		const normalized = candidate.trim().toLowerCase().replaceAll("-", "_")
+		if (normalized === "429") return 429
+		if (normalized === "503") return 503
+		if (normalized === "overloaded" || normalized === "overloaded_error") return 503
+		if (RETRYABLE_PROVIDER_ERROR_TOKENS.has(normalized)) return 429
+	}
+	return undefined
+}
+
 export function expectedArrayField(endpoint: EndpointKind): string | undefined {
 	switch (endpoint) {
 		case "openai.chat":
@@ -295,6 +345,80 @@ export function expectedArrayField(endpoint: EndpointKind): string | undefined {
 		case "openai.models":
 		case "anthropic.models":
 			return undefined
+	}
+}
+
+/**
+ * Minimum evidence that one endpoint-specific result item is real output.
+ *
+ * Requiring only a JSON object lets placeholders such as `choices: [{}]` pass
+ * as successful completions. That is especially harmful on converted routes:
+ * the tolerant converters can turn the placeholder into a syntactically valid
+ * but empty response. Keep this deliberately structural rather than exhaustive
+ * so provider extensions continue to pass while each public protocol's one
+ * indispensable result field is present.
+ */
+export function hasValidResultItemShape(
+	endpoint: EndpointKind,
+	item: Record<string, unknown>,
+): boolean {
+	switch (endpoint) {
+		case "openai.chat": {
+			if (!isJsonObject(item.message)) return false
+			const message = item.message
+			// `content: null` is valid for tool/reasoning turns, so presence matters
+			// more than truthiness. At least one assistant payload must still exist.
+			return Object.hasOwn(message, "content") ||
+				(Array.isArray(message.tool_calls) && message.tool_calls.length > 0) ||
+				isJsonObject(message.function_call) ||
+				typeof message.reasoning_content === "string" ||
+				typeof message.reasoning === "string" ||
+				typeof message.refusal === "string"
+		}
+		case "openai.completions":
+			return typeof item.text === "string"
+		case "openai.responses": {
+			// Responses output is an evolving tagged union (message, reasoning,
+			// function_call, hosted tools, ...). The stable contract across all
+			// variants is the discriminator. Validate the indispensable payload of
+			// stable types while allowing newer hosted-tool extensions through.
+			if (typeof item.type !== "string" || !item.type.trim()) return false
+			if (item.type === "message") return Array.isArray(item.content)
+			if (item.type === "function_call") {
+				return typeof item.name === "string" && item.name.trim().length > 0 &&
+					typeof item.arguments === "string"
+			}
+			if (item.type === "reasoning") return Array.isArray(item.summary)
+			return true
+		}
+		case "openai.embeddings": {
+			const embedding = item.embedding
+			return typeof embedding === "string"
+				? embedding.trim().length > 0
+				: Array.isArray(embedding) && embedding.length > 0 &&
+					embedding.every((value) => typeof value === "number" && Number.isFinite(value))
+		}
+		case "openai.images":
+			return (typeof item.url === "string" && item.url.trim().length > 0) ||
+				(typeof item.b64_json === "string" && item.b64_json.trim().length > 0)
+		case "anthropic.messages": {
+			// Content blocks are likewise extensible; every published block carries
+			// a discriminator. Known blocks must also carry their actual payload;
+			// unknown future extension blocks remain forward-compatible.
+			if (typeof item.type !== "string" || !item.type.trim()) return false
+			if (item.type === "text") return typeof item.text === "string"
+			if (item.type === "thinking") return typeof item.thinking === "string"
+			if (item.type === "redacted_thinking") return typeof item.data === "string"
+			if (item.type === "tool_use") {
+				return typeof item.id === "string" && item.id.trim().length > 0 &&
+					typeof item.name === "string" && item.name.trim().length > 0 &&
+					isJsonObject(item.input)
+			}
+			return true
+		}
+		case "openai.models":
+		case "anthropic.models":
+			return true
 	}
 }
 

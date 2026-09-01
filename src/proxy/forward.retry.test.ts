@@ -1,7 +1,7 @@
 import { assert, assertEquals, assertExists, assertLess } from "@std/assert"
 import { setCapabilities } from "../store/capabilities.ts"
 import { KV_KEYS, setKvForTesting } from "../store/kv.ts"
-import { upsertChannel } from "../store/channels.ts"
+import { getHealth, upsertChannel } from "../store/channels.ts"
 import type { Channel } from "../types/channel.ts"
 import { drainHealthSinkForTesting, forwardInference, type ForwardOutcome } from "./forward.ts"
 import { parseInbound } from "./request.ts"
@@ -68,6 +68,71 @@ function imageInbound(
 	})
 	assertExists(value)
 	return value
+}
+
+/**
+ * Let the first routing snapshot complete, then disrupt every list behind the
+ * refresh performed after a one-channel 429 wait.
+ *
+ * A snapshot consists of three concurrent KV lists (channels, capabilities,
+ * health). Counting those calls keeps the test at the forwarder boundary rather
+ * than exposing selector internals just to inject one failure.
+ */
+function disruptRouteRefresh(
+	kv: Deno.Kv,
+	mode: "throw" | "stall",
+): {
+	kv: Deno.Kv
+	listCalls: () => number
+	lateReadersSettled: () => boolean
+	settle: () => Promise<void>
+} {
+	let listCalls = 0
+	let releasedReaders = 0
+	const lateReaders: Promise<void>[] = []
+	const wrapped = new Proxy(kv, {
+		get(target, property, receiver) {
+			if (property === "list") {
+				const list = target.list.bind(target)
+				return (...args: Parameters<typeof list>) => {
+					listCalls++
+					if (listCalls <= 3) return list(...args)
+					if (mode === "throw") throw new Error("simulated route refresh outage")
+
+					// Settle shortly after the production deadline. The forwarder must return
+					// before this does, while allowing the selector's shared generation to
+					// clean itself up so later tests are not left behind a permanent flight.
+					const released = new Promise<void>((resolve) =>
+						setTimeout(() => {
+							releasedReaders++
+							resolve()
+						}, 1_250)
+					)
+					lateReaders.push(released)
+					return {
+						cursor: "",
+						async next() {
+							await released
+							return { done: true, value: undefined }
+						},
+						[Symbol.asyncIterator]() {
+							return this
+						},
+					} as Deno.KvListIterator<unknown>
+				}
+			}
+			const value = Reflect.get(target, property, receiver)
+			return typeof value === "function" ? value.bind(target) : value
+		},
+	}) as Deno.Kv
+	return {
+		kv: wrapped,
+		listCalls: () => listCalls,
+		lateReadersSettled: () => lateReaders.length > 0 && releasedReaders === lateReaders.length,
+		settle: async () => {
+			await Promise.all(lateReaders)
+		},
+	}
 }
 
 Deno.test({
@@ -650,6 +715,56 @@ Deno.test({
 })
 
 Deno.test({
+	name: "a failed route refresh after a 429 preserves the provider rejection",
+	permissions: { env: true, read: true, write: true },
+	fn: async (t) => {
+		for (const mode of ["throw", "stall"] as const) {
+			await t.step(
+				mode === "throw" ? "refresh rejects" : "refresh exceeds its deadline",
+				async () => {
+					const kv = await Deno.openKv(":memory:")
+					setKvForTesting(kv)
+					const model = `refresh-${mode}-model`
+					await upsertChannel(channel(`refresh-${mode}`, model, 1))
+					const disrupted = disruptRouteRefresh(kv, mode)
+					setKvForTesting(disrupted.kv)
+					const originalFetch = globalThis.fetch
+					let calls = 0
+					globalThis.fetch = (() => {
+						calls++
+						return Promise.resolve(
+							new Response("busy", { status: 429, headers: { "retry-after": "0" } }),
+						)
+					}) as typeof fetch
+					try {
+						const response = await forwardInference(inbound(model))
+						assertEquals(response.status, 429)
+						assertEquals(response.headers.get("retry-after"), "1")
+						const body = await response.json() as {
+							error: { message: string; type: string }
+							tried: string[]
+						}
+						assertEquals(body.error.message, "the only upstream is rate limited")
+						assertEquals(body.error.type, "rate_limit_error")
+						assertEquals(body.tried, [`refresh-${mode}:429`])
+						assertEquals(calls, 1)
+						assert(disrupted.listCalls() > 3, "the post-wait snapshot was not attempted")
+						if (mode === "stall") {
+							assertEquals(disrupted.lateReadersSettled(), false)
+						}
+					} finally {
+						globalThis.fetch = originalFetch
+						await disrupted.settle()
+						await drainHealthSinkForTesting()
+						kv.close()
+					}
+				},
+			)
+		}
+	},
+})
+
+Deno.test({
 	name: "a Retry-After longer than the wait ceiling is returned rather than waited out",
 	permissions: { env: true, read: true, write: true },
 	fn: async () => {
@@ -914,6 +1029,37 @@ Deno.test({
 			const response = await pending
 			assertEquals(response.status, 499)
 			assertEquals((await response.json()).error.message, "client cancelled request")
+		} finally {
+			globalThis.fetch = originalFetch
+			kv.close()
+		}
+	},
+})
+
+Deno.test({
+	name: "client abort while reading an upstream auth error does not penalize the channel",
+	permissions: { env: true, read: true, write: true },
+	fn: async () => {
+		const kv = await Deno.openKv(":memory:")
+		setKvForTesting(kv)
+		const model = "abort-auth-body-model"
+		const configured = channel("abort-auth-body", model, 1)
+		await upsertChannel(configured)
+		const originalFetch = globalThis.fetch
+		globalThis.fetch = (() =>
+			Promise.resolve(
+				new Response(new ReadableStream<Uint8Array>({}), {
+					status: 401,
+					headers: { "content-type": "application/json" },
+				}),
+			)) as typeof fetch
+		const controller = new AbortController()
+		try {
+			const pending = forwardInference(inbound(model), {}, { signal: controller.signal })
+			setTimeout(() => controller.abort(), 5)
+			const response = await pending
+			assertEquals(response.status, 499)
+			assertEquals(await getHealth(configured.id), null)
 		} finally {
 			globalThis.fetch = originalFetch
 			kv.close()

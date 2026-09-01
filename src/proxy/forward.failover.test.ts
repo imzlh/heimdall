@@ -221,12 +221,12 @@ Deno.test({
 })
 
 Deno.test({
-	name: "genuine request errors are returned immediately without touching siblings",
+	name: "request errors stop while upstream account and routing failures try siblings",
 	permissions: { env: true, read: true, write: true },
 	fn: async (t) => {
 		// A bad request would otherwise be amplified across every channel, and
 		// 401/403 must keep their existing credential semantics.
-		for (const status of [400, 422, 401, 403]) {
+		for (const status of [400, 422, 401, 402, 403, 407, 421]) {
 			await t.step(`HTTP ${status}`, async () => {
 				const kv = await Deno.openKv(":memory:")
 				setKvForTesting(kv)
@@ -252,7 +252,8 @@ Deno.test({
 						assertEquals(response.status, status)
 						assertEquals(calls, 1)
 					} else {
-						// 401/403 keep the pre-existing switch-and-penalize behaviour.
+						// Upstream auth, account, and proxy-auth failures belong to the
+						// channel, so healthy siblings remain eligible.
 						assertEquals(calls, 3)
 						assertEquals(response.status, 503)
 					}

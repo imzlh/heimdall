@@ -7,15 +7,41 @@
 		<link rel="stylesheet" href="/ui/style.css?v=20260805-25">
 		<link rel="stylesheet" href="/ui/refresh.css?v=20260804-8">
 		<script src="/ui/theme.js"></script>
+		<script src="/ui/admin-boot.js?v=20260819-1"></script>
 
-		<script defer src="https://cdn.jsdelivr.net/npm/lucide@0.468.0/dist/umd/lucide.min.js"></script>
+		<script async id="admin-lucide-runtime"
+			src="https://cdn.jsdelivr.net/npm/lucide@0.468.0/dist/umd/lucide.min.js"></script>
+		<script async id="admin-chart-runtime"
+			src="https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.min.js"></script>
 		<script defer src="https://cdn.jsdelivr.net/npm/alpinejs@3/dist/cdn.min.js"></script>
-		<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.min.js"></script>
 		<script src="/ui/utils.js?v=20260804-8"></script>
-		<script src="/ui/app.js?v=20260808-1"></script>
+		<script src="/ui/app.js?v=20260819-2"></script>
 	</head>
 
-	<body x-data="app()" x-init="init()">
+	<body x-data="app()">
+		<div class="admin-runtime-gate" role="status" aria-live="polite">
+			<div class="admin-runtime-loading">
+				<div class="admin-runtime-spinner" aria-hidden="true"></div>
+				<p>正在启动管理面板…</p>
+			</div>
+			<div class="admin-runtime-failure" role="alert"
+				aria-labelledby="admin-runtime-failure-title">
+				<div class="admin-runtime-mark" aria-hidden="true">!</div>
+				<h1 id="admin-runtime-failure-title">管理面板未能启动</h1>
+				<p>页面依赖加载失败。请检查网络连接后重新加载；服务端配置与数据不会受影响。</p>
+				<div class="admin-runtime-actions">
+					<a class="admin-runtime-primary" href="/ui/index.html">重新加载</a>
+					<a href="/ui/chat.html">打开对话页</a>
+				</div>
+			</div>
+		</div>
+		<noscript>
+			<div class="admin-runtime-noscript" role="alert">
+				<div class="admin-runtime-mark" aria-hidden="true">!</div>
+				<h1>需要启用 JavaScript</h1>
+				<p>Heimdall 管理面板依赖 JavaScript 来读取和修改配置。</p>
+			</div>
+		</noscript>
 		<nav class="nav" aria-label="主导航">
 			<span class="nav-brand">Heimdall</span>
 			<div class="nav-links">
@@ -473,12 +499,14 @@
 									</td>
 									<td data-label="操作" class="table-actions">
 										<div class="channel-actions-icons">
-											<button type="button" @click="editChannel(ch)" class="icon-btn channel-action-edit"
+											<button type="button" @click="editChannel(ch)"
+												class="icon-btn channel-action-edit"
 												title="编辑渠道"
 												aria-label="编辑渠道">
 												<i data-lucide="pencil" aria-hidden="true"></i>
 											</button>
-											<button type="button" @click="toggleEnabled(ch)" class="icon-btn channel-action-toggle"
+											<button type="button" @click="toggleEnabled(ch)"
+												class="icon-btn channel-action-toggle"
 												:disabled="Boolean(channelActionLoading[ch.id])"
 												:aria-disabled="Boolean(channelActionLoading[ch.id])"
 												:title="ch.enabled ? '停用渠道' : '启用渠道'"
@@ -492,7 +520,8 @@
 												title="赎回冷却账号" aria-label="赎回冷却账号">
 												<i data-lucide="unlock" aria-hidden="true"></i>
 											</button>
-											<button type="button" @click="confirmDelete(ch)" class="icon-btn danger channel-action-delete"
+											<button type="button" @click="confirmDelete(ch)"
+												class="icon-btn danger channel-action-delete"
 												title="删除渠道" :disabled="Boolean(channelActionLoading[ch.id])"
 												:aria-disabled="Boolean(channelActionLoading[ch.id])"
 												aria-label="删除渠道">
@@ -542,11 +571,13 @@
 							</div>
 
 							<div class="mobile-channel-actions channel-actions-icons">
-								<button type="button" @click="editChannel(ch)" class="icon-btn channel-action-edit" title="编辑渠道"
+								<button type="button" @click="editChannel(ch)" class="icon-btn channel-action-edit"
+									title="编辑渠道"
 									aria-label="编辑渠道">
 									<i data-lucide="pencil" aria-hidden="true"></i>
 								</button>
-								<button type="button" @click="toggleEnabled(ch)" class="icon-btn channel-action-toggle"
+								<button type="button" @click="toggleEnabled(ch)"
+									class="icon-btn channel-action-toggle"
 									:disabled="Boolean(channelActionLoading[ch.id])"
 									:aria-disabled="Boolean(channelActionLoading[ch.id])"
 									:title="ch.enabled ? '停用渠道' : '启用渠道'"
@@ -560,7 +591,8 @@
 									title="赎回冷却账号" aria-label="赎回冷却账号">
 									<i data-lucide="unlock" aria-hidden="true"></i>
 								</button>
-								<button type="button" @click="confirmDelete(ch)" class="icon-btn danger channel-action-delete"
+								<button type="button" @click="confirmDelete(ch)"
+									class="icon-btn danger channel-action-delete"
 									title="删除渠道"
 									:disabled="Boolean(channelActionLoading[ch.id])"
 									:aria-disabled="Boolean(channelActionLoading[ch.id])"
@@ -587,7 +619,8 @@
 								<span class="meta" x-text="lastCheckinLabel(ch.id)"></span>
 							</div>
 							<button type="button" class="btn" @click="triggerCheckin(ch.id)"
-								:disabled="Boolean(checkinLoading[ch.id])" :aria-disabled="Boolean(checkinLoading[ch.id])"
+								:disabled="Boolean(checkinLoading[ch.id])"
+								:aria-disabled="Boolean(checkinLoading[ch.id])"
 								:aria-label="`为渠道 ${ch.name} 立即签到`">
 								<i data-lucide="calendar-check" aria-hidden="true"></i>
 								<span x-show="!checkinLoading[ch.id]">立即签到</span>
@@ -842,12 +875,23 @@
 							<small>关闭后，聊天中的模型不会再拿到生图工具，即使有可用的图片模型。</small>
 						</div>
 						<div class="form-row">
-							<label for="settings-image-generation-model">指定图片模型</label>
-							<input type="text" id="settings-image-generation-model"
-								x-model.trim="settings.imageGenerationModel" autocomplete="off" spellcheck="false"
-								placeholder="留空则自动选择"
-								:disabled="!settings.imageGenerationEnabled">
-							<small>聊天页始终选择文本模型。文本模型理解用户命令后调用工具，后端再用图片模型生成。留空时只自动选择有明确生图证据的模型（优先与当前对话同渠道），不会因渠道存在图片接口就把其中所有聊天模型当成图片模型；无模态元数据的自定义生图模型可在这里明确指定。指定模型不可达时会自动回退。</small>
+							<label for="settings-image-generation-model">默认图片模型（可选）</label>
+							<div class="model-selector">
+								<input id="settings-image-generation-model" type="search"
+									x-model.trim="settings.imageGenerationModel"
+									list="settings-image-generation-model-options" autocomplete="off"
+									spellcheck="false" placeholder="自动选择（留空）">
+								<datalist id="settings-image-generation-model-options">
+									<option value="">自动选择</option>
+									<template x-for="model in imageModelCandidates" :key="model">
+										<option :value="model" x-text="model"></option>
+									</template>
+								</datalist>
+								<button type="button" class="btn outline"
+									@click="settings.imageGenerationModel = ''"
+									:disabled="!settings.imageGenerationModel">自动选择</button>
+							</div>
+							<small>可搜索后端能力目录中的候选，也可输入自定义模型。留空会可靠提交空值并自动选择；未验证的自定义值保存前会要求确认，运行时不可用仍会自动回退。聊天页不能指定图片模型。</small>
 						</div>
 					</fieldset>
 
@@ -983,25 +1027,35 @@
 				@keydown.tab="trapModalFocus($event)"
 				x-effect="modal.open && focusModal()">
 				<h3 id="channel-modal-title" x-text="modal.isNew ? '新增渠道' : '编辑渠道'"></h3>
-				<div class="modal-tabs" role="group" aria-label="渠道配置方式">
-					<button type="button" class="modal-tab" :class="{ active: modal.tab === 'manual' }"
-						:aria-pressed="modal.tab === 'manual'"
+				<div class="modal-tabs" role="tablist" aria-label="渠道配置方式">
+					<button type="button" class="modal-tab" role="tab" id="channel-tab-manual"
+						:class="{ active: modal.tab === 'manual' }"
+						:aria-selected="modal.tab === 'manual'"
+						:tabindex="modal.tab === 'manual' ? 0 : -1"
+						aria-controls="channel-panel-manual"
 						@click="modal.tab = 'manual'">
                     手动填写
                 </button>
-					<button type="button" class="modal-tab" :class="{ active: modal.tab === 'import' }"
-						:aria-pressed="modal.tab === 'import'"
+					<button type="button" class="modal-tab" role="tab" id="channel-tab-import"
+						:class="{ active: modal.tab === 'import' }"
+						:aria-selected="modal.tab === 'import'"
+						:tabindex="modal.tab === 'import' ? 0 : -1"
+						aria-controls="channel-panel-import"
 						@click="modal.tab = 'import'">
                     快速导入
                 </button>
-					<button type="button" class="modal-tab" :class="{ active: modal.tab === 'template' }"
-						:aria-pressed="modal.tab === 'template'"
+					<button type="button" class="modal-tab" role="tab" id="channel-tab-template"
+						:class="{ active: modal.tab === 'template' }"
+						:aria-selected="modal.tab === 'template'"
+						:tabindex="modal.tab === 'template' ? 0 : -1"
+						aria-controls="channel-panel-template"
 						@click="modal.tab = 'template'">
                     复制模板
                 </button>
 				</div>
 				<form @submit.prevent="saveChannel()" class="form">
-					<div class="import-panel" x-show="modal.tab === 'import'">
+					<div class="import-panel" id="channel-panel-import" role="tabpanel"
+						aria-labelledby="channel-tab-import" x-show="modal.tab === 'import'">
 						<div class="import-format-tabs">
 							<button type="button" class="import-format-tab"
 								:class="{ active: modal.importFormat === 'newapi' }"
@@ -1046,7 +1100,8 @@
 						</div>
 					</div>
 
-					<div class="import-panel" x-show="modal.tab === 'template'">
+					<div class="import-panel" id="channel-panel-template" role="tabpanel"
+						aria-labelledby="channel-tab-template" x-show="modal.tab === 'template'">
 						<div class="template-picker" role="radiogroup" aria-label="选择要复制的模板渠道">
 							<template x-for="channel in channels.filter((item) => item.id !== modal.data.id)"
 								:key="`template-${channel.id}`">
@@ -1075,7 +1130,8 @@
 						</div>
 					</div>
 
-					<div class="channel-manual-panel" x-show="modal.tab === 'manual'">
+					<div class="channel-manual-panel" id="channel-panel-manual" role="tabpanel"
+						aria-labelledby="channel-tab-manual" x-show="modal.tab === 'manual'">
 						<div class="form-row">
 							<label for="channel-name">名称 *</label>
 							<input type="text" id="channel-name" x-model="modal.data.name" required
@@ -1141,6 +1197,9 @@
 						<code>0</code>表示失败后无限重试、不进入冷却；其他值必须带单位。开启后 <code>401</code>会按限流处理。
                     </small>
 						</div>
+						<p class="mapping-error" x-show="modal.probeFailureMessage"
+							x-text="modal.probeFailureMessage"
+							role="alert"></p>
 						<div class="form-row form-row-block">
 							<label for="channel-manual-model">手动模型列表</label>
 							<div class="manual-models-editor">

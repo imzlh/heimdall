@@ -292,6 +292,7 @@ Deno.test({
 		try {
 			const caps = await probeChannel(channel)
 			assertEquals(caps.openai?.reachable, false)
+			assertEquals(caps.openai?.errorCode, "auth_rejected")
 			assertEquals(validateChannel(channel, caps).ok, false)
 		} finally {
 			globalThis.fetch = originalFetch
@@ -783,6 +784,7 @@ Deno.test({
 			assertEquals(upstreamSignals.length, 8)
 			assertEquals(upstreamSignals.every((signal) => signal.aborted), true)
 			assertEquals(caps.openai?.reachable, false)
+			assertEquals(caps.openai?.errorCode, "probe_incomplete")
 			assertEquals(caps.error, "channel capability probe aborted")
 		} finally {
 			clearTimeout(cancelTimer)

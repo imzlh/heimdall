@@ -34,6 +34,131 @@ body {
 	transition: background 0.35s ease, color 0.35s ease;
 }
 
+/* Keep Alpine directives and closed dialogs out of both the screen and the
+   accessibility tree until the framework has actually taken ownership. */
+html:not([data-admin-runtime="ready"]) body[x-data="app()"] > :not(.admin-runtime-gate, noscript) {
+	visibility: hidden;
+}
+
+.admin-runtime-gate,
+.admin-runtime-noscript {
+	position: fixed;
+	inset: 0;
+	z-index: 2000;
+	display: grid;
+	padding: 32px;
+	place-content: center;
+	justify-items: center;
+	gap: 12px;
+	background: var(--bg);
+	color: var(--text);
+	text-align: center;
+}
+
+[data-admin-runtime="ready"] .admin-runtime-gate {
+	display: none;
+}
+
+.admin-runtime-loading,
+.admin-runtime-failure {
+	justify-items: center;
+	gap: 12px;
+}
+
+.admin-runtime-loading {
+	display: grid;
+	color: var(--text-secondary);
+}
+
+.admin-runtime-failure {
+	display: none;
+}
+
+.admin-runtime-failed .admin-runtime-loading {
+	display: none;
+}
+
+.admin-runtime-failed .admin-runtime-failure {
+	display: grid;
+}
+
+.admin-runtime-spinner {
+	width: 32px;
+	height: 32px;
+	border: 3px solid var(--border);
+	border-top-color: var(--accent);
+	border-radius: 50%;
+	animation: admin-runtime-spin 0.8s linear infinite;
+}
+
+.admin-runtime-mark {
+	display: grid;
+	width: 48px;
+	height: 48px;
+	place-items: center;
+	border-radius: 15px;
+	background: var(--error-bg);
+	color: var(--error-text);
+	font-size: 24px;
+	font-weight: 750;
+}
+
+.admin-runtime-failure h1,
+.admin-runtime-noscript h1 {
+	margin: 0;
+	font-size: clamp(22px, 4vw, 30px);
+	line-height: 1.2;
+}
+
+.admin-runtime-failure p,
+.admin-runtime-noscript p {
+	max-width: 48ch;
+	margin: 0;
+	color: var(--text-secondary);
+}
+
+.admin-runtime-actions {
+	display: flex;
+	flex-wrap: wrap;
+	justify-content: center;
+	gap: 8px;
+	margin-top: 8px;
+}
+
+.admin-runtime-actions a {
+	display: inline-flex;
+	min-height: 42px;
+	padding: 0 16px;
+	align-items: center;
+	justify-content: center;
+	border: 1px solid var(--border);
+	border-radius: 12px;
+	background: var(--surface);
+	color: var(--text);
+	font-weight: 650;
+	text-decoration: none;
+}
+
+.admin-runtime-actions .admin-runtime-primary {
+	border-color: var(--accent);
+	background: var(--accent);
+	color: #ffffff;
+}
+
+@keyframes admin-runtime-spin {
+	to {
+		transform: rotate(360deg);
+	}
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.admin-runtime-spinner {
+		animation: none;
+		border-color: var(--border);
+		border-top-color: var(--accent);
+	}
+}
+
 /* 渠道表单字段较多，使用通用 660px 弹窗会让映射编辑器和操作项相互挤压。
    专用宽度仍受视口限制，小屏规则在文件末尾收回单列。 */
 .modal-overlay .channel-modal {
@@ -204,7 +329,8 @@ body {
 .memory-skeleton span {
 	height: 51px;
 	border-top: 1px solid var(--border);
-	background: linear-gradient(90deg, transparent, color-mix(in srgb, var(--text) 5%, transparent), transparent);
+	background: linear-gradient(90deg, transparent, color-mix(in srgb, var(--text) 5%, transparent),
+		transparent);
 	background-size: 200% 100%;
 	animation: memory-loading 1.2s ease-in-out infinite;
 }

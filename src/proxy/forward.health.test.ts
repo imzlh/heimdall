@@ -304,18 +304,26 @@ Deno.test({
 		globalThis.fetch = ((input: RequestInfo | URL) => {
 			calls.push(String(input))
 			return Promise.resolve(
-				calls.length === 1
-					? new Response("temporary outage", { status: 503 })
-					: new Response(JSON.stringify({ id: "ok", choices: [] }), {
+				calls.length === 1 ? new Response("temporary outage", { status: 503 }) : new Response(
+					JSON.stringify({
+						id: "ok",
+						choices: [{
+							index: 0,
+							message: { role: "assistant", content: "ok" },
+							finish_reason: "stop",
+						}],
+					}),
+					{
 						status: 200,
 						headers: { "content-type": "application/json" },
-					}),
+					},
+				),
 			)
 		}) as typeof fetch
 		try {
 			const result = await withFailingHealth(model, 2, async () => forwardInference(inbound(model)))
 			assertEquals(result.status, 200)
-			assertEquals(await result.json(), { id: "ok", choices: [] })
+			assertEquals((await result.json()).choices[0].message.content, "ok")
 			assertEquals(calls.length, 2)
 		} finally {
 			globalThis.fetch = originalFetch
@@ -331,15 +339,24 @@ Deno.test({
 		const originalFetch = globalThis.fetch
 		globalThis.fetch = (() =>
 			Promise.resolve(
-				new Response(JSON.stringify({ answer: "ok", choices: [] }), {
-					status: 200,
-					headers: { "content-type": "application/json" },
-				}),
+				new Response(
+					JSON.stringify({
+						choices: [{
+							index: 0,
+							message: { role: "assistant", content: "ok" },
+							finish_reason: "stop",
+						}],
+					}),
+					{
+						status: 200,
+						headers: { "content-type": "application/json" },
+					},
+				),
 			)) as typeof fetch
 		try {
 			const result = await withFailingHealth(model, 1, async () => forwardInference(inbound(model)))
 			assertEquals(result.status, 200)
-			assertEquals(await result.json(), { answer: "ok", choices: [] })
+			assertEquals((await result.json()).choices[0].message.content, "ok")
 		} finally {
 			globalThis.fetch = originalFetch
 		}

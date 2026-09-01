@@ -269,6 +269,36 @@ export async function selfSignedCert(
 const REPO_ROOT = new URL("../../", import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1")
 
 /**
+ * Non-secret parent paths Deno needs to resolve the same module cache after
+ * `clearEnv` removes the rest of the process environment.
+ *
+ * `DENO_DIR` is often unset: Deno then derives its cache from LOCALAPPDATA on
+ * Windows, HOME on macOS, or XDG_CACHE_HOME/HOME on Linux. Dropping all of
+ * those made every spawned gateway use a fresh implicit cache and attempt to
+ * download JSR/npm dependencies. In an offline test run the child exited before
+ * binding, while the harness misleadingly polled `/health` for 30 seconds.
+ */
+function denoRuntimePathEnv(): Record<string, string> {
+	const inherited: Record<string, string> = {}
+	for (
+		const name of [
+			"DENO_DIR",
+			"LOCALAPPDATA",
+			"USERPROFILE",
+			"HOME",
+			"XDG_CACHE_HOME",
+			"TMPDIR",
+			"TEMP",
+			"TMP",
+		]
+	) {
+		const value = Deno.env.get(name)
+		if (value) inherited[name] = value
+	}
+	return inherited
+}
+
+/**
  * Spawn the real gateway process and wait until it serves `/health`.
  *
  * A spawned process (rather than `buildApp` in-process) is deliberate: it covers
@@ -306,6 +336,7 @@ export async function startGateway(
 		cwd: REPO_ROOT,
 		clearEnv: true,
 		env: {
+			...denoRuntimePathEnv(),
 			DATA_DIR: opts.dataDir,
 			PORT: String(port),
 			HOST: "127.0.0.1",
@@ -318,38 +349,59 @@ export async function startGateway(
 		stdout: "piped",
 		stderr: "piped",
 	}).spawn()
+	let exitStatus: Deno.CommandStatus | undefined
+	const childStatus = child.status.then((status) => {
+		exitStatus = status
+		return status
+	})
 
 	const chunks: Uint8Array[] = []
-	const pumps = [
-		(async () => {
-			for await (const c of child.stdout) chunks.push(c)
-		})(),
-		(async () => {
-			for await (const c of child.stderr) chunks.push(c)
-		})(),
-	]
+	const outputReaders = [child.stdout.getReader(), child.stderr.getReader()]
+	const pumps = outputReaders.map(async (reader) => {
+		while (true) {
+			const { done, value } = await reader.read()
+			if (done) return
+			if (value?.byteLength) chunks.push(value)
+		}
+	})
 	const dec = new TextDecoder()
 	const output = () => dec.decode(concat(chunks))
 
 	const stop = async () => {
-		// A child cannot be sent a console-ctrl event from Deno on Windows, so
-		// kill the tree. Graceful shutdown ordering is covered by unit tests
-		// against createShutdownSequence instead.
+		// A child cannot be sent a console-ctrl event from Deno on Windows, so use
+		// the process handle Deno already owns. An external `taskkill` can be denied
+		// in a sandbox; swallowing that failure and awaiting `child.status` then
+		// hangs the whole suite. The gateway starts no OS child processes, so there
+		// is no process tree to preserve here. Graceful shutdown ordering is covered
+		// by unit tests against createShutdownSequence instead.
 		if (Deno.build.os === "windows") {
-			await new Deno.Command("taskkill", { args: ["/PID", String(child.pid), "/F", "/T"] })
-				.output().catch(() => {})
+			try {
+				child.kill("SIGKILL")
+			} catch { /* already gone */ }
 		} else {
 			try {
 				child.kill("SIGTERM")
 			} catch { /* already gone */ }
 		}
-		await child.status.catch(() => {})
+		// Windows can leave a pending read on a killed child's pipe even after the
+		// process has disappeared. The async iterator then keeps the entire test
+		// alive forever. We no longer need additional output after an intentional
+		// stop, so release both pipe reads explicitly before joining the pumps.
+		await Promise.allSettled(outputReaders.map((reader) => reader.cancel()))
+		await childStatus.catch(() => {})
 		await Promise.allSettled(pumps)
 	}
 
 	const url = `http://127.0.0.1:${port}`
 	const deadline = Date.now() + (opts.timeoutMs ?? 30_000)
 	while (Date.now() < deadline) {
+		if (exitStatus) {
+			await Promise.allSettled(pumps)
+			const tail = output()
+			throw new Error(
+				`gateway exited before becoming healthy (code ${exitStatus.code}). Output:\n${tail}`,
+			)
+		}
 		try {
 			const r = await fetch(`${url}/health`)
 			await r.body?.cancel()

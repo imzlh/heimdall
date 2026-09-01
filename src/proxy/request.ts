@@ -137,7 +137,7 @@ export interface RawRequest {
 	multipart?: MultipartBody
 }
 
-/** Parse a raw request; returns null when the path maps to no known endpoint. */
+/** Parse a raw request; returns null for an unknown path or an invalid mutating body. */
 export function parseInbound(raw: RawRequest): InboundRequest | null {
 	const endpoint = parseEndpoint(raw.path, raw.headers)
 	if (!endpoint) return null
@@ -146,7 +146,12 @@ export function parseInbound(raw: RawRequest): InboundRequest | null {
 	let parseFailed = false
 	if (!raw.multipart && raw.bodyBytes && raw.bodyBytes.byteLength > 0) {
 		try {
-			parsed = JSON.parse(new TextDecoder().decode(raw.bodyBytes)) as Record<string, unknown>
+			const value: unknown = JSON.parse(new TextDecoder().decode(raw.bodyBytes))
+			if (value === null || typeof value !== "object" || Array.isArray(value)) {
+				parseFailed = true
+			} else {
+				parsed = value as Record<string, unknown>
+			}
 		} catch {
 			parseFailed = true
 			parsed = undefined

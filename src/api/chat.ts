@@ -23,13 +23,15 @@ import type { ChatServerEvent } from "../types/chat.ts"
 import { getModelCatalog, toOpenAIModelList } from "../core/models/discovery.ts"
 import {
 	CHAT_RATE_LIMIT_PER_MIN,
+	CHAT_REQUEST_BODY_TIMEOUT_MS,
 	CHAT_UPLOAD_RATE_LIMIT_PER_MIN,
 	MAX_CHAT_ASSET_BYTES,
 	MAX_CHAT_JSON_REQUEST_BYTES,
 	MAX_CHAT_UPLOAD_REQUEST_BYTES,
 } from "../config/constants.ts"
-import { BodyTooLargeError, readRequestBody } from "../util/http.ts"
+import { BodyReadTimeoutError, BodyTooLargeError, readRequestBody } from "../util/http.ts"
 import { sniffImageMime, SUPPORTED_IMAGE_MIME_TYPES } from "../util/image-sniff.ts"
+import { log } from "../util/log.ts"
 import { ChatWsSession } from "./chat-ws-session.ts"
 import { checkRateLimit } from "../util/ratelimit.ts"
 import { chatKey, chatUploadKey, peerAddress, peerScope } from "./peer-scope.ts"
@@ -120,8 +122,8 @@ class ChatRequestError extends Error {
 	}
 }
 
-function jsonError(message: string, status = 400): Response {
-	return new Response(JSON.stringify({ error: { message, type: "invalid_request_error" } }), {
+function jsonError(message: string, status = 400, type = "invalid_request_error"): Response {
+	return new Response(JSON.stringify({ error: { message, type } }), {
 		status,
 		headers: { "content-type": "application/json" },
 	})
@@ -144,8 +146,11 @@ function positiveInt(value: string | undefined): number | undefined {
 	return Math.max(0, Math.floor(n))
 }
 
-async function readJson(req: Request): Promise<unknown> {
-	const bytes = await readRequestBody(req, MAX_CHAT_JSON_REQUEST_BYTES)
+async function readJson(req: Request, timeoutMs: number): Promise<unknown> {
+	const bytes = await readRequestBody(req, MAX_CHAT_JSON_REQUEST_BYTES, {
+		timeoutMs,
+		signal: req.signal,
+	})
 	if (bytes.byteLength === 0) return {}
 	try {
 		return JSON.parse(new TextDecoder().decode(bytes))
@@ -219,7 +224,7 @@ function sameOrigin(req: Request): boolean {
 	}
 }
 
-async function uploadAsset(req: Request) {
+async function uploadAsset(req: Request, timeoutMs: number) {
 	await pruneUnlinkedChatAssets()
 	// `readRequestBody` resolves to a freshly allocated, exactly-sized buffer, so
 	// it becomes the bounded request's body as-is. Copying it into a separate
@@ -227,13 +232,21 @@ async function uploadAsset(req: Request) {
 	// ceiling) for no benefit. The annotation only restates what that helper
 	// already returns: `Uint8Array` is generic over its backing buffer while
 	// `BodyInit` admits only `ArrayBuffer`-backed views.
-	const body = await readRequestBody(req, MAX_CHAT_UPLOAD_REQUEST_BYTES) as Uint8Array<ArrayBuffer>
+	const body = await readRequestBody(req, MAX_CHAT_UPLOAD_REQUEST_BYTES, {
+		timeoutMs,
+		signal: req.signal,
+	}) as Uint8Array<ArrayBuffer>
 	const bounded = new Request(req.url, {
 		method: req.method,
 		headers: req.headers,
 		body,
 	})
-	const form = await bounded.formData()
+	let form: FormData
+	try {
+		form = await bounded.formData()
+	} catch {
+		throw new ChatRequestError("invalid multipart upload")
+	}
 	const file = form.get("file")
 	if (!(file instanceof File)) return jsonError("file is required")
 	if (file.size > MAX_CHAT_ASSET_BYTES) {
@@ -256,10 +269,20 @@ function rateLimited(c: Context): Response {
 	return c.json({ error: { message: "rate limit exceeded", type: "rate_limit_error" } }, 429)
 }
 
-export function createChatApi(): Hono {
+export interface ChatApiOptions {
+	/** Test/integration override; production uses the shared public-body deadline. */
+	requestBodyTimeoutMs?: number
+}
+
+export function createChatApi(options: ChatApiOptions = {}): Hono {
+	const requestBodyTimeoutMs = options.requestBodyTimeoutMs ?? CHAT_REQUEST_BODY_TIMEOUT_MS
+	if (!Number.isFinite(requestBodyTimeoutMs) || requestBodyTimeoutMs <= 0) {
+		throw new RangeError("chat request-body timeout must be positive")
+	}
 	const app = new Hono()
 	app.onError((err) => {
 		if (err instanceof BodyTooLargeError) return jsonError(err.message, 413)
+		if (err instanceof BodyReadTimeoutError) return jsonError(err.message, 408, "request_timeout")
 		if (err instanceof ChatRequestError) return jsonError(err.message)
 		if (err instanceof ChatStoreFullError) {
 			// 507 rather than 413: the request is not too large, the server has nowhere
@@ -276,7 +299,11 @@ export function createChatApi(): Hono {
 				{ status: 409, headers: { "content-type": "application/json" } },
 			)
 		}
-		throw err
+		// Storage and other server failures must never be presented as a bad
+		// client upload. Log the internal reason, but keep paths and database
+		// details out of the public response.
+		log.error("chat API request failed", { error: String(err) })
+		return jsonError("internal server error", 500, "server_error")
 	})
 	app.use("*", async (c, next) => {
 		if (c.req.method !== "GET" && c.req.method !== "HEAD" && !sameOrigin(c.req.raw)) {
@@ -320,7 +347,7 @@ export function createChatApi(): Hono {
 		}))
 
 	app.post("/conversations", async (c) => {
-		const body = conversationBody(await readJson(c.req.raw))
+		const body = conversationBody(await readJson(c.req.raw, requestBodyTimeoutMs))
 		const conversation = createChatConversation({ ...body, mode: "text", imageModel: "" })
 		return c.json({ conversation: getChatConversationDetail(conversation.id) }, 201)
 	})
@@ -337,7 +364,7 @@ export function createChatApi(): Hono {
 	})
 
 	app.put("/conversations/:id", async (c) => {
-		const body = conversationBody(await readJson(c.req.raw))
+		const body = conversationBody(await readJson(c.req.raw, requestBodyTimeoutMs))
 		const conversation = updateChatConversation(c.req.param("id"), {
 			...body,
 			mode: "text",
@@ -368,7 +395,7 @@ export function createChatApi(): Hono {
 	// message is copied, nothing is deleted, and paging back returns to the branch
 	// untouched.
 	app.post("/conversations/:id/messages/:messageId/branch", async (c) => {
-		const body = objectBody(await readJson(c.req.raw))
+		const body = objectBody(await readJson(c.req.raw, requestBodyTimeoutMs))
 		const direction = optionalString(body, "direction", 8)
 		if (direction !== "prev" && direction !== "next") {
 			throw new ChatRequestError("direction must be prev or next")
@@ -389,7 +416,7 @@ export function createChatApi(): Hono {
 	// Editing an assistant turn takes this path; editing a user turn goes over the
 	// socket instead, because it has to be answered.
 	app.post("/conversations/:id/messages/:messageId/variant", async (c) => {
-		const body = objectBody(await readJson(c.req.raw))
+		const body = objectBody(await readJson(c.req.raw, requestBodyTimeoutMs))
 		const text = optionalString(body, "text", MAX_CHAT_JSON_REQUEST_BYTES)?.trim()
 		if (!text) throw new ChatRequestError("text is required")
 		const conversation = addChatMessageVariant({
@@ -404,7 +431,7 @@ export function createChatApi(): Hono {
 	})
 
 	app.post("/conversations/:id/fork", async (c) => {
-		const body = forkBody(await readJson(c.req.raw))
+		const body = forkBody(await readJson(c.req.raw, requestBodyTimeoutMs))
 		const conversation = forkChatConversation({
 			sourceConversationId: c.req.param("id"),
 			throughMessageId: body.messageId,
@@ -418,14 +445,7 @@ export function createChatApi(): Hono {
 		return c.json({ conversation }, 201)
 	})
 
-	app.post("/assets", async (c) => {
-		try {
-			return await uploadAsset(c.req.raw)
-		} catch (err) {
-			if (err instanceof BodyTooLargeError) return jsonError(err.message, 413)
-			return jsonError(err instanceof Error ? err.message : String(err))
-		}
-	})
+	app.post("/assets", (c) => uploadAsset(c.req.raw, requestBodyTimeoutMs))
 
 	app.get("/assets/:id", async (c) => {
 		// A signature, when present, is the whole authorization: it is how an upstream

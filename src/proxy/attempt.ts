@@ -223,12 +223,20 @@ async function uploadResponseImage(
 		if (signal?.aborted) throw err
 		throw new UpstreamFileUploadError(`upstream file upload failed: ${String(err)}`)
 	}
-	const bytes = await readResponseBody(
-		response,
-		MAX_FILE_API_RESPONSE_BYTES,
-		NONSTREAM_RESPONSE_TIMEOUT_MS,
-		signal,
-	)
+	let bytes: Uint8Array
+	try {
+		bytes = await readResponseBody(
+			response,
+			MAX_FILE_API_RESPONSE_BYTES,
+			NONSTREAM_RESPONSE_TIMEOUT_MS,
+			signal,
+		)
+	} catch (err) {
+		if (signal?.aborted) throw err
+		throw new UpstreamFileUploadError(
+			`upstream file upload response could not be read: ${String(err)}`,
+		)
+	}
 	let payload: Record<string, unknown> | undefined
 	try {
 		payload = JSON.parse(new TextDecoder().decode(bytes)) as Record<string, unknown>
@@ -358,10 +366,10 @@ async function prepareBody(
  * overloaded.  Treating those as ordinary client errors makes the gateway
  * return a failure without trying a healthy sibling channel.
  *
- * 421 (Misdirected Request) and 425 (Too Early) are NOT retried: 421 usually
- * indicates a DNS/routing misconfiguration (persistent), and 425 per RFC 8470
- * means the server refuses to process a potentially replayed request, so
- * immediate retry would violate the protocol semantic.
+ * 421 (Misdirected Request) is handled separately as a channel-routing failure:
+ * a sibling may work, but immediately reusing the same connection may not. 425
+ * (Too Early) is NOT retried: per RFC 8470 the server refuses to process a
+ * potentially replayed request, so immediate replay would violate its semantic.
  */
 export function isRetryableUpstreamStatus(status: number): boolean {
 	return status === 408 || status === 429 || status === 499 || status >= 500
@@ -372,10 +380,9 @@ export function isRetryableUpstreamStatus(status: number): boolean {
  * trying another channel CANNOT produce a second billable generation.
  *
  * These are the runtime signatures of a misconfigured or retired upstream: a
- * wrong `baseUrl`/path prefix, a relay that dropped an endpoint, or a gateway
- * that only implements part of the API surface. Such a channel answers
- * *consistently*, so without failover the gateway would keep handing a stable
- * 404 to clients while healthy siblings sit idle.
+ * wrong `baseUrl`/path prefix, a relay that dropped an endpoint, a misdirected
+ * origin, or a gateway that only implements part of the API surface. They all
+ * prove inference never started, making failover safe.
  *
  * Deliberately excluded:
  *   - 400/422 — usually a genuine client request error. Failing over would make
@@ -391,7 +398,8 @@ export function isRetryableUpstreamStatus(status: number): boolean {
 export function isMissingEndpointStatus(status: number): boolean {
 	// 404 Not Found: wrong base URL / path, or the endpoint was withdrawn.
 	// 405 Method Not Allowed: the path exists but does not accept this verb.
-	return status === 404 || status === 405
+	// 421 Misdirected Request: this upstream connection cannot serve the origin.
+	return status === 404 || status === 405 || status === 421
 }
 
 export async function runAttempt(
@@ -491,24 +499,36 @@ export async function runAttempt(
 					(billableImageRequest && res.status !== 429),
 			}
 		}
-		if (res.status === 401 || res.status === 403) {
+		if ([401, 402, 403, 407].includes(res.status)) {
 			// Some gateways report an exhausted quota as 403 rather than 429, and say
 			// so in the body: `error.type: "rate_limit_error"` with a `Retry-After`
 			// naming the reset. Draining without looking would classify a shared pool
 			// that refills in an hour as a permanently bad credential, benching a
 			// working channel over a transient condition and discarding the provider's
-			// own instruction about when to come back.
+			// own instruction about when to come back. 402 is likewise an upstream
+			// account/billing rejection, while 407 belongs to the configured upstream
+			// proxy; neither is an error in the gateway client's inference request.
 			const { rateLimit, retryAfterMs } = inspectProviderRateLimit(
 				res.headers,
 				ENDPOINT_PROTOCOL[target],
 				Date.now(),
 			)
-			const body = await readResponseBody(
-				res,
-				MAX_AUTH_ERROR_BODY_BYTES,
-				NONSTREAM_RESPONSE_TIMEOUT_MS,
-				options.signal,
-			).catch(() => undefined)
+			let authBody: Uint8Array | undefined
+			try {
+				authBody = await readResponseBody(
+					res,
+					MAX_AUTH_ERROR_BODY_BYTES,
+					NONSTREAM_RESPONSE_TIMEOUT_MS,
+					options.signal,
+				)
+			} catch (err) {
+				// A caller cancellation is not evidence against the channel. Propagate it
+				// so the orchestrator returns 499 without recording an auth failure.
+				if (options.signal?.aborted) {
+					if (cleanup) await cleanup()
+					throw err
+				}
+			}
 			if (cleanup) await cleanup()
 			return {
 				kind: "switch",
@@ -516,8 +536,20 @@ export async function runAttempt(
 					status: res.status,
 					retryAfterMs,
 					rateLimit,
-					quotaExhausted: body !== undefined && declaresRateLimit(body),
+					quotaExhausted: authBody !== undefined && declaresRateLimit(authBody),
 				},
+			}
+		}
+		if (res.status === 421) {
+			// The request was routed to a server that cannot answer for this origin.
+			// That is upstream transport configuration, not a malformed inference
+			// request. Do not retry the same pooled connection here; let the caller
+			// choose a different channel instead.
+			await drain(res)
+			if (cleanup) await cleanup()
+			return {
+				kind: "switch",
+				failure: { status: 421, error: "upstream returned a misdirected response" },
 			}
 		}
 		// Fetch rejects ordinary redirects, but still exposes non-redirect 3xx
@@ -573,7 +605,7 @@ export async function runAttempt(
 	return { kind: "switch", failure: { error: "exhausted same-channel retries" } }
 }
 
-/** Cap on the 401/403 body read: enough for an error envelope, never a payload. */
+/** Cap on the upstream-account error body read: enough for an envelope, never a payload. */
 const MAX_AUTH_ERROR_BODY_BYTES = 8 * 1024
 
 /**

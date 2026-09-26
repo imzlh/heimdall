@@ -1,0 +1,257 @@
+/* ChatHub account import dialog — injected into the console document by the
+   extension shell. Everything is scoped under .chathub-import-dialog so
+   nothing leaks past the dialog; form controls, buttons, and design tokens
+   come from the dashboard's own variables.css/components.css. */
+
+/* Same modal language as .modal in refresh.css: strong border, 24px corners,
+   system shadow, blurred backdrop. */
+.chathub-import-dialog {
+	border: 1px solid var(--border-strong);
+	border-radius: var(--radius);
+	padding: 0;
+	background: var(--surface);
+	box-shadow: var(--shadow-lg);
+	width: min(660px, 94vw);
+	max-height: min(760px, 92vh);
+}
+
+/* showModal() focuses the dialog itself; the UA focus ring would otherwise
+   read as a broken white frame around the dark page. */
+.chathub-import-dialog:focus,
+.chathub-import-dialog:focus-visible {
+	outline: none;
+}
+
+.chathub-import-dialog::backdrop {
+	background: rgba(5, 6, 8, 0.7);
+	backdrop-filter: blur(4px);
+}
+
+.chathub-import-dialog .hm-root {
+	display: flex;
+	flex-direction: column;
+	min-height: 0;
+	max-height: inherit;
+	border-radius: inherit;
+	overflow: hidden;
+	color: var(--text);
+	font-size: 14px;
+	line-height: 1.6;
+}
+
+.chathub-import-dialog .hm-body {
+	min-height: 0;
+	overflow-y: auto;
+	padding: 28px 28px 12px;
+}
+
+.chathub-import-dialog h3 {
+	margin: 0 0 24px;
+	font-size: 20px;
+	font-weight: 700;
+	color: var(--text);
+}
+
+.chathub-import-dialog .hm-hint {
+	margin: 0 0 18px;
+	font-size: 12.5px;
+	line-height: 1.65;
+	color: var(--text-muted);
+}
+
+.chathub-import-dialog .hm-hint code {
+	color: var(--text-secondary);
+}
+
+.chathub-import-dialog .hm-label {
+	font-size: 13px;
+	font-weight: 600;
+	color: var(--text-secondary);
+}
+
+/* Paste/file source toggle — same underline geometry as .modal-tab so the
+   dialog reads as the same design system as the channel modal. width:100%
+   counters .form-row's align-items: flex-start shrink-to-fit. */
+.chathub-import-dialog .hm-tabs {
+	display: flex;
+	gap: 2px;
+	width: 100%;
+	margin-bottom: 14px;
+	border-bottom: 1px solid var(--border);
+}
+
+.chathub-import-dialog .hm-tab {
+	border: none;
+	border-bottom: 2px solid transparent;
+	background: transparent;
+	color: var(--text-muted);
+	padding: 9px 16px 11px;
+	margin-bottom: -1px;
+	font-size: 13px;
+	font-weight: 600;
+	font-family: inherit;
+	cursor: pointer;
+	transition: color 0.15s ease, border-color 0.15s ease;
+}
+
+.chathub-import-dialog .hm-tab:hover {
+	color: var(--text-secondary);
+}
+
+.chathub-import-dialog .hm-tab:focus-visible {
+	outline: 2px solid var(--accent);
+	outline-offset: -2px;
+	border-radius: 6px;
+}
+
+.chathub-import-dialog .hm-tab[aria-selected="true"] {
+	color: var(--text);
+	border-bottom-color: var(--accent);
+}
+
+/* The paste panel is the primary surface; give it room to breathe. The
+   dashboard's .form-row is a flex column with align-items: flex-start, so the
+   panel div needs an explicit width to stop the textarea shrink-to-fitting. */
+.chathub-import-dialog .hm-panel {
+	width: 100%;
+}
+
+.chathub-import-dialog #chathub-import-raw {
+	min-height: 220px;
+	resize: vertical;
+	font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+/* The dashboard does not style file inputs; theme the picker and its button
+   to match the text inputs. */
+.chathub-import-dialog input[type="file"] {
+	box-sizing: border-box;
+	width: 100%;
+	background: var(--bg);
+	border: 1px solid var(--border);
+	color: var(--text-secondary);
+	padding: 10px 14px;
+	border-radius: var(--radius-sm);
+	font-size: 14px;
+}
+
+.chathub-import-dialog input[type="file"]::file-selector-button {
+	border: none;
+	border-radius: 6px;
+	margin-right: 12px;
+	padding: 6px 12px;
+	font-size: 13px;
+	font-weight: 600;
+	font-family: inherit;
+	background: var(--surface-2);
+	color: var(--text);
+	cursor: pointer;
+}
+
+.chathub-import-dialog .hm-file-hint {
+	margin: 8px 0 0;
+	font-size: 12px;
+	color: var(--text-muted);
+}
+
+.chathub-import-dialog .hm-check {
+	display: flex;
+	align-items: center;
+	gap: 9px;
+	font-size: 13px;
+	color: var(--text-secondary);
+	cursor: pointer;
+}
+
+/* Native checkboxes stay tiny at this font size; give the dialog's one a
+   comfortable hit target while keeping the system accent-color. */
+.chathub-import-dialog .hm-check input[type="checkbox"] {
+	width: 15px;
+	height: 15px;
+	margin: 0;
+	flex: none;
+	cursor: pointer;
+}
+
+.chathub-import-dialog .hm-preview {
+	max-height: 240px;
+	overflow-y: auto;
+	border: 1px solid var(--border);
+	border-radius: var(--radius-sm);
+	margin-top: 14px;
+}
+
+.chathub-import-dialog .hm-table {
+	width: 100%;
+	border-collapse: collapse;
+	font-size: 12.5px;
+}
+
+.chathub-import-dialog .hm-table th {
+	text-align: left;
+	font-size: 12px;
+	font-weight: 600;
+	text-transform: uppercase;
+	letter-spacing: 0.05em;
+	color: var(--text-muted);
+	padding: 6px 10px;
+	border-bottom: 1px solid var(--border);
+}
+
+.chathub-import-dialog .hm-table td {
+	padding: 7px 10px;
+	border-bottom: 1px solid var(--border);
+	vertical-align: top;
+	color: var(--text);
+}
+
+.chathub-import-dialog .hm-table td.hm-reasons {
+	color: var(--text-muted);
+}
+
+.chathub-import-dialog .hm-pill {
+	display: inline-block;
+	padding: 1px 8px;
+	border-radius: 999px;
+	font-size: 11px;
+	font-weight: 600;
+	white-space: nowrap;
+}
+
+.chathub-import-dialog .hm-pill.ok {
+	color: var(--ok);
+	background: color-mix(in srgb, var(--ok) 14%, transparent);
+}
+
+.chathub-import-dialog .hm-pill.warn {
+	color: var(--warn);
+	background: color-mix(in srgb, var(--warn) 14%, transparent);
+}
+
+.chathub-import-dialog .hm-pill.error {
+	color: var(--danger);
+	background: color-mix(in srgb, var(--danger) 14%, transparent);
+}
+
+.chathub-import-dialog .hm-message {
+	font-size: 13px;
+	margin: 10px 0 0;
+}
+
+#chathub-import-error {
+	color: var(--danger);
+}
+
+#chathub-import-result {
+	color: var(--text-secondary);
+}
+
+/* Footer action bar pinned below the scrolling body. */
+.chathub-import-dialog .hm-actions {
+	display: flex;
+	justify-content: flex-end;
+	gap: 10px;
+	padding: 14px 28px;
+	border-top: 1px solid var(--border);
+	background: var(--surface);
+}

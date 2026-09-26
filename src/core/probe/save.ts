@@ -1,6 +1,7 @@
 import type { Channel } from "../../types/channel.ts"
 import type { ChannelCapabilities } from "../../types/capability.ts"
 import { validateChannel } from "../compat.ts"
+import { getSourceContributionForChannel } from "../../plugins/source/registry.ts"
 import { probeChannel, type ProbeChannelOptions } from "./capability.ts"
 import { log } from "../../util/log.ts"
 import { getKv, KV_KEYS } from "../../store/kv.ts"
@@ -50,7 +51,15 @@ export async function saveChannelWithProbe(
 	options: SaveChannelOptions,
 ): Promise<SaveResult> {
 	const capabilities = await probeChannel(channel, options)
-	const result = validateChannel(channel, capabilities)
+	// A bound source plugin validates its own channels first; null defers to the
+	// kernel's generic protocol rules.
+	const pluginErrors = getSourceContributionForChannel(channel)?.validateChannel?.(
+		channel,
+		capabilities,
+	)
+	const result = pluginErrors
+		? { ok: pluginErrors.length === 0, errors: pluginErrors }
+		: validateChannel(channel, capabilities)
 	if (!result.ok) {
 		log.warn("channel rejected at save", { channelId: channel.id, errors: result.errors })
 		throw new ChannelValidationError(result.errors)

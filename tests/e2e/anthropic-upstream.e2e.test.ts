@@ -315,7 +315,9 @@ async function configureAnthropicOnlyChannel(
 	})
 	const parsed = await res.json()
 	if (!res.ok) {
-		throw new Error(`anthropic channel creation failed (${res.status}): ${JSON.stringify(parsed)}`)
+		throw new Error(
+			`anthropic channel creation failed (${res.status}): ${JSON.stringify(parsed)}`,
+		)
 	}
 }
 
@@ -390,7 +392,11 @@ Deno.test("anthropic upstream: an OpenAI request is answered in OpenAI shape", a
 				messages: [{ role: "user", content: "hi" }],
 			})
 			const body = await res.json()
-			assertEquals(res.status, 200, `expected 200, got ${res.status}: ${JSON.stringify(body)}`)
+			assertEquals(
+				res.status,
+				200,
+				`expected 200, got ${res.status}: ${JSON.stringify(body)}`,
+			)
 
 			// An OpenAI SDK reads exactly these fields. An Anthropic reply relayed
 			// unconverted still looks like JSON, so nothing short of asserting the
@@ -531,7 +537,9 @@ Deno.test("anthropic upstream: a streamed reply is converted to OpenAI chunks", 
 
 			// A client waits for `finish_reason` to know the turn ended.
 			const finishes = chunks
-				.flatMap((chunk) => (chunk.choices as Array<Record<string, unknown>> | undefined) ?? [])
+				.flatMap((chunk) =>
+					(chunk.choices as Array<Record<string, unknown>> | undefined) ?? []
+				)
 				.map((choice) => choice.finish_reason)
 				.filter((reason) => reason !== null && reason !== undefined)
 			assertEquals(finishes, ["stop"], `expected exactly one terminal reason: ${finishes}`)
@@ -570,7 +578,11 @@ Deno.test("anthropic upstream: cache tokens are added into prompt_tokens", async
 				messages: [{ role: "user", content: "cached prompt" }],
 			})
 			const body = await res.json()
-			assertEquals(res.status, 200, `expected 200, got ${res.status}: ${JSON.stringify(body)}`)
+			assertEquals(
+				res.status,
+				200,
+				`expected 200, got ${res.status}: ${JSON.stringify(body)}`,
+			)
 
 			// The two protocols disagree on whether cached input is already counted.
 			// Anthropic's `input_tokens` EXCLUDES both cache figures, which are
@@ -666,7 +678,11 @@ Deno.test("anthropic upstream: a both-protocols channel serves each shape native
 			assertEquals(oaBody.choices[0].message.content, "native openai reply")
 
 			const afterOpenAI = upstream.inferenceRequests()
-			assertEquals(afterOpenAI.length, 1, `expected one upstream call, saw ${afterOpenAI.length}`)
+			assertEquals(
+				afterOpenAI.length,
+				1,
+				`expected one upstream call, saw ${afterOpenAI.length}`,
+			)
 			// The path the upstream saw is the only proof no conversion happened: a
 			// converted request is still well-formed and still returns a completion.
 			assert(

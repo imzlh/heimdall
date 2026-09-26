@@ -155,6 +155,7 @@ function toISO(ms: number | undefined): string {
 }
 
 export function mapChannel(legacy: LegacyChannel): Channel {
+	const pluginId = legacy.pluginId ? PLUGIN_ID_MAP[legacy.pluginId] ?? legacy.pluginId : undefined
 	return {
 		id: legacy.id,
 		name: legacy.name,
@@ -165,10 +166,17 @@ export function mapChannel(legacy: LegacyChannel): Channel {
 		compat: mapCompat(legacy),
 		modelMap: legacy.modelMap,
 		cooldownMs: legacy.cooldownMs ??
-			(legacy.cooldownMinutes != null ? Math.round(legacy.cooldownMinutes * 60_000) : undefined),
+			(legacy.cooldownMinutes != null
+				? Math.round(legacy.cooldownMinutes * 60_000)
+				: undefined),
 		treat401AsCooldown: legacy.treat401AsCooldown,
-		pluginId: legacy.pluginId ? PLUGIN_ID_MAP[legacy.pluginId] ?? legacy.pluginId : undefined,
+		pluginId,
 		pluginExtra: legacy.pluginExtra,
+		bindings: pluginId
+			? {
+				account: [{ pluginId, role: "account", config: legacy.pluginExtra ?? {} }],
+			}
+			: undefined,
 		checkinEnabled: legacy.checkinEnabled ?? false,
 		createdAt: toISO(legacy.createdAt),
 		updatedAt: toISO(legacy.updatedAt),
@@ -346,7 +354,9 @@ export async function migrate(args: Args): Promise<void> {
 			const date = String(entry.key[2] ?? entry.value.date ?? "")
 			const model = String(entry.key[3] ?? entry.value.model ?? "unknown")
 			if (!date || !model) continue
-			if (!args.dry) await kv!.set(KV_KEYS.modelDailyStats(date, model), mapCounters(entry.value))
+			if (!args.dry) {
+				await kv!.set(KV_KEYS.modelDailyStats(date, model), mapCounters(entry.value))
+			}
 			counts.modelStats++
 		}
 

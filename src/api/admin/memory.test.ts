@@ -191,9 +191,12 @@ Deno.test({
 		})
 		setKvForTesting(tracked as Deno.Kv)
 		try {
-			const response = await createMemoryApp().request(`/${"x".repeat(MAX_MEMORY_ID_CHARS + 1)}`, {
-				method: "DELETE",
-			})
+			const response = await createMemoryApp().request(
+				`/${"x".repeat(MAX_MEMORY_ID_CHARS + 1)}`,
+				{
+					method: "DELETE",
+				},
+			)
 			assertEquals(response.status, 400)
 			const body = await response.json() as { error: { message: string; type: string } }
 			assertEquals(body.error.type, "invalid_request_error")

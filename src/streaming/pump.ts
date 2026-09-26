@@ -329,7 +329,9 @@ export function relayWithUsage(
 						// a success — clearing the channel's failure count and keeping it
 						// selectable while it served empty replies.
 						if (tracker.dataEventCount === 0) {
-							reportStreamFailure(new Error("upstream stream ended without data events"))
+							reportStreamFailure(
+								new Error("upstream stream ended without data events"),
+							)
 							await finalize("error")
 						} else {
 							await finalize(terminalPending)
@@ -362,8 +364,12 @@ export function relayWithUsage(
 						// that is the contract promising a finish reason; a provider that omits
 						// the sentinel still reports one, and one that reports neither still
 						// emits usage once generation is done.
-						if (tracker.sawChatChunk && !tracker.sawCompletionSignal && !tracker.usage) {
-							reportStreamFailure(new Error("upstream stream ended before completing"))
+						if (
+							tracker.sawChatChunk && !tracker.sawCompletionSignal && !tracker.usage
+						) {
+							reportStreamFailure(
+								new Error("upstream stream ended before completing"),
+							)
 							await finalize("error")
 							closed = true
 							controller.close()
@@ -482,14 +488,16 @@ export function relayFramedWithUsage(
 		if (reason === "cancel") {
 			try {
 				while (
-					pendingIndex < pendingEvents.length && !tracker.terminal && !tracker.protocolError
+					pendingIndex < pendingEvents.length && !tracker.terminal &&
+					!tracker.protocolError
 				) {
 					tracker.consumeEvent(takePending())
 				}
 				if (!tracker.terminal && !tracker.protocolError) {
 					finishParser()
 					while (
-						pendingIndex < pendingEvents.length && !tracker.terminal && !tracker.protocolError
+						pendingIndex < pendingEvents.length && !tracker.terminal &&
+						!tracker.protocolError
 					) {
 						tracker.consumeEvent(takePending())
 					}
@@ -589,8 +597,12 @@ export function relayFramedWithUsage(
 						// Same reasoning as the passthrough relay: no terminal marker, no finish
 						// reason, and no usage means the answer was truncated rather than that
 						// the provider simply omits the sentinel.
-						if (tracker.sawChatChunk && !tracker.sawCompletionSignal && !tracker.usage) {
-							reportStreamFailure(new Error("upstream stream ended before completing"))
+						if (
+							tracker.sawChatChunk && !tracker.sawCompletionSignal && !tracker.usage
+						) {
+							reportStreamFailure(
+								new Error("upstream stream ended before completing"),
+							)
 							await finalize("error")
 							closed = true
 							controller.close()

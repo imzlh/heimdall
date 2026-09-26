@@ -16,6 +16,7 @@ import {
 	protocolSupportsEndpoint,
 } from "../compat.ts"
 import { log } from "../../util/log.ts"
+import { invokeBusinessCapability } from "../../plugins/business/index.ts"
 import { TtlCache } from "./cache.ts"
 import { normalizeModelId } from "./normalize.ts"
 
@@ -323,10 +324,17 @@ export function buildModelCatalog(
 				// request, so the catalogue can only promise what both accept.
 				modelLimits.set(model, {
 					...(minDefined(existing.contextTokens, limits.contextTokens) !== undefined
-						? { contextTokens: minDefined(existing.contextTokens, limits.contextTokens) }
+						? {
+							contextTokens: minDefined(existing.contextTokens, limits.contextTokens),
+						}
 						: {}),
 					...(minDefined(existing.maxOutputTokens, limits.maxOutputTokens) !== undefined
-						? { maxOutputTokens: minDefined(existing.maxOutputTokens, limits.maxOutputTokens) }
+						? {
+							maxOutputTokens: minDefined(
+								existing.maxOutputTokens,
+								limits.maxOutputTokens,
+							),
+						}
 						: {}),
 				})
 			}
@@ -571,7 +579,7 @@ export function orderImageCandidatesForChat(catalog: ModelCatalog, chatModel: st
 	)
 }
 
-async function buildCatalog(): Promise<ModelCatalog> {
+async function buildLegacyCatalog(): Promise<ModelCatalog> {
 	const [channelsResult, capabilitiesResult] = await Promise.allSettled([
 		listChannels(),
 		listCapabilities(),
@@ -579,6 +587,19 @@ async function buildCatalog(): Promise<ModelCatalog> {
 	if (channelsResult.status === "rejected") throw channelsResult.reason
 	if (capabilitiesResult.status === "rejected") throw capabilitiesResult.reason
 	return buildModelCatalog(channelsResult.value, capabilitiesResult.value)
+}
+
+/**
+ * Active catalog aggregation path. The core retains cache, deadline, and stale
+ * fallback ownership while an installed catalog plugin may replace aggregation.
+ */
+async function buildCatalog(): Promise<ModelCatalog> {
+	return await invokeBusinessCapability(
+		"catalog.models",
+		undefined,
+		{ deadline: Date.now() + PROXY_CONTROL_PLANE_TIMEOUT_MS },
+		() => buildLegacyCatalog(),
+	)
 }
 
 const catalog = new TtlCache<ModelCatalog>(

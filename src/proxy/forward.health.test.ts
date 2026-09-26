@@ -124,13 +124,15 @@ Deno.test({
 				const signal = init?.signal
 				const abort = () =>
 					reject(signal?.reason ?? new DOMException("Aborted", "AbortError"))
-				if (signal?.aborted) abort()
-				else signal?.addEventListener("abort", abort, { once: true })
+				if (signal?.aborted) {
+					abort()
+				} else signal?.addEventListener("abort", abort, { once: true })
 			})) as typeof fetch
 		const controller = new AbortController()
 		try {
 			const pending = forwardInference(inbound(model), {}, { signal: controller.signal })
-			setTimeout(() => controller.abort(), 5)
+			setTimeout(() =>
+				controller.abort(), 5)
 			const response = await pending
 			assertEquals(response.status, 499)
 		} finally {
@@ -313,7 +315,11 @@ Deno.test({
 			)
 		}) as typeof fetch
 		try {
-			const result = await withFailingHealth(model, 2, async () => forwardInference(inbound(model)))
+			const result = await withFailingHealth(
+				model,
+				2,
+				async () => forwardInference(inbound(model)),
+			)
 			assertEquals(result.status, 200)
 			assertEquals(await result.json(), { id: "ok", choices: [] })
 			assertEquals(calls.length, 2)
@@ -337,7 +343,11 @@ Deno.test({
 				}),
 			)) as typeof fetch
 		try {
-			const result = await withFailingHealth(model, 1, async () => forwardInference(inbound(model)))
+			const result = await withFailingHealth(
+				model,
+				1,
+				async () => forwardInference(inbound(model)),
+			)
 			assertEquals(result.status, 200)
 			assertEquals(await result.json(), { answer: "ok", choices: [] })
 		} finally {
@@ -482,7 +492,10 @@ Deno.test({
 			const body = await Promise.race([
 				response.text(),
 				new Promise<never>((_, reject) => {
-					timer = setTimeout(() => reject(new Error("logical terminal did not close")), 250)
+					timer = setTimeout(
+						() => reject(new Error("logical terminal did not close")),
+						250,
+					)
 				}),
 			])
 			assertStringIncludes(body, '"content":"before"')

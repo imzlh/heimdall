@@ -87,7 +87,9 @@ Deno.test("anthropic.messages -> openai.chat: text stream produces chunks + DONE
 	)
 	assertEquals(Boolean(finishChunk), true)
 	// usage chunk present with summed totals
-	const usageChunk = dataEvents.map((e) => e.data).map((d) => d === "[DONE]" ? null : JSON.parse(d))
+	const usageChunk = dataEvents.map((e) => e.data).map((d) =>
+		d === "[DONE]" ? null : JSON.parse(d)
+	)
 		.find((o) => o && o.usage)
 	assertEquals(usageChunk.usage, { prompt_tokens: 7, completion_tokens: 4, total_tokens: 11 })
 })
@@ -153,7 +155,9 @@ Deno.test("anthropic.messages -> openai.chat: cache tokens fold into prompt_toke
 		'event: message_stop\ndata: {"type":"message_stop"}\n\n',
 	])
 	const dataEvents = events.filter((e) => e.event === undefined)
-	const usageChunk = dataEvents.map((e) => e.data).map((d) => d === "[DONE]" ? null : JSON.parse(d))
+	const usageChunk = dataEvents.map((e) => e.data).map((d) =>
+		d === "[DONE]" ? null : JSON.parse(d)
+	)
 		.find((o) => o && o.usage)
 	// prompt_tokens = 10 + 200 + 30 = 240 (legacy would have reported only 10).
 	assertEquals(usageChunk.usage.prompt_tokens, 240)

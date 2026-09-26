@@ -142,7 +142,9 @@ Deno.test("a recent search restricts the window; a plain one searches the whole 
 	const serveTavily = (_url: string | URL | Request, init?: RequestInit) => {
 		bodies.push(String(init?.body ?? ""))
 		return Promise.resolve(
-			Response.json({ results: [{ title: "t", url: "https://example.com/x", content: "c" }] }),
+			Response.json({
+				results: [{ title: "t", url: "https://example.com/x", content: "c" }],
+			}),
 		)
 	}
 	await searchWeb("今天的新闻", {
@@ -274,7 +276,11 @@ Deno.test("malformed tavily rows are dropped or coerced, never thrown on", async
 					{ title: { nested: true }, url: "https://object-title.example.com/" },
 					"a bare string row",
 					null,
-					{ title: "Fine", url: "https://fine.example.com/", content: ["not", "a", "string"] },
+					{
+						title: "Fine",
+						url: "https://fine.example.com/",
+						content: ["not", "a", "string"],
+					},
 				],
 			}),
 	]])
@@ -335,7 +341,11 @@ Deno.test("duplicate URLs collapse to one row", async () => {
 					{ title: "Trailing slash", url: "https://example.com/page/", content: "three" },
 					{ title: "Uppercase host", url: "https://EXAMPLE.com/page", content: "four" },
 					{ title: "Real second", url: "https://example.com/other", content: "five" },
-					{ title: "Query differs", url: "https://example.com/page?id=2", content: "six" },
+					{
+						title: "Query differs",
+						url: "https://example.com/page?id=2",
+						content: "six",
+					},
 				],
 			}),
 	]])
@@ -377,7 +387,11 @@ Deno.test("all results filtered out reports no_results", async () => {
 			tavilyBody({
 				results: [
 					{ title: "Loopback", url: "http://127.0.0.1:8080/admin", content: "" },
-					{ title: "Metadata", url: "http://169.254.169.254/latest/meta-data/", content: "" },
+					{
+						title: "Metadata",
+						url: "http://169.254.169.254/latest/meta-data/",
+						content: "",
+					},
 				],
 			}),
 	]])
@@ -420,7 +434,10 @@ Deno.test("a realistic two-result page parses", () => {
 		snippet: "The official Deno manual.",
 	})
 	// The heading link, not the breadcrumb above it, and not the advert block.
-	assert(!results.some((row) => row.url.includes("ads.example.com")), "an ad block must not parse")
+	assert(
+		!results.some((row) => row.url.includes("ads.example.com")),
+		"an ad block must not parse",
+	)
 	assertEquals(results[1].url, "https://docs.deno.com/runtime")
 })
 
@@ -841,7 +858,10 @@ Deno.test("percent-encoding is measured on the URL a caller receives", async () 
 	const raw = `https://example.com/${"\u4e2d".repeat(700)}`
 	assert(raw.length < 2_048, `the raw string must be inside the bound, was ${raw.length}`)
 	const normalized = new URL(raw).href
-	assert(normalized.length > 2_048, `the normalised form must exceed it, was ${normalized.length}`)
+	assert(
+		normalized.length > 2_048,
+		`the normalised form must exceed it, was ${normalized.length}`,
+	)
 	const stub = stubFetch([[
 		"api.tavily.com",
 		() => tavilyBody({ results: [{ title: "Encoded", url: raw, content: "" }] }),

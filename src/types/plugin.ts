@@ -77,6 +77,8 @@ export interface PluginContext {
 	apiKey: string
 	/** Effective base URL for the protocol the plugin cares about. */
 	baseUrl?: string
+	/** Native client for the channel's bound outbound proxy, when configured. */
+	httpClient?: Deno.HttpClient
 	/** Per-channel free-form plugin settings (validated against `fields`). */
 	extra: Record<string, unknown>
 	/** Cooperative cancellation for bounded plugin operations. */

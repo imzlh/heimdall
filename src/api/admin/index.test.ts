@@ -29,6 +29,17 @@ Deno.test("admin API answers liveness without touching any dependency", async ()
 	assert(typeof body.ts === "number")
 })
 
+Deno.test("admin API exposes the protocol registry", async () => {
+	const response = await adminApp().request("http://localhost/protocols", authed())
+	assertEquals(response.status, 200)
+	const body = await response.json()
+	assertEquals(body.protocols.map((protocol: { key: string }) => protocol.key), [
+		"anthropic",
+		"chathub",
+		"openai",
+	])
+})
+
 Deno.test({
 	name: "admin readiness exposes channel inventory that public /ready withholds",
 	permissions: { env: true, read: true, write: true },

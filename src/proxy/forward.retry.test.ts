@@ -814,7 +814,10 @@ Deno.test({
 		try {
 			const response = await forwardInference(inbound(model))
 			assertEquals(response.status, 502)
-			assertEquals((await response.json()).error.message, "upstream returned an empty response")
+			assertEquals(
+				(await response.json()).error.message,
+				"upstream returned an empty response",
+			)
 		} finally {
 			globalThis.fetch = originalFetch
 			kv.close()

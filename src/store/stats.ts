@@ -129,7 +129,9 @@ async function commitBatch(date: string, batch: PendingBatch): Promise<boolean> 
 	for (let attempt = 0; attempt < MAX_STAT_ATTEMPTS; attempt++) {
 		const [dailyEntry, ...modelReads] = await Promise.all([
 			kv.get<StatsCounters>(dailyKey),
-			...modelEntries.map(([model]) => kv.get<StatsCounters>(KV_KEYS.modelDailyStats(date, model))),
+			...modelEntries.map(([model]) =>
+				kv.get<StatsCounters>(KV_KEYS.modelDailyStats(date, model))
+			),
 		])
 		let atomic = kv.atomic()
 			.check(dailyEntry)

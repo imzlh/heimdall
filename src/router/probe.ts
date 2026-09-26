@@ -144,7 +144,12 @@ export async function probeOne(
 			currentChannel.id,
 			states.length > 0 ? states : [
 				reachable
-					? healthAfterSuccess(currentChannel.id, healthEntry.value, { probe: true }, transitionAt)
+					? healthAfterSuccess(
+						currentChannel.id,
+						healthEntry.value,
+						{ probe: true },
+						transitionAt,
+					)
 					: healthAfterFailure(
 						currentChannel,
 						healthEntry.value,
@@ -240,7 +245,11 @@ export async function probeEligible(availableMaxAgeMs = PROBE_INTERVAL_MS): Prom
 		.map((ch) => ({
 			ch,
 			health: healthMap.get(ch.id) ??
-				({ channelId: ch.id, status: "available", consecutiveFailures: 0 } as ChannelHealth),
+				({
+					channelId: ch.id,
+					status: "available",
+					consecutiveFailures: 0,
+				} as ChannelHealth),
 		}))
 		.filter(({ health }) => isProbeEligible(health, now, availableMaxAgeMs))
 		// Recovery work comes first; stale but currently available channels are last.

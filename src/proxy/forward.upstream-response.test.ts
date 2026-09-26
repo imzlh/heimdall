@@ -128,7 +128,11 @@ Deno.test({
 		const originalFetch = globalThis.fetch
 		const hits: string[] = []
 		globalThis.fetch = ((input: string | URL | Request) => {
-			const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url
+			const url = typeof input === "string"
+				? input
+				: input instanceof URL
+				? input.href
+				: input.url
 			hits.push(url)
 			// The shape a retired relay actually returns: HTTP 200, no `choices`,
 			// no usage, and its own status envelope in place of a completion.
@@ -222,7 +226,9 @@ Deno.test({
 			calls.push(`${method} ${url.host}${url.pathname}`)
 			if (url.host === "responses-upload-down.invalid") {
 				assertEquals(url.pathname, "/v1/files")
-				return Response.json({ error: { message: "file service unavailable" } }, { status: 503 })
+				return Response.json({ error: { message: "file service unavailable" } }, {
+					status: 503,
+				})
 			}
 			if (method === "POST" && url.pathname === "/v1/files") {
 				const form = init?.body as FormData
@@ -424,7 +430,10 @@ Deno.test({
 					assertEquals(outcomes[0]?.terminal, "upstream_error")
 					const health = await getHealth(channel.id)
 					assertEquals(health?.status, "cooldown")
-					assertEquals(health?.lastError, `upstream response is missing a valid ${field} array`)
+					assertEquals(
+						health?.lastError,
+						`upstream response is missing a valid ${field} array`,
+					)
 				} finally {
 					globalThis.fetch = originalFetch
 					kv.close()
@@ -509,7 +518,10 @@ Deno.test({
 					new Response(
 						JSON.stringify({
 							type: "error",
-							error: { type: "invalid_request_error", message: "bad anthropic request" },
+							error: {
+								type: "invalid_request_error",
+								message: "bad anthropic request",
+							},
 						}),
 						{
 							status: 400,
@@ -602,10 +614,13 @@ Deno.test({
 			const providerMessage = `credential ${leaked} rejected: ${"x".repeat(3_000)}`
 			globalThis.fetch = (() =>
 				Promise.resolve(
-					new Response(JSON.stringify({ msg: providerMessage, error_code: "E_AUTH_9001" }), {
-						status: 400,
-						headers: { "content-type": "application/json" },
-					}),
+					new Response(
+						JSON.stringify({ msg: providerMessage, error_code: "E_AUTH_9001" }),
+						{
+							status: 400,
+							headers: { "content-type": "application/json" },
+						},
+					),
 				)) as typeof fetch
 			let body = ""
 			try {
@@ -676,7 +691,10 @@ Deno.test({
 			assertEquals(body.includes(reason), false)
 			assertEquals(body.includes('"msg"'), false)
 			assertEquals(JSON.parse(body), {
-				error: { message: "upstream returned an incompatible response", type: "upstream_error" },
+				error: {
+					message: "upstream returned an incompatible response",
+					type: "upstream_error",
+				},
 			})
 		} finally {
 			globalThis.fetch = originalFetch

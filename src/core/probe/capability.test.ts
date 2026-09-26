@@ -46,7 +46,8 @@ Deno.test({
 			if (url.includes("/chat/completions")) {
 				return Promise.resolve(Response.json({
 					error: {
-						message: "You have run out of credits or need a Grok subscription. Add credits at " +
+						message:
+							"You have run out of credits or need a Grok subscription. Add credits at " +
 							"https://grok.com/?_s=usage or upgrade at https://grok.com/supergrok.",
 					},
 				}, { status: 400 }))
@@ -73,10 +74,14 @@ Deno.test({
 		// every domestic relay.
 		globalThis.fetch = ((input: string | URL | Request) => {
 			const url = String(input instanceof Request ? input.url : input)
-			if (url.includes("/models")) return Promise.resolve(Response.json({ data: [{ id: "m1" }] }))
+			if (url.includes("/models")) {
+				return Promise.resolve(Response.json({ data: [{ id: "m1" }] }))
+			}
 			if (url.includes("/chat/completions")) {
 				return Promise.resolve(
-					Response.json({ error: { message: "余额不足，请充值后再试" } }, { status: 402 }),
+					Response.json({ error: { message: "余额不足，请充值后再试" } }, {
+						status: 402,
+					}),
 				)
 			}
 			return Promise.resolve(new Response("not found", { status: 404 }))
@@ -110,7 +115,9 @@ Deno.test({
 			}
 			if (url.includes("/messages")) {
 				return Promise.resolve(
-					Response.json({ error: { message: "max_tokens is required" } }, { status: 400 }),
+					Response.json({ error: { message: "max_tokens is required" } }, {
+						status: 400,
+					}),
 				)
 			}
 			return Promise.resolve(new Response("not found", { status: 404 }))
@@ -198,7 +205,11 @@ Deno.test({
 		try {
 			const previous: ChannelCapabilities = {
 				probedAt: Date.now() - 60_000,
-				openai: { reachable: true, endpoints: { models: true, chat: true }, models: ["kept"] },
+				openai: {
+					reachable: true,
+					endpoints: { models: true, chat: true },
+					models: ["kept"],
+				},
 			}
 			const caps = await probeChannel(testChannel(), { previous })
 			// The endpoint answered, so `models: true` is correct here — the shape, not
@@ -232,7 +243,11 @@ Deno.test({
 		try {
 			const previous: ChannelCapabilities = {
 				probedAt: Date.now() - 60_000,
-				openai: { reachable: true, endpoints: { models: true, chat: true }, models: ["gone"] },
+				openai: {
+					reachable: true,
+					endpoints: { models: true, chat: true },
+					models: ["gone"],
+				},
 			}
 			const caps = await probeChannel(testChannel(), { previous })
 			assertEquals(caps.openai?.models, [])
@@ -305,7 +320,11 @@ Deno.test({
 	fn: async () => {
 		const originalFetch = globalThis.fetch
 		globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
-			const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url
+			const url = typeof input === "string"
+				? input
+				: input instanceof URL
+				? input.href
+				: input.url
 			if (url === "https://catalog.example.com/list") {
 				const headers = new Headers(init?.headers)
 				assertEquals(headers.get("x-panel-token"), "panel-secret")
@@ -354,7 +373,11 @@ Deno.test({
 	fn: async () => {
 		const originalFetch = globalThis.fetch
 		globalThis.fetch = ((input: RequestInfo | URL) => {
-			const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url
+			const url = typeof input === "string"
+				? input
+				: input instanceof URL
+				? input.href
+				: input.url
 			if (url.includes("catalog-fail")) {
 				return Promise.resolve(new Response("provider error", { status: 502 }))
 			}
@@ -400,7 +423,11 @@ Deno.test({
 		const originalFetch = globalThis.fetch
 		let crossOriginFetches = 0
 		globalThis.fetch = ((input: RequestInfo | URL) => {
-			const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url
+			const url = typeof input === "string"
+				? input
+				: input instanceof URL
+				? input.href
+				: input.url
 			if (url.startsWith("https://catalog.example")) crossOriginFetches++
 			if (url.endsWith("/v1/models")) {
 				return Promise.resolve(Response.json({ data: [{ id: "standard-model" }] }))
@@ -491,7 +518,9 @@ Deno.test({
 	fn: async () => {
 		const originalFetch = globalThis.fetch
 		globalThis.fetch = (() =>
-			Promise.resolve(new Response("temporarily unavailable", { status: 503 }))) as typeof fetch
+			Promise.resolve(
+				new Response("temporarily unavailable", { status: 503 }),
+			)) as typeof fetch
 		const channel = testChannel({
 			compat: { openai: { baseUrl: "https://api.example.com", models: ["manual"] } },
 		})
@@ -712,7 +741,8 @@ Deno.test({
 			assert(signal)
 			signals.push(signal)
 			return new Promise<Response>((_resolve, reject) => {
-				const abort = () => reject(signal.reason ?? new DOMException("Aborted", "AbortError"))
+				const abort = () =>
+					reject(signal.reason ?? new DOMException("Aborted", "AbortError"))
 				if (signal.aborted) abort()
 				else signal.addEventListener("abort", abort, { once: true })
 			})
@@ -760,7 +790,8 @@ Deno.test({
 			assert(signal)
 			upstreamSignals.push(signal)
 			return new Promise<Response>((_resolve, reject) => {
-				const abort = () => reject(signal.reason ?? new DOMException("Aborted", "AbortError"))
+				const abort = () =>
+					reject(signal.reason ?? new DOMException("Aborted", "AbortError"))
 				if (signal.aborted) abort()
 				else signal.addEventListener("abort", abort, { once: true })
 			})
@@ -798,7 +829,11 @@ Deno.test({
 		const originalFetch = globalThis.fetch
 		let discoverySignal: AbortSignal | undefined
 		globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
-			const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url
+			const url = typeof input === "string"
+				? input
+				: input instanceof URL
+				? input.href
+				: input.url
 			if (url === "https://catalog.example.com/models") {
 				discoverySignal = init?.signal ?? undefined
 				assert(discoverySignal)
@@ -855,7 +890,11 @@ Deno.test({
 				)
 			}
 			return Promise.resolve(
-				Response.json({ code: 0, msg: "该接口未接入公益站独立网关，旧转发链路已关闭", data: null }),
+				Response.json({
+					code: 0,
+					msg: "该接口未接入公益站独立网关，旧转发链路已关闭",
+					data: null,
+				}),
 			)
 		}) as typeof fetch
 		try {
@@ -885,7 +924,10 @@ Deno.test({
 			}
 			if (url.includes("/chat/completions")) {
 				return Promise.resolve(
-					Response.json({ object: "chat.completion", choices: [{ index: 0, message: {} }] }),
+					Response.json({
+						object: "chat.completion",
+						choices: [{ index: 0, message: {} }],
+					}),
 				)
 			}
 			return Promise.resolve(new Response("nope", { status: 404 }))
@@ -946,7 +988,9 @@ Deno.test({
 		globalThis.fetch = ((input: string | URL | Request) => {
 			const url = String(input instanceof Request ? input.url : input)
 			if (url.includes("/models")) {
-				return Promise.resolve(Response.json({ object: "list", data: [{ id: "gpt-image-2" }] }))
+				return Promise.resolve(
+					Response.json({ object: "list", data: [{ id: "gpt-image-2" }] }),
+				)
 			}
 			if (url.includes("/images/generations")) {
 				return Promise.resolve(
@@ -997,7 +1041,9 @@ Deno.test({
 			for (const [path, reply] of Object.entries(bodies)) {
 				if (url.includes(path)) {
 					return Promise.resolve(
-						Response.json({ error: { message: reply.message } }, { status: reply.status }),
+						Response.json({ error: { message: reply.message } }, {
+							status: reply.status,
+						}),
 					)
 				}
 			}
@@ -1048,7 +1094,9 @@ Deno.test({
 				return Promise.resolve(
 					body.includes("gpt-image-2")
 						? new Response("not found", { status: 404 })
-						: Response.json({ error: { message: "no default image model" } }, { status: 500 }),
+						: Response.json({ error: { message: "no default image model" } }, {
+							status: 500,
+						}),
 				)
 			}
 			return Promise.resolve(new Response("not found", { status: 404 }))
@@ -1095,19 +1143,26 @@ Deno.test({
 		globalThis.fetch = ((input: string | URL | Request, init?: RequestInit) => {
 			const url = String(input instanceof Request ? input.url : input)
 			if (url.includes("/models")) {
-				return Promise.resolve(Response.json({ object: "list", data: [{ id: "grok-4.5" }] }))
+				return Promise.resolve(
+					Response.json({ object: "list", data: [{ id: "grok-4.5" }] }),
+				)
 			}
 			if (url.includes("/chat/completions")) {
 				const body = String(init?.body ?? "")
 				chatBodies.push(body)
 				if (!body.includes("grok-4.5")) {
 					return Promise.resolve(
-						Response.json({ error: { message: "unknown provider for model" } }, { status: 500 }),
+						Response.json({ error: { message: "unknown provider for model" } }, {
+							status: 500,
+						}),
 					)
 				}
 				return Promise.resolve(
 					Response.json({
-						error: { message: "Invalid request: messages is required", param: "messages" },
+						error: {
+							message: "Invalid request: messages is required",
+							param: "messages",
+						},
 					}, { status: 400 }),
 				)
 			}
@@ -1167,11 +1222,16 @@ Deno.test({
 				}
 				if (body.includes("grok-4.5")) {
 					return Promise.resolve(Response.json({
-						error: { message: "Invalid request: messages is required", param: "messages" },
+						error: {
+							message: "Invalid request: messages is required",
+							param: "messages",
+						},
 					}, { status: 400 }))
 				}
 				return Promise.resolve(
-					Response.json({ error: { message: "unknown provider for model" } }, { status: 500 }),
+					Response.json({ error: { message: "unknown provider for model" } }, {
+						status: 500,
+					}),
 				)
 			}
 			return Promise.resolve(new Response("not found", { status: 404 }))
@@ -1183,7 +1243,11 @@ Deno.test({
 			// that is the bug, reproduced. Recovery comes from the walk, not the hints:
 			// the refusal names the model, so the next candidate is asked, and its
 			// complaint about the missing `messages` array proves the endpoint exists.
-			assertEquals(chatBodies, ["{}", '{"model":"grok-imagine-image"}', '{"model":"grok-4.5"}'])
+			assertEquals(chatBodies, [
+				"{}",
+				'{"model":"grok-imagine-image"}',
+				'{"model":"grok-4.5"}',
+			])
 		} finally {
 			globalThis.fetch = originalFetch
 		}
@@ -1211,11 +1275,15 @@ Deno.test({
 				chatBodies.push(body)
 				if (body === "{}") {
 					return Promise.resolve(
-						Response.json({ error: { message: "unknown provider for model" } }, { status: 500 }),
+						Response.json({ error: { message: "unknown provider for model" } }, {
+							status: 500,
+						}),
 					)
 				}
 				return Promise.resolve(
-					Response.json({ error: { message: "upstream is having a bad day" } }, { status: 502 }),
+					Response.json({ error: { message: "upstream is having a bad day" } }, {
+						status: 502,
+					}),
 				)
 			}
 			return Promise.resolve(new Response("not found", { status: 404 }))
@@ -1248,7 +1316,9 @@ Deno.test({
 			if (url.includes("/chat/completions")) {
 				chatBodies.push(String(init?.body ?? ""))
 				return Promise.resolve(
-					Response.json({ error: { message: "unknown provider for model" } }, { status: 500 }),
+					Response.json({ error: { message: "unknown provider for model" } }, {
+						status: 500,
+					}),
 				)
 			}
 			return Promise.resolve(new Response("not found", { status: 404 }))
@@ -1288,7 +1358,9 @@ Deno.test({
 				const body = String(init?.body ?? "")
 				chatBodies.push(body)
 				return Promise.resolve(
-					Response.json({ error: { message: "unknown provider for model" } }, { status: 500 }),
+					Response.json({ error: { message: "unknown provider for model" } }, {
+						status: 500,
+					}),
 				)
 			}
 			return Promise.resolve(new Response("not found", { status: 404 }))
@@ -1392,17 +1464,23 @@ Deno.test({
 			}
 			if (url.includes("/chat/completions")) {
 				return Promise.resolve(
-					Response.json({ error: { message: "messages is required", param: "messages" } }, {
-						status: 400,
-					}),
+					Response.json(
+						{ error: { message: "messages is required", param: "messages" } },
+						{
+							status: 400,
+						},
+					),
 				)
 			}
 			// A 5xx: nothing demonstrably handled this, so the endpoint stays
 			// unconfirmed and the upstream's words are what explain it.
 			return Promise.resolve(
-				Response.json({ error: { message: "image generation is disabled for this tier" } }, {
-					status: 503,
-				}),
+				Response.json(
+					{ error: { message: "image generation is disabled for this tier" } },
+					{
+						status: 503,
+					},
+				),
 			)
 		}) as typeof fetch
 		try {
@@ -1430,7 +1508,9 @@ Deno.test({
 		globalThis.fetch = ((input: string | URL | Request, init?: RequestInit) => {
 			const url = String(input instanceof Request ? input.url : input)
 			if (url.includes("/models")) {
-				return Promise.resolve(Response.json({ object: "list", data: [{ id: "gpt-image-2" }] }))
+				return Promise.resolve(
+					Response.json({ object: "list", data: [{ id: "gpt-image-2" }] }),
+				)
 			}
 			if (url.includes("/images/generations")) {
 				const body = String(init?.body ?? "")
@@ -1438,7 +1518,9 @@ Deno.test({
 				if (!body.includes("gpt-image-2")) {
 					return Promise.resolve(
 						Response.json({
-							error: { message: "No available channel for model dall-e (distributor)" },
+							error: {
+								message: "No available channel for model dall-e (distributor)",
+							},
 						}, { status: 503 }),
 					)
 				}
@@ -1642,7 +1724,11 @@ Deno.test({
 				)
 			}
 			return Promise.resolve(
-				Response.json({ code: 0, msg: "该接口未接入公益站独立网关，旧转发链路已关闭", data: null }),
+				Response.json({
+					code: 0,
+					msg: "该接口未接入公益站独立网关，旧转发链路已关闭",
+					data: null,
+				}),
 			)
 		}) as typeof fetch
 		try {
@@ -1668,7 +1754,9 @@ function listingFetch(listing: unknown): typeof fetch {
 	return ((input: string | URL | Request) => {
 		const url = String(input instanceof Request ? input.url : input)
 		if (url.includes("/models")) return Promise.resolve(Response.json(listing))
-		return Promise.resolve(Response.json({ error: { message: "missing model" } }, { status: 400 }))
+		return Promise.resolve(
+			Response.json({ error: { message: "missing model" } }, { status: 400 }),
+		)
 	}) as typeof fetch
 }
 
@@ -1688,7 +1776,11 @@ Deno.test({
 					output_modalities: ["image"],
 					"openrouter.slug": "sensenova/u1-fast",
 				},
-				{ id: "deepseek-v4-flash", input_modalities: ["text"], output_modalities: ["text"] },
+				{
+					id: "deepseek-v4-flash",
+					input_modalities: ["text"],
+					output_modalities: ["text"],
+				},
 				{
 					id: "sensenova-6.7-flash-lite",
 					input_modalities: ["text", "image"],

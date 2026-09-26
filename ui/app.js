@@ -1,4 +1,151 @@
 // ── API Adapters ────────────────────────────────────────────────────────────────────
+const DEFAULT_PROTOCOL_DEFINITIONS = Object.freeze([
+	{
+		key: "openai",
+		name: "OpenAI",
+		protocol: "openai",
+		baseUrlLabel: "Base URL",
+		baseUrlPlaceholder: "https://api.openai.com",
+	},
+	{
+		key: "anthropic",
+		name: "Anthropic",
+		protocol: "anthropic",
+		baseUrlLabel: "Base URL",
+		baseUrlPlaceholder: "https://api.anthropic.com",
+	},
+])
+let activeProtocolDefinitions = [...DEFAULT_PROTOCOL_DEFINITIONS]
+
+/**
+ * Live iframe elements for plugin protocol config pages, keyed by protocol.
+ *
+ * Deliberately outside Alpine state: a DOM element placed in reactive state is
+ * handed back wrapped in a proxy, and the bridge has to compare the frame's
+ * real `contentWindow` against `event.source` to authenticate a message.
+ */
+const protocolUiFrames = new Map()
+
+function normalizeProtocolDefinitions(value) {
+	if (!Array.isArray(value)) return [...DEFAULT_PROTOCOL_DEFINITIONS]
+	const seen = new Set()
+	const normalized = value.flatMap((item) => {
+		if (!item || typeof item !== "object") return []
+		const key = String(item.key ?? "").trim()
+		if (!key || seen.has(key)) return []
+		seen.add(key)
+		// A plugin protocol may ship its own config page. Same-origin asset hrefs
+		// only — the dashboard fetches it with the admin token and embeds it as
+		// srcdoc, so an off-origin or relative href would silently break auth.
+		const ui = item.ui && typeof item.ui === "object" &&
+				typeof item.ui.href === "string" && item.ui.href.startsWith("/") &&
+				!item.ui.href.startsWith("//")
+			? {
+				href: String(item.ui.href),
+				...(item.ui.title && String(item.ui.title).trim()
+					? { title: String(item.ui.title) }
+					: {}),
+			}
+			: undefined
+		return [{
+			key,
+			compatKey: String(item.compatKey ?? key),
+			ownerPluginId: item.ownerPluginId ? String(item.ownerPluginId) : "",
+			name: String(item.name ?? key),
+			protocol: item.protocol === "anthropic" ? "anthropic" : "openai",
+			baseUrlLabel: String(item.baseUrlLabel ?? "Base URL"),
+			baseUrlPlaceholder: String(item.baseUrlPlaceholder ?? ""),
+			...(ui ? { ui } : {}),
+		}]
+	})
+	return normalized.length ? normalized : [...DEFAULT_PROTOCOL_DEFINITIONS]
+}
+
+function protocolKeys(data) {
+	const keys = new Set(activeProtocolDefinitions.map((item) => item.key))
+	for (const key of Object.keys(data?.compat ?? {})) keys.add(key)
+	return [...keys]
+}
+
+function protocolDefinition(key) {
+	return activeProtocolDefinitions.find((item) => item.key === key)
+}
+
+function protocolCompatKey(key) {
+	const definition = protocolDefinition(key)
+	return definition?.compatKey ?? key
+}
+
+/**
+ * A protocol alias (for example ChatHub -> OpenAI) represents one selectable
+ * upstream slot. Keep aliases mutually exclusive even when a caller updates
+ * the form programmatically instead of going through the checkbox handler.
+ * Prefer the protocol owned by the selected plugin when a stale form happens
+ * to contain both aliases.
+ */
+function selectedProtocolKeys(data) {
+	const candidates = protocolKeys(data).filter((key) => Boolean(data?.protocols?.[key]))
+	const winners = new Map()
+	for (const key of candidates) {
+		const compatKey = protocolCompatKey(key)
+		const current = winners.get(compatKey)
+		const definition = protocolDefinition(key)
+		const preferred = definition?.ownerPluginId && definition.ownerPluginId === data?.pluginId
+		const currentDefinition = current ? protocolDefinition(current) : undefined
+		const currentPreferred = currentDefinition?.ownerPluginId &&
+			currentDefinition.ownerPluginId === data?.pluginId
+		if (!current || (preferred && !currentPreferred)) winners.set(compatKey, key)
+	}
+	return candidates.filter((key) => winners.get(protocolCompatKey(key)) === key)
+}
+
+function protocolBaseUrl(data, key) {
+	const definition = protocolDefinition(key)
+	const compatKey = definition?.compatKey ?? key
+	const explicit = String(data?.baseUrls?.[key] ?? "").trim()
+	if (explicit) return explicit
+	if (compatKey === "openai") return String(data?.baseUrl ?? "").trim()
+	if (compatKey === "anthropic") {
+		return String(data?.baseUrlClaude ?? "").trim() || String(data?.baseUrl ?? "").trim()
+	}
+	return String(data?.baseUrls?.[key] ?? "").trim()
+}
+
+/**
+ * Plugin config fields rendered on a form-mode protocol tab, in the order the
+ * protocol declared. Without an explicit list the tab shows every field.
+ */
+function protocolUiFormFields(protocol, pluginFields) {
+	if (protocol?.ui?.mode !== "form") return []
+	const fields = Array.isArray(pluginFields) ? pluginFields : []
+	const wanted = Array.isArray(protocol.ui.fields) ? protocol.ui.fields : null
+	if (!wanted) return fields
+	const byKey = new Map(fields.map((field) => [field?.key, field]))
+	return wanted.map((key) => byKey.get(key)).filter(Boolean)
+}
+
+/** Plugin fields for the source tab: form-mode protocol tabs own theirs. */
+function sourcePluginFields(protocolTabs, pluginFields) {
+	const owned = new Set()
+	for (const protocol of Array.isArray(protocolTabs) ? protocolTabs : []) {
+		if (protocol?.ui?.mode !== "form") continue
+		for (const key of protocol.ui?.fields ?? []) owned.add(key)
+	}
+	if (!owned.size) return Array.isArray(pluginFields) ? pluginFields : []
+	return (Array.isArray(pluginFields) ? pluginFields : []).filter((field) =>
+		!owned.has(field?.key)
+	)
+}
+
+/** iframe geometry: manifest width/height, height still live-resizable. */
+function protocolUiFrameStyle(protocol, frameState) {
+	const height = frameState?.height ?? protocol?.ui?.height ?? 360
+	const width = protocol?.ui?.width
+	if (!width) return `height:${height}px`
+	const clamped = Math.min(Math.max(Math.round(width), 240), 2000)
+	return `height:${height}px;width:${clamped}px;max-width:100%`
+}
+
 function adaptChannel(ch) {
 	const storedOpenAI = ch.compat?.openai, storedAnthropic = ch.compat?.anthropic
 	const openai = storedOpenAI?.level === "none" ? undefined : storedOpenAI
@@ -7,9 +154,41 @@ function adaptChannel(ch) {
 	if (openai && anthropic) {
 		type = anthropic.level === "partial" ? "openai+claude-compatible" : "openai+claude"
 	} else if (anthropic) type = anthropic.level === "partial" ? "claude-compatible" : "claude"
+	const protocols = Object.fromEntries(
+		protocolKeys(ch).map((key) => {
+			const definition = protocolDefinition(key)
+			const compatKey = protocolCompatKey(key)
+			const ownerSelected = !definition?.ownerPluginId ||
+				ch.pluginId === definition.ownerPluginId
+			const aliasSelected = activeProtocolDefinitions.some((item) =>
+				item.key !== key && item.ownerPluginId === ch.pluginId &&
+				(item.compatKey ?? item.key) === compatKey
+			)
+			return [
+				key,
+				ownerSelected && !aliasSelected &&
+				Boolean(ch.compat?.[compatKey] && ch.compat[compatKey].level !== "none"),
+			]
+		}),
+	)
 	return {
 		...ch,
 		type,
+		protocols,
+		baseUrls: Object.fromEntries(
+			protocolKeys(ch).map((key) => {
+				const compatKey = protocolDefinition(key)?.compatKey ??
+					key
+				return [key, ch.compat?.[compatKey]?.baseUrl ?? ""]
+			}),
+		),
+		transports: Object.fromEntries(
+			protocolKeys(ch).map((key) => {
+				const compatKey = protocolDefinition(key)?.compatKey ??
+					key
+				return [key, ch.compat?.[compatKey]?.transport]
+			}),
+		),
 		baseUrl: openai?.baseUrl ?? anthropic?.baseUrl ?? "",
 		baseUrlClaude: anthropic?.baseUrl ?? "",
 		notes: ch.notes ?? "",
@@ -19,6 +198,8 @@ function adaptChannel(ch) {
 		anthropicTransport: storedAnthropic?.transport,
 		modelMap: ch.modelMap ?? {},
 		pluginExtra: ch.pluginExtra ?? {},
+		bindings: ch.bindings ?? {},
+		proxyId: ch.proxyId ?? "",
 		cooldownDuration: formatCooldownDuration(ch.cooldownMs),
 	}
 }
@@ -93,7 +274,8 @@ function adaptStats(data, range, channels, channelStates) {
 		channels: {
 			total: (channels ?? []).length,
 			enabled: (channels ?? []).filter((c) => c.enabled).length,
-			cooldown: Object.values(channelStates ?? {}).filter((s) => s.status === "cooldown").length,
+			cooldown:
+				Object.values(channelStates ?? {}).filter((s) => s.status === "cooldown").length,
 		},
 		tokens: { today: t.totalTokens ?? 0, week: w.totalTokens ?? 0 },
 	}
@@ -131,15 +313,161 @@ function formatBalanceInfo(balance) {
 	}
 	return JSON.stringify(balance)
 }
+/** Human-readable labels for the hooks a plugin implements. */
+const PLUGIN_CAPABILITY_LABELS = Object.freeze({
+	balance: "余额查询",
+	checkin: "自动签到",
+	discoverModels: "模型发现",
+	healthProbe: "健康探测",
+})
+
+/**
+ * Merge registry metadata with lifecycle state for the plugin page.
+ *
+ * Two kinds of plugin reach this list. Packages discovered from disk at boot
+ * are always active and have no lifecycle record, so presenting an enable
+ * switch for them would offer an action the backend cannot perform. Installed
+ * packages do have a record, and that record is also the only place a failed
+ * restore is reported — surface it rather than showing a plugin that silently
+ * is not running.
+ */
+function decoratePlugins(plugins, managed) {
+	const states = new Map(
+		(Array.isArray(managed) ? managed : []).map((state) => [state?.id, state]),
+	)
+	const active = (Array.isArray(plugins) ? plugins : []).map((plugin) => {
+		const state = states.get(plugin?.id)
+		const capabilities = plugin?.capabilities ?? {}
+		return {
+			...plugin,
+			managed: Boolean(state),
+			enabled: state ? state.enabled !== false : true,
+			lastError: state?.lastError ?? "",
+			installedAt: state?.installedAt ?? "",
+			capabilityLabels: Object.entries(PLUGIN_CAPABILITY_LABELS)
+				.filter(([key]) => capabilities[key])
+				.map(([, label]) => label),
+		}
+	})
+	// A disabled managed package is unregistered, so it never appears in the
+	// active list — but its lifecycle record is still there and the admin must
+	// be able to find it to re-enable or uninstall it. Synthesize a minimal card
+	// from the record; only the manifest-derived fields are missing.
+	for (const [id, state] of states) {
+		if (!state || active.some((plugin) => plugin.id === id)) continue
+		active.push({
+			id,
+			name: id,
+			managed: true,
+			enabled: state.enabled !== false,
+			lastError: state.lastError ?? "",
+			installedAt: state.installedAt ?? "",
+			roles: [],
+			capabilityLabels: [],
+		})
+	}
+	return active
+}
+
 function channelDataRequiresApiKey(data) {
 	const type = data?.type ?? "openai"
-	const usesOpenAI = ["openai", "openai+claude", "openai+claude-compatible"].includes(type)
-	const usesAnthropic = ["claude", "claude-compatible", "openai+claude", "openai+claude-compatible"]
-		.includes(type)
-	const openAIRequiresKey = usesOpenAI && data?.openaiTransport?.auth?.mode !== "none"
-	const anthropicRequiresKey = usesAnthropic && data?.anthropicTransport?.auth?.mode !== "none"
-	return openAIRequiresKey || anthropicRequiresKey
+	const selected = data?.protocols
+		? selectedProtocolKeys(data)
+		: type === "openai"
+		? ["openai"]
+		: type === "claude" || type === "claude-compatible"
+		? ["anthropic"]
+		: type === "openai+claude" || type === "openai+claude-compatible"
+		? ["openai", "anthropic"]
+		: ["openai"]
+	return selected.some((key) => {
+		const definition = protocolDefinition(key)
+		if (definition?.ownerPluginId && definition.ownerPluginId === data?.pluginId) return false
+		const transport = data?.transports?.[key] ??
+			(key === "openai"
+				? data?.openaiTransport
+				: key === "anthropic"
+				? data?.anthropicTransport
+				: undefined)
+		return transport?.auth?.mode !== "none"
+	})
 }
+
+/**
+ * Keep proxy credentials out of Alpine state. The proxy-pool API exposes only
+ * `hasPassword`, but this also tolerates an older masked-password response so a
+ * rolling upgrade never turns the mask into an editable secret.
+ */
+function normalizeProxyPool(value) {
+	if (!Array.isArray(value)) return []
+	return value.flatMap((item) => {
+		if (!item || typeof item !== "object") return []
+		const id = String(item.id ?? "").trim()
+		const url = String(item.url ?? "").trim()
+		if (!id || !url) return []
+		return [{
+			id,
+			name: String(item.name ?? "").trim(),
+			url,
+			enabled: item.enabled !== false,
+			username: String(item.username ?? "").trim(),
+			hasPassword: item.hasPassword === true || Boolean(item.password),
+			createdAt: item.createdAt ?? "",
+			updatedAt: item.updatedAt ?? "",
+		}]
+	})
+}
+
+function normalizeProxyUrlInput(raw, { allowCredentials = false } = {}) {
+	const value = String(raw ?? "").trim()
+	if (!value) return { problem: "代理地址不能为空", url: "" }
+	let parsed
+	try {
+		parsed = new URL(value)
+	} catch {
+		return { problem: "代理地址必须是完整 URL", url: "" }
+	}
+	if (!["http:", "https:", "socks5:", "socks5h:"].includes(parsed.protocol)) {
+		return { problem: "代理协议仅支持 http、https、socks5 或 socks5h", url: "" }
+	}
+	if (!parsed.hostname) return { problem: "代理地址缺少主机名", url: "" }
+	if (parsed.search || parsed.hash) {
+		return { problem: "代理地址不能包含查询参数或片段", url: "" }
+	}
+	if (parsed.pathname !== "/" && parsed.pathname !== "") {
+		return { problem: "代理地址不能包含路径", url: "" }
+	}
+	if (!allowCredentials && (parsed.username || parsed.password)) {
+		return { problem: "账号和密码请填写在独立字段中", url: "" }
+	}
+	if (parsed.username || parsed.password) {
+		try {
+			decodeURIComponent(parsed.username)
+			decodeURIComponent(parsed.password)
+		} catch {
+			return { problem: "代理地址中的账号或密码包含无效转义", url: "" }
+		}
+	}
+	parsed.username = ""
+	parsed.password = ""
+	parsed.pathname = ""
+	return { problem: "", url: parsed.href.replace(/\/$/, "") }
+}
+
+function proxyUrlProblem(raw, options) {
+	return normalizeProxyUrlInput(raw, options).problem
+}
+
+function newProxyPoolDraft() {
+	return {
+		name: "",
+		url: "",
+		enabled: true,
+		username: "",
+		clearPassword: false,
+	}
+}
+
 function flattenSettings(s) {
 	if (!s) return {}
 	const flattened = {
@@ -173,6 +501,9 @@ function flattenSettings(s) {
 	// post the mask back as though it were the cookie.
 	delete flattened.searchCookie
 	delete flattened.searchCookieConfigured
+	// Managed through /proxy-pool so a general settings save can never echo a
+	// credential field (or a legacy password mask) back to storage.
+	delete flattened.proxyPool
 	return flattened
 }
 function buildSettingsBody(settings) {
@@ -211,31 +542,46 @@ function buildChannelBody(data, mappingRows) {
 	const type = data.type ?? "openai"
 	const OAI = ["openai", "openai+claude", "openai+claude-compatible"],
 		ANT = ["claude", "claude-compatible", "openai+claude", "openai+claude-compatible"]
-	const oUrl = (data.baseUrl ?? "").trim(), aUrl = (data.baseUrlClaude ?? "").trim() || oUrl
+	const usesOpenAI = data.protocols ? Boolean(data.protocols.openai) : OAI.includes(type)
+	const usesAnthropic = data.protocols ? Boolean(data.protocols.anthropic) : ANT.includes(type)
 	const compat = {}
-	if (OAI.includes(type) && oUrl) {
-		compat.openai = {
-			baseUrl: oUrl,
-			level: type === "openai+claude-compatible" ? "partial" : "full",
-			models: data.manualModels?.length ? data.manualModels : undefined,
-			transport: data.openaiTransport,
+	const selectedKeys = data.protocols ? selectedProtocolKeys(data) : []
+	for (const key of protocolKeys(data)) {
+		const selected = data.protocols
+			? selectedKeys.includes(key)
+			: key === "openai"
+			? usesOpenAI
+			: key === "anthropic"
+			? usesAnthropic
+			: false
+		const definition = protocolDefinition(key)
+		const compatKey = definition?.compatKey ?? key
+		const existing = data.compat?.[compatKey]
+		if (!selected) {
+			if (existing?.level === "none") compat[compatKey] = existing
+			continue
 		}
-	}
-	if (ANT.includes(type) && aUrl) {
-		compat.anthropic = {
-			baseUrl: aUrl,
-			level: (type === "claude-compatible" || type === "openai+claude-compatible")
-				? "partial"
-				: "full",
-			models: (data.manualModels?.length && !OAI.includes(type)) ? data.manualModels : undefined,
-			transport: data.anthropicTransport,
+		const url = protocolBaseUrl(data, key) || String(existing?.baseUrl ?? "").trim()
+		if (!url) continue
+		const transport = data.transports?.[key] ??
+			(key === "openai"
+				? data.openaiTransport
+				: key === "anthropic"
+				? data.anthropicTransport
+				: existing?.transport)
+		// `level` distinguishes "disabled" (none) from servable; the protocol
+		// switches now own that, and the full/partial split is probed rather
+		// than chosen. Keep whatever the record already had and omit it on a
+		// new channel so the save-time probe derives it.
+		compat[compatKey] = {
+			baseUrl: url,
+			...(existing?.level && existing.level !== "none" ? { level: existing.level } : {}),
+			models: data.manualModels?.length &&
+					(key === "openai" || (key === "anthropic" && !usesOpenAI))
+				? data.manualModels
+				: existing?.models,
+			transport,
 		}
-	}
-	if (!OAI.includes(type) && data.compat?.openai?.level === "none") {
-		compat.openai = data.compat.openai
-	}
-	if (!ANT.includes(type) && data.compat?.anthropic?.level === "none") {
-		compat.anthropic = data.compat.anthropic
 	}
 	const dur = String(data.cooldownDuration ?? "").trim(), dm = dur.match(/^(\d+)(ms|s|m|h|d)$/)
 	const cooldownMs = dm
@@ -267,6 +613,8 @@ function buildChannelBody(data, mappingRows) {
 		pluginId: data.pluginId || "",
 		pluginExtra: data.pluginExtra ?? {},
 		checkinEnabled: data.checkinEnabled,
+		bindings: data.bindings ?? {},
+		proxyId: String(data.proxyId ?? "").trim(),
 	}
 }
 async function runIndependentLoads(loads) {
@@ -274,6 +622,119 @@ async function runIndependentLoads(loads) {
 	return results.flatMap((result, index) =>
 		result.status === "rejected" ? [{ label: loads[index].label, error: result.reason }] : []
 	)
+}
+
+/**
+ * Own the lifecycle of dynamically discovered admin UI extensions.
+ * Extensions initialize independently so one faulty module cannot prevent
+ * siblings from starting. Resyncing tears down removed or replaced entries.
+ */
+function createUiExtensionHost({ load, context = {}, onError = () => {} } = {}) {
+	const loadModule = load ?? (async (href) => {
+		// Same-origin static modules (the /plugin/ static prefix, /ui assets)
+		// import natively: no auth header is involved, and the browser keeps a
+		// real URL for debugging instead of an anonymous blob.
+		if (!href.startsWith("/api/admin/")) return import(href)
+		// Managed-plugin assets live behind the admin API and require the token
+		// stored by the dashboard. Native import() cannot attach Authorization
+		// headers, so fetch the source explicitly, then import a short-lived
+		// blob URL.
+		const token = typeof window.getAdminToken === "function" ? window.getAdminToken() : ""
+		const response = await fetch(
+			href,
+			token ? { headers: { Authorization: `Bearer ${token}` } } : {},
+		)
+		if (!response.ok) throw new Error(`UI extension asset returned HTTP ${response.status}`)
+		const source = await response.text()
+		const blob = URL.createObjectURL(new Blob([source], { type: "text/javascript" }))
+		try {
+			return await import(blob)
+		} finally {
+			URL.revokeObjectURL(blob)
+		}
+	})
+	const active = new Map()
+	let generation = 0
+	let disposed = false
+
+	const report = (extension, phase, error) => {
+		try {
+			onError(extension, phase, error)
+		} catch { /* an error reporter must not break sibling extensions */ }
+	}
+
+	const normalize = (extensions) => {
+		if (!Array.isArray(extensions)) return []
+		const seen = new Set()
+		return extensions.flatMap((candidate) => {
+			if (!candidate || typeof candidate !== "object") return []
+			const id = String(candidate.id ?? "").trim()
+			const href = String(candidate.href ?? "").trim()
+			if (!id || !href || seen.has(id)) return []
+			seen.add(id)
+			return [{ ...candidate, id, href }]
+		})
+	}
+
+	const stop = async (record) => {
+		if (!record?.cleanup) return
+		try {
+			await record.cleanup()
+		} catch (error) {
+			report(record.extension, "destroy", error)
+		}
+	}
+
+	const sync = async (extensions) => {
+		if (disposed) return
+		const revision = ++generation
+		const next = normalize(extensions)
+		const wanted = new Map(next.map((extension) => [extension.id, extension]))
+
+		await Promise.all([...active.entries()].map(async ([id, record]) => {
+			const replacement = wanted.get(id)
+			if (replacement?.href === record.extension.href) return
+			active.delete(id)
+			await stop(record)
+		}))
+
+		if (disposed || revision !== generation) return
+		await Promise.all(next.map(async (extension) => {
+			if (active.has(extension.id)) return
+			try {
+				const module = await loadModule(extension.href)
+				const initialize = module?.init ?? module?.default
+				if (typeof initialize !== "function") {
+					throw new TypeError("UI extension must export init() or a default initializer")
+				}
+				const initialized = await initialize({ ...context, extension })
+				const cleanup = typeof initialized === "function"
+					? initialized
+					: typeof initialized?.destroy === "function"
+					? () => initialized.destroy()
+					: null
+				const record = { extension, cleanup }
+				if (disposed || revision !== generation || !wanted.has(extension.id)) {
+					await stop(record)
+					return
+				}
+				active.set(extension.id, record)
+			} catch (error) {
+				report(extension, "init", error)
+			}
+		}))
+	}
+
+	const dispose = async () => {
+		if (disposed) return
+		disposed = true
+		generation++
+		const records = [...active.values()]
+		active.clear()
+		await Promise.all(records.map(stop))
+	}
+
+	return { sync, dispose }
 }
 /**
  * The input type index.html renders for a plugin field descriptor. Kept in
@@ -339,6 +800,7 @@ function app() {
 			{ id: "channels", label: "渠道", icon: "waypoints" },
 			{ id: "checkin", label: "签到", icon: "calendar-check" },
 			{ id: "logs", label: "日志", icon: "scroll-text" },
+			{ id: "plugins", label: "插件", icon: "blocks" },
 			{ id: "settings", label: "设置", icon: "settings-2" },
 		],
 		theme: "dark",
@@ -348,9 +810,22 @@ function app() {
 		stats: null,
 		channelStates: {},
 		plugins: [],
+		managedPlugins: [],
+		pluginActionLoading: {},
+		protocolDefinitions: [...DEFAULT_PROTOCOL_DEFINITIONS],
+		businessCapabilities: [],
+		uiExtensions: [],
 		logs: [],
 		recentRequests: [],
 		settings: {},
+		proxyPool: [],
+		proxyPoolLoading: false,
+		proxyPoolSaving: false,
+		proxyPoolActionLoading: {},
+		proxyPoolEditorOpen: false,
+		proxyPoolEditingId: "",
+		proxyPoolDraft: newProxyPoolDraft(),
+		proxyPoolImportOpen: false,
 		memoryNotes: [],
 		memoryCount: 0,
 		memoryLimit: 0,
@@ -362,6 +837,7 @@ function app() {
 		// Closed placeholder; every open path rebuilds it from the loaded
 		// channels, which is where the model suggestions come from.
 		modal: newChannelModal([]),
+		templateModal: { open: false, selectedId: "", error: "" },
 		channelQuery: "",
 		channelStatusFilter: "all",
 		channelTypeFilter: "all",
@@ -405,12 +881,13 @@ function app() {
 
 		// Monotonic request generations: a response whose generation is stale is
 		// discarded, so a slow earlier reply cannot overwrite fresher data.
-		_gen: { channels: 0, stats: 0, logs: 0, recent: 0, memory: 0 },
+		_gen: { channels: 0, stats: 0, logs: 0, recent: 0, memory: 0, proxyPool: 0 },
 		_toastTimer: 0,
 		_toastLast: { msg: "", at: 0 },
 		_statsTimer: 0,
 		_proxyKeyTimer: 0,
 		_cleanups: [],
+		_uiExtensionHost: null,
 
 		// ── Init ──────────────────────────────────────────────────────────────────
 
@@ -434,7 +911,9 @@ function app() {
 				)
 			}
 			window.addEventListener("hm-admin-unauthorized", onUnauthorized)
-			this._cleanups.push(() => window.removeEventListener("hm-admin-unauthorized", onUnauthorized))
+			this._cleanups.push(() =>
+				window.removeEventListener("hm-admin-unauthorized", onUnauthorized)
+			)
 
 			// Sync theme changes instantly from other tabs (e.g. Chat page)
 			const onStorage = (e) => {
@@ -450,6 +929,13 @@ function app() {
 			this.hideProxyKeyOnPageChange()
 			this.registerShortcuts()
 			this.startStatsPolling()
+			this._uiExtensionHost = createUiExtensionHost({
+				context: { api, dashboard: this },
+				onError: (extension, phase, error) => {
+					const name = extension?.title ?? extension?.id ?? "管理 UI 扩展"
+					this.reportError(error, `${name}${phase === "destroy" ? "销毁" : "初始化"}`)
+				},
+			})
 
 			// Warn before a reload/navigation would silently drop edits.
 			const onBeforeUnload = (event) => {
@@ -460,9 +946,15 @@ function app() {
 			window.addEventListener("beforeunload", onBeforeUnload)
 			this._cleanups.push(() => window.removeEventListener("beforeunload", onBeforeUnload))
 
+			// Embedded plugin protocol pages talk to the form over postMessage.
+			const onChannelUiMessage = (event) => this.handleProtocolUiMessage(event)
+			window.addEventListener("message", onChannelUiMessage)
+			this._cleanups.push(() => window.removeEventListener("message", onChannelUiMessage))
+
 			const failures = await runIndependentLoads([
 				{ label: "渠道", run: () => this.loadChannels() },
 				{ label: "设置", run: () => this.loadSettings() },
+				{ label: "代理池", run: () => this.loadProxyPool() },
 				{ label: "长期记忆", run: () => this.loadMemory() },
 				{ label: "插件", run: () => this.loadPlugins() },
 				{ label: "最近请求", run: () => this.loadRecentRequests(false) },
@@ -485,8 +977,11 @@ function app() {
 
 		/** Tear down timers and listeners (call on page unload / teardown). */
 		destroy() {
+			void this._uiExtensionHost?.dispose()
+			this._uiExtensionHost = null
 			this.stopStatsPolling()
 			this.clearProxyKeyTimer()
+			this.clearProxyPoolSecretInputs()
 			for (const cleanup of this._cleanups.splice(0)) {
 				try {
 					cleanup()
@@ -564,7 +1059,13 @@ function app() {
 			if (typeof this.$watch !== "function") return
 			this.$watch("page", () => {
 				if (this.page !== "settings" && this.freshProxyKey) this.hideProxyKey()
+				if (this.page !== "settings") this.clearProxyPoolSecretInputs()
 			})
+		},
+
+		clearProxyPoolSecretInputs() {
+			if (this.$refs?.proxyPoolPassword) this.$refs.proxyPoolPassword.value = ""
+			if (this.$refs?.proxyPoolImport) this.$refs.proxyPoolImport.value = ""
 		},
 
 		// ── Polling lifecycle ─────────────────────────────────────────────────────
@@ -585,7 +1086,9 @@ function app() {
 				this.refreshStats(true)
 			}
 			document.addEventListener("visibilitychange", onVisibility)
-			this._cleanups.push(() => document.removeEventListener("visibilitychange", onVisibility))
+			this._cleanups.push(() =>
+				document.removeEventListener("visibilitychange", onVisibility)
+			)
 		},
 
 		stopStatsPolling() {
@@ -629,7 +1132,11 @@ function app() {
 				return
 			}
 			if (this.page === "settings") {
-				await Promise.allSettled([this.loadSettings(), this.loadMemory()])
+				await Promise.allSettled([
+					this.loadSettings(),
+					this.loadProxyPool(),
+					this.loadMemory(),
+				])
 				return
 			}
 			await this.refreshStats()
@@ -653,6 +1160,7 @@ function app() {
 			if (key === "settings") {
 				return this.loadSettings().catch((e) => this.reportError(e, "加载设置"))
 			}
+			if (key === "proxyPool") return this.loadProxyPool().catch(swallow)
 			if (key === "memory") return this.loadMemory().catch(swallow)
 			return Promise.resolve(this.refreshCurrentPage()).catch(swallow)
 		},
@@ -788,6 +1296,25 @@ function app() {
 			this.applySettings(_sd.settings ?? _sd)
 		},
 
+		async loadProxyPool() {
+			const gen = ++this._gen.proxyPool
+			this.proxyPoolLoading = true
+			try {
+				const data = await api("/proxy-pool")
+				if (gen !== this._gen.proxyPool) return
+				this.proxyPool = normalizeProxyPool(data?.proxies ?? data)
+				this.clearLoadError("proxyPool")
+				this.$nextTick(() => globalThis.lucide?.createIcons())
+			} catch (error) {
+				if (gen !== this._gen.proxyPool) return
+				this.setLoadError("proxyPool", error, "加载代理池")
+				this.reportError(error, "加载代理池")
+				throw error
+			} finally {
+				if (gen === this._gen.proxyPool) this.proxyPoolLoading = false
+			}
+		},
+
 		/**
 		 * Adopt a settings payload from any of the endpoints that return one.
 		 *
@@ -808,7 +1335,9 @@ function app() {
 				const data = await api("/memory")
 				if (gen !== this._gen.memory) return
 				this.memoryNotes = Array.isArray(data.notes) ? data.notes : []
-				this.memoryCount = Number.isFinite(data.count) ? data.count : this.memoryNotes.length
+				this.memoryCount = Number.isFinite(data.count)
+					? data.count
+					: this.memoryNotes.length
 				this.memoryLimit = Number.isFinite(data.limit) ? data.limit : 0
 				this.clearLoadError("memory")
 				this.$nextTick(() => globalThis.lucide?.createIcons())
@@ -840,7 +1369,9 @@ function app() {
 
 		async clearMemory() {
 			if (this.memoryClearing || this.memoryLoading || this.memoryNotes.length === 0) return
-			if (!confirm(`确认清空全部 ${this.memoryNotes.length} 条长期记忆？此操作不可撤销。`)) return
+			if (!confirm(`确认清空全部 ${this.memoryNotes.length} 条长期记忆？此操作不可撤销。`)) {
+				return
+			}
 			this.memoryClearing = true
 			try {
 				const result = await api("/memory", { method: "DELETE" })
@@ -863,6 +1394,25 @@ function app() {
 		async loadPlugins() {
 			const _pd = await api("/plugins")
 			this.plugins = Array.isArray(_pd) ? _pd : (_pd.plugins ?? [])
+			this.protocolDefinitions = normalizeProtocolDefinitions(_pd.protocols)
+			activeProtocolDefinitions = this.protocolDefinitions
+			// Channels may finish loading concurrently with plugins. Re-adapt their
+			// form projections once the registry metadata is available so extension
+			// protocol keys are reflected immediately.
+			this.channels = (this.channels ?? []).map(adaptChannel)
+			this.businessCapabilities = Array.isArray(_pd) ? [] : (_pd.businessCapabilities ?? [])
+			this.uiExtensions = Array.isArray(_pd) ? [] : (_pd.uiExtensions ?? [])
+			// Lifecycle state only exists for installed packages. A failure here
+			// must not blank the plugin list, which is still useful without it —
+			// the cards simply fall back to presenting every plugin as bundled.
+			try {
+				const managed = await api("/plugins/managed")
+				this.managedPlugins = Array.isArray(managed) ? managed : (managed.plugins ?? [])
+			} catch (error) {
+				this.managedPlugins = []
+				this.reportError(error, "加载托管插件状态")
+			}
+			await this._uiExtensionHost?.sync(this.uiExtensions)
 		},
 		async loadStats() {
 			const gen = ++this._gen.stats
@@ -958,7 +1508,9 @@ function app() {
 					channel: r.channelName || r.channelId || "-",
 					code: String(r.status || "-"),
 					ms: r.durationMs,
-					msg: `${r.method || "?"} ${r.path || ""} → ${r.model || r.requestedModel || "-"}`,
+					msg: `${r.method || "?"} ${r.path || ""} → ${
+						r.model || r.requestedModel || "-"
+					}`,
 				}))
 				this.clearLoadError("logs")
 			} catch (e) {
@@ -996,13 +1548,34 @@ function app() {
 			this.captureModalSnapshot()
 		},
 
-		openQuickImport() {
+		/** Standalone "create from template" dialog on the channels toolbar. */
+		openTemplateModal() {
 			if (!this.confirmDiscardOpenModal()) return
-			this.modal = {
-				...newChannelModal(this.channels),
-				open: true,
-				tab: "import",
+			this.modal.open = false
+			this.templateModal.open = true
+			this.templateModal.selectedId = ""
+			this.templateModal.error = ""
+		},
+
+		closeTemplateModal() {
+			this.templateModal.open = false
+		},
+
+		confirmTemplateModal() {
+			const template = this.channels.find((channel) =>
+				channel.id === this.templateModal.selectedId
+			)
+			if (!template) {
+				this.templateModal.error = "请选择一个模板渠道"
+				return
 			}
+			this.templateModal.open = false
+			this.openNew()
+			this.applyChannelTemplate(template.id)
+			// A fresh channel starts as a copy of the template; the operator
+			// renames it before saving. Rebase the snapshot so closing the
+			// untouched form does not ask to discard changes it never made.
+			this.modal.data.name = `${template.name} 副本`
 			this.captureModalSnapshot()
 		},
 
@@ -1034,13 +1607,12 @@ function app() {
 			if (ch.pluginId) this.loadPluginFields()
 		},
 
-		applyChannelTemplate(templateId, options = {}) {
+		applyChannelTemplate(templateId) {
 			const template = this.channels.find((channel) => channel.id === templateId)
 			if (!template) {
 				this.showToast("模板渠道不存在", "warn")
 				return
 			}
-			const { jumpBack = false } = options
 
 			const currentApiKey = this.modal.data.apiKey ?? ""
 			// Whether a credential is stored is a fact about the record being
@@ -1089,9 +1661,6 @@ function app() {
 			this.modal.pluginName = ""
 			if (this.modal.data.pluginId) {
 				this.loadPluginFields()
-			}
-			if (jumpBack) {
-				this.modal.tab = "manual"
 			}
 			this.showToast(`已套用模板：${template.name}`, "ok")
 		},
@@ -1146,7 +1715,9 @@ function app() {
 			try {
 				const data = await api(`/channels/${id}`)
 				const fresh = adaptChannel(data.channel ?? data)
-				this.channels = this.channels.map((channel) => channel.id === fresh.id ? fresh : channel)
+				this.channels = this.channels.map((channel) =>
+					channel.id === fresh.id ? fresh : channel
+				)
 				if (this.modal.open && this.modal.data?.id === fresh.id) {
 					this.modal.open = false
 					this.editChannel(fresh)
@@ -1173,7 +1744,10 @@ function app() {
 			} catch (e) {
 				if (Number(e?.status) === 409) {
 					await this.loadChannels().catch(() => {})
-					this.showToast(`「${ch.name}」已被其他操作修改，已刷新列表，请确认后重试`, "warn")
+					this.showToast(
+						`「${ch.name}」已被其他操作修改，已刷新列表，请确认后重试`,
+						"warn",
+					)
 					return
 				}
 				this.reportError(e, `删除「${ch.name}」`)
@@ -1201,7 +1775,10 @@ function app() {
 				// the operator the real current state instead of a failed toggle.
 				if (Number(e?.status) === 409) {
 					await this.loadChannels().catch(() => {})
-					this.showToast(`「${ch.name}」已被其他操作修改，已刷新列表，请确认后重试`, "warn")
+					this.showToast(
+						`「${ch.name}」已被其他操作修改，已刷新列表，请确认后重试`,
+						"warn",
+					)
 					return
 				}
 				this.reportError(e, turningOn ? "启用渠道" : "停用渠道")
@@ -1224,34 +1801,323 @@ function app() {
 
 		changePlugin() {
 			this.modal.data.pluginExtra = {}
+			const protocol = activeProtocolDefinitions.find((item) =>
+				item.ownerPluginId === this.modal.data.pluginId
+			)
+			if (protocol) {
+				this.modal.data.protocols = this.protocolSelectionFor(protocol.key, true)
+			} else if (!Object.values(this.modal.data.protocols ?? {}).some(Boolean)) {
+				this.modal.data.protocols = { ...this.modal.data.protocols, openai: true }
+			}
 			this.loadPluginFields()
 		},
 
-		importChannelConfig() {
-			this.modal.importError = ""
-			let imported
-			try {
-				imported = parseQuickImport(
-					this.modal.importFormat,
-					this.modal.importRaw,
-					this.modal.importType,
-				)
-			} catch (e) {
-				this.modal.importError = e.message
+		/** Select one protocol alias and clear its other registry entries. */
+		protocolSelectionFor(key, selected) {
+			const protocols = { ...(this.modal.data.protocols ?? {}) }
+			protocols[key] = selected
+			if (selected) {
+				const compatKey = protocolCompatKey(key)
+				for (const protocol of activeProtocolDefinitions) {
+					if (protocol.key !== key && protocolCompatKey(protocol.key) === compatKey) {
+						protocols[protocol.key] = false
+					}
+				}
+			}
+			return protocols
+		},
+
+		toggleProtocol(key) {
+			// The checkbox's change event fires after the native toggle; the
+			// protocol selection is still the untouched previous state, so the
+			// new value is its inverse. Writing the current value back made the
+			// switch impossible to turn on.
+			const selected = !Boolean(this.modal.data.protocols?.[key])
+			this.modal.data.protocols = this.protocolSelectionFor(key, selected)
+		},
+
+		// ── Channel modal tabs & plugin protocol UI ───────────────────────────
+
+		get modalProtocolTabs() {
+			return orderedProtocolTabs(this.protocolDefinitions)
+		},
+
+		/** Registry metadata joined with lifecycle state, for the plugin page. */
+		get decoratedPlugins() {
+			return decoratePlugins(this.plugins, this.managedPlugins)
+		},
+
+		protocolUiFormFields(protocol) {
+			return protocolUiFormFields(protocol, this.modal.pluginFields)
+		},
+
+		get sourcePluginFields() {
+			return sourcePluginFields(this.modalProtocolTabs, this.modal.pluginFields)
+		},
+
+		protocolUiFrameStyle(protocol) {
+			return protocolUiFrameStyle(protocol, this.modal.protocolUi?.[protocol.key])
+		},
+
+		/**
+		 * Enable or disable an installed plugin.
+		 *
+		 * Disabling unregisters the package's contributions, so a channel bound
+		 * to it stops resolving. Say so instead of letting the toggle look
+		 * cosmetic.
+		 */
+		async togglePluginEnabled(plugin) {
+			const id = plugin?.id
+			if (!id || this.pluginActionLoading[id]) return
+			const turningOn = !plugin.enabled
+			if (
+				!turningOn &&
+				!confirm(`确认停用「${plugin.name ?? id}」？\n\n绑定该插件的渠道将无法继续使用。`)
+			) {
 				return
 			}
-
-			this.modal.data = {
-				...this.modal.data,
-				...imported,
+			this.pluginActionLoading = { ...this.pluginActionLoading, [id]: true }
+			try {
+				await api(
+					`/plugins/${encodeURIComponent(id)}/${turningOn ? "enable" : "disable"}`,
+					{
+						method: "POST",
+					},
+				)
+				await this.loadPlugins()
+				this.showToast(turningOn ? "插件已启用" : "插件已停用", "ok")
+			} catch (error) {
+				this.reportError(error, turningOn ? "启用插件" : "停用插件")
+			} finally {
+				this.pluginActionLoading = { ...this.pluginActionLoading, [id]: false }
 			}
-			this.modal.mappingRows = hydrateModelMapRows(
-				this.modal.data.modelMap,
+		},
+
+		/** Remove an installed plugin package and its registered contributions. */
+		async uninstallPlugin(plugin) {
+			const id = plugin?.id
+			if (!id || this.pluginActionLoading[id]) return
+			if (
+				!confirm(
+					`确认卸载「${
+						plugin.name ?? id
+					}」？此操作不可撤销。\n\n绑定该插件的渠道将无法继续使用。`,
+				)
+			) return
+			this.pluginActionLoading = { ...this.pluginActionLoading, [id]: true }
+			try {
+				await api(`/plugins/${encodeURIComponent(id)}`, { method: "DELETE" })
+				await this.loadPlugins()
+				this.showToast(`已卸载「${plugin.name ?? id}」`, "ok")
+			} catch (error) {
+				this.reportError(error, "卸载插件")
+			} finally {
+				this.pluginActionLoading = { ...this.pluginActionLoading, [id]: false }
+			}
+		},
+
+		/**
+		 * Switch modal tab. Protocol tabs lazily point the iframe at the plugin's
+		 * asset URL (the backend serves the page at a real path, so relative
+		 * styles and scripts inside it resolve); form-mode protocols render
+		 * native fields instead and never load a page.
+		 */
+		openChannelTab(tab) {
+			this.modal.tab = tab
+			if (!String(tab).startsWith("protocol:")) return
+			const key = String(tab).slice("protocol:".length)
+			const definition = protocolDefinition(key)
+			if (definition?.ui?.href && !this.modal.protocolUi?.[key]) {
+				this.loadProtocolUi(key, definition.ui)
+			}
+			this.$nextTick(() => this.postProtocolUiContext(key))
+		},
+
+		/**
+		 * Keep a live element reference for the bridge.
+		 *
+		 * x-init can run before the state entry exists, so this never conditions
+		 * on one. The element is deliberately stored outside Alpine state:
+		 * reactive wrapping would hand back a proxied element whose
+		 * `contentWindow` no longer matches the real `event.source`.
+		 */
+		registerProtocolUiFrame(key, element) {
+			protocolUiFrames.set(key, element)
+			this.$nextTick(() => this.postProtocolUiContext(key))
+		},
+
+		loadProtocolUi(key, ui) {
+			const token = typeof window.getAdminToken === "function" ? window.getAdminToken() : ""
+			// With an admin token configured the asset route accepts it as a query
+			// parameter, because an iframe navigation cannot attach headers.
+			const src = token ? `${ui.href}?token=${encodeURIComponent(token)}` : ui.href
+			this.modal.protocolUi = {
+				...this.modal.protocolUi,
+				[key]: {
+					status: "ready",
+					src,
+					height: ui.height ?? 360,
+					width: ui.width,
+				},
+			}
+		},
+
+		/** Mirror the current form state into a plugin config page. */
+		postProtocolUiContext(key) {
+			const win = protocolUiFrames.get(key)?.contentWindow
+			if (!win) return
+			const data = this.modal.data ?? {}
+			// Alpine wraps modal state in reactive proxies, and structured clone —
+			// which postMessage uses — refuses to copy a Proxy. Serialize to a
+			// plain payload or every handshake throws DataCloneError and the
+			// plugin page waits for context forever.
+			const payload = JSON.parse(JSON.stringify({
+				type: "hm:channel-context",
+				protocol: key,
+				// Plugin pages run on an opaque origin and cannot see [data-theme],
+				// so the active dashboard theme is shipped along for them to apply.
+				theme: document.documentElement?.dataset?.theme ?? "",
+				baseUrl: protocolBaseUrl(data, key),
+				enabled: Boolean(data.protocols?.[key]),
+				pluginId: data.pluginId ?? "",
+				pluginFields: this.modal.pluginFields ?? [],
+				pluginExtra: data.pluginExtra ?? {},
+				channel: { id: data.id ?? "", name: data.name ?? "", notes: data.notes ?? "" },
+				saving: Boolean(this.modal.saving),
+			}))
+			win.postMessage(payload, "*")
+		},
+
+		/**
+		 * Bridge inbound messages from embedded protocol config pages. The pages
+		 * render inside a sandboxed (opaque-origin) iframe, so event.origin is
+		 * useless; the only acceptable sender is a frame we embedded ourselves.
+		 */
+		handleProtocolUiMessage(event) {
+			if (!this.modal?.open) return
+			const data = event?.data
+			if (!data || typeof data !== "object") return
+			const type = String(data.type ?? "")
+			if (!type.startsWith("hm:channel-")) return
+			// Match the sender against the live frame elements kept outside Alpine
+			// state — protocol UI entries store only view state, never elements.
+			const match = [...protocolUiFrames.entries()]
+				.find(([, frame]) => frame?.contentWindow === event.source)
+			if (!match) return
+			const [key] = match
+			if (type === "hm:channel-ready") {
+				this.postProtocolUiContext(key)
+			} else if (type === "hm:channel-patch") {
+				this.applyProtocolUiPatch(key, data.patch)
+			} else if (type === "hm:channel-resize") {
+				const height = Number(data.height)
+				if (Number.isFinite(height) && height > 0) {
+					const entry = this.modal.protocolUi[key]
+					this.modal.protocolUi = {
+						...this.modal.protocolUi,
+						[key]: {
+							...entry,
+							height: Math.min(Math.max(Math.round(height), 120), 2000),
+						},
+					}
+				}
+			} else if (type === "hm:channel-auth-request") {
+				this.handleProtocolUiAuthRequest(key, data)
+			}
+		},
+
+		/**
+		 * Relay an embedded page's plugin business-capability call through the
+		 * admin API. The sandboxed page carries no admin credential, so the
+		 * parent performs the request. Capability ids are namespaced
+		 * `<pluginId>.…` and the backend rejects anything else, so a config page
+		 * can only reach capabilities owned by the plugin that rendered it.
+		 */
+		async handleProtocolUiAuthRequest(key, data) {
+			const requestId = Number(data?.requestId)
+			const capabilityId = String(data?.capabilityId ?? "")
+			const pluginId = String(
+				protocolDefinition(key)?.ownerPluginId || this.modal.data?.pluginId || "",
 			)
-			this.modal.pluginFields = []
-			this.modal.pluginName = ""
-			this.modal.tab = "manual"
-			this.showToast("已导入到表单，请检查后保存", "ok")
+			const reply = (payload) => {
+				const win = protocolUiFrames.get(key)?.contentWindow
+				win?.postMessage(JSON.parse(JSON.stringify(payload)), "*")
+			}
+			if (
+				!Number.isInteger(requestId) || !pluginId ||
+				!capabilityId.startsWith(`${pluginId}.`)
+			) {
+				reply({
+					type: "hm:channel-auth-response",
+					requestId,
+					ok: false,
+					error: "无效的插件授权请求",
+				})
+				return
+			}
+			try {
+				const result = await api(
+					`/plugins/${encodeURIComponent(pluginId)}/business/${
+						encodeURIComponent(capabilityId)
+					}`,
+					{
+						method: "POST",
+						body: data.payload && typeof data.payload === "object" &&
+								!Array.isArray(data.payload)
+							? data.payload
+							: {},
+					},
+				)
+				reply({ type: "hm:channel-auth-response", requestId, ok: true, result })
+			} catch (error) {
+				reply({
+					type: "hm:channel-auth-response",
+					requestId,
+					ok: false,
+					error: error?.message ?? "请求失败",
+				})
+			}
+		},
+
+		/**
+		 * Merge a plugin page's edits into the form. Only whitelisted shapes are
+		 * accepted: the protocol's own Base URL and schema-declared plugin fields.
+		 */
+		applyProtocolUiPatch(key, patch) {
+			if (!patch || typeof patch !== "object" || Array.isArray(patch)) return
+			const updates = {}
+			if (typeof patch.baseUrl === "string") {
+				const url = patch.baseUrl.trim()
+				const compatKey = protocolCompatKey(key)
+				if (compatKey === "openai") updates.baseUrl = url
+				else if (compatKey === "anthropic") updates.baseUrlClaude = url
+				else updates.baseUrls = { ...(this.modal.data.baseUrls ?? {}), [key]: url }
+			}
+			if (
+				patch.pluginExtra && typeof patch.pluginExtra === "object" &&
+				!Array.isArray(patch.pluginExtra)
+			) {
+				const fields = Array.isArray(this.modal.pluginFields) ? this.modal.pluginFields : []
+				const extra = { ...(this.modal.data.pluginExtra ?? {}) }
+				let touched = false
+				for (const field of fields) {
+					if (!field?.key || !(field.key in patch.pluginExtra)) continue
+					const value = patch.pluginExtra[field.key]
+					if (field.type === "number") {
+						const n = window.toFiniteNumber(value)
+						if (n !== null) extra[field.key] = n
+					} else if (field.type === "boolean") {
+						extra[field.key] = Boolean(value)
+					} else {
+						extra[field.key] = String(value ?? "")
+					}
+					touched = true
+				}
+				if (touched) updates.pluginExtra = extra
+			}
+			if (!Object.keys(updates).length) return
+			this.modal.data = { ...this.modal.data, ...updates }
+			this.postProtocolUiContext(key)
 		},
 
 		async addModelMappingRow() {
@@ -1287,14 +2153,22 @@ function app() {
 		},
 
 		canFetchModelSuggestions() {
-			const needsClaudeBase = this.modal.data.type === "openai+claude" ||
-				this.modal.data.type === "openai+claude-compatible"
+			const protocols = this.modal.data.protocols
+			const selected = protocols ? selectedProtocolKeys(this.modal.data) : []
+			const selectedCompat = new Set(selected.map(protocolCompatKey))
+			const needsClaudeBase = protocols
+				? selectedCompat.has("openai") && selectedCompat.has("anthropic")
+				: this.modal.data.type === "openai+claude" ||
+					this.modal.data.type === "openai+claude-compatible"
 			const hasClaudeBase = !needsClaudeBase ||
 				this.modal.data.baseUrlClaude.trim()
+			const selectedUrls = protocolKeys(this.modal.data)
+				.filter((key) => Boolean(this.modal.data.protocols?.[key]))
+				.map((key) => protocolBaseUrl(this.modal.data, key))
 			const hasCredential = !this.modalRequiresApiKey() ||
 				this.modal.data.apiKey.trim()
 			return Boolean(
-				this.modal.data.baseUrl.trim() &&
+				selectedUrls.some(Boolean) &&
 					hasCredential &&
 					hasClaudeBase,
 			)
@@ -1328,26 +2202,77 @@ function app() {
 			const OAI = ["openai", "openai+claude", "openai+claude-compatible"]
 			const ANT = ["claude", "claude-compatible", "openai+claude", "openai+claude-compatible"]
 			const type = data.type ?? "openai"
+			const selectedProtocolKeys = data.protocols ? selectedProtocolKeysForData(data) : [
+				...(OAI.includes(type) ? ["openai"] : []),
+				...(ANT.includes(type) ? ["anthropic"] : []),
+			]
+			const usesOpenAI = data.protocols
+				? selectedProtocolKeys.some((key) =>
+					(protocolDefinition(key)?.compatKey ?? key) === "openai"
+				)
+				: OAI.includes(type)
+			const usesAnthropic = data.protocols
+				? selectedProtocolKeys.some((key) =>
+					(protocolDefinition(key)?.compatKey ?? key) === "anthropic"
+				)
+				: ANT.includes(type)
 
 			if (!String(data.name ?? "").trim()) {
 				issues.push({ field: "name", message: "渠道名称不能为空" })
 			}
+			if (!selectedProtocolKeys.length) {
+				issues.push({ field: "protocols", message: "请至少选择一种上游协议" })
+			}
 
-			const primaryLabel = OAI.includes(type) ? "Base URL" : "Claude Base URL"
-			const primaryError = window.checkHttpUrl(data.baseUrl)
-			if (primaryError) {
-				issues.push({ field: "baseUrl", message: `${primaryLabel} ${primaryError}` })
+			if (usesOpenAI || usesAnthropic) {
+				const primaryKey = selectedProtocolKeys.find((key) =>
+					(protocolDefinition(key)?.compatKey ?? key) ===
+						(usesOpenAI ? "openai" : "anthropic")
+				)
+				const primaryLabel = usesOpenAI ? "Base URL" : "Claude Base URL"
+				const primaryError = window.checkHttpUrl(
+					protocolBaseUrl(data, primaryKey ?? (usesOpenAI ? "openai" : "anthropic")),
+				)
+				// The field names the owning protocol tab as well as the form
+				// binding, so a failed save jumps straight to the right page.
+				if (primaryError) {
+					issues.push({
+						field: usesOpenAI ? "baseUrl" : "baseUrlClaude",
+						message: `${primaryLabel} ${primaryError}`,
+					})
+				}
 			}
 			// A dual-protocol channel needs its own Anthropic endpoint; for
 			// single-protocol types the field is optional and falls back.
-			const needsClaudeBase = type === "openai+claude" || type === "openai+claude-compatible"
+			const needsClaudeBase = usesOpenAI && usesAnthropic
 			const claudeRaw = String(data.baseUrlClaude ?? "").trim()
 			if (needsClaudeBase && !claudeRaw) {
 				issues.push({ field: "baseUrlClaude", message: "双协议渠道需填写 Claude Base URL" })
-			} else if (claudeRaw && ANT.includes(type)) {
+			} else if (claudeRaw && usesAnthropic) {
 				const claudeError = window.checkHttpUrl(claudeRaw)
 				if (claudeError) {
-					issues.push({ field: "baseUrlClaude", message: `Claude Base URL ${claudeError}` })
+					issues.push({
+						field: "baseUrlClaude",
+						message: `Claude Base URL ${claudeError}`,
+					})
+				}
+			}
+			for (
+				const key of selectedProtocolKeys.filter((item) =>
+					!["openai", "anthropic"].includes(item)
+				)
+			) {
+				const raw = protocolBaseUrl(data, key)
+				if (!raw) {
+					issues.push({ field: `baseUrls.${key}`, message: `${key} Base URL 不能为空` })
+				} else {
+					const error = window.checkHttpUrl(raw)
+					if (error) {
+						issues.push({
+							field: `baseUrls.${key}`,
+							message: `${key} Base URL ${error}`,
+						})
+					}
 				}
 			}
 
@@ -1362,14 +2287,17 @@ function app() {
 			if (apiKeyBlank && this.modalStoresApiKey()) {
 				issues.push({
 					field: "apiKey",
-					message: "清空 API Key 不会删除已保存的凭据：请填入新 Key 覆盖，或停用/删除该渠道",
+					message:
+						"清空 API Key 不会删除已保存的凭据：请填入新 Key 覆盖，或停用/删除该渠道",
 				})
 			} else if (apiKeyBlank && this.modalRequiresApiKey()) {
 				issues.push({ field: "apiKey", message: "该渠道的鉴权方式需要填写 API Key" })
 			}
 
 			const priority = window.toFiniteNumber(data.priority)
-			if (priority === null || priority < 1 || priority > 999 || !Number.isInteger(priority)) {
+			if (
+				priority === null || priority < 1 || priority > 999 || !Number.isInteger(priority)
+			) {
 				issues.push({ field: "priority", message: "优先级需为 1–999 之间的整数" })
 			}
 
@@ -1421,7 +2349,10 @@ function app() {
 				if (inputType === "number") {
 					const n = window.toFiniteNumber(value)
 					if (n === null) {
-						issues.push({ field: `plugin:${f.key}`, message: `插件字段「${label}」需为数字` })
+						issues.push({
+							field: `plugin:${f.key}`,
+							message: `插件字段「${label}」需为数字`,
+						})
 						continue
 					}
 					const min = window.toFiniteNumber(f.min)
@@ -1451,9 +2382,12 @@ function app() {
 			const [first] = issues
 			const suffix = issues.length > 1 ? `（另有 ${issues.length - 1} 项待修正）` : ""
 			this.showToast(`${first.message}${suffix}`, "warn")
-			// Validation problems live on the manual tab; jump there and focus
-			// the field so the fix is one keystroke away.
-			if (this.modal.tab !== "manual") this.modal.tab = "manual"
+			// Jump to the tab that owns the first problem so the fix is one
+			// keystroke away instead of hidden inside a collapsed panel.
+			const tab = issueTabForField(first.field)
+			const known = tab === "source" ||
+				this.modalProtocolTabs.some((protocol) => `protocol:${protocol.key}` === tab)
+			this.modal.tab = known ? tab : "source"
 			this.focusModalField(first.field)
 			return false
 		},
@@ -1470,6 +2404,13 @@ function app() {
 					// x-model, so fall back to the plugin block itself.
 					const block = root.querySelector(".plugin-fields")
 					target = block?.querySelector("input,select,textarea") ?? block
+				} else if (field.startsWith("baseUrls.")) {
+					// Per-protocol connection fields get generated DOM ids.
+					try {
+						target = root.querySelector(
+							`[id="channel-base-url-${field.slice("baseUrls.".length)}"]`,
+						)
+					} catch { /* unsupported selector */ }
 				} else {
 					const selector = [
 						`[x-model="modal.data.${field}"]`,
@@ -1511,7 +2452,10 @@ function app() {
 				].sort()
 				this.modal.upstreamModels = models
 				this.modal.modelSuggestionsLoaded = true
-				this.showToast(`探测完成，发现 ${models.length} 个模型`, models.length ? "ok" : "info")
+				this.showToast(
+					`探测完成，发现 ${models.length} 个模型`,
+					models.length ? "ok" : "info",
+				)
 			} catch (e) {
 				this.modal.modelSuggestionsError = window.explainError(e, "探测模型")
 				this.showToast(this.modal.modelSuggestionsError, "warn")
@@ -1699,6 +2643,229 @@ function app() {
 
 		// ── Settings ──────────────────────────────────────────────────────────────
 
+		get proxyPoolOptions() {
+			return [...this.proxyPool].sort((a, b) =>
+				Number(b.enabled) - Number(a.enabled) ||
+				String(a.name || a.url).localeCompare(String(b.name || b.url))
+			)
+		},
+
+		proxyOptionLabel(proxy) {
+			const name = proxy?.name || proxy?.url || proxy?.id || "未命名代理"
+			return proxy?.enabled === false ? `${name}（已停用）` : name
+		},
+
+		proxyPoolBoundCount(proxyId) {
+			return this.channels.filter((channel) => channel.proxyId === proxyId).length
+		},
+
+		openNewProxy() {
+			if (this.proxyPoolSaving) return
+			this.proxyPoolImportOpen = false
+			this.proxyPoolEditingId = ""
+			this.proxyPoolDraft = newProxyPoolDraft()
+			this.proxyPoolEditorOpen = true
+			this.$nextTick(() => {
+				if (this.$refs.proxyPoolPassword) this.$refs.proxyPoolPassword.value = ""
+				document.getElementById("proxy-pool-url")?.focus()
+			})
+		},
+
+		editProxy(proxy) {
+			if (!proxy?.id || this.proxyPoolSaving || this.proxyPoolActionLoading[proxy.id]) return
+			this.proxyPoolImportOpen = false
+			this.proxyPoolEditingId = proxy.id
+			this.proxyPoolDraft = {
+				name: proxy.name ?? "",
+				url: proxy.url ?? "",
+				enabled: proxy.enabled !== false,
+				username: proxy.username ?? "",
+				clearPassword: false,
+			}
+			this.proxyPoolEditorOpen = true
+			this.$nextTick(() => {
+				if (this.$refs.proxyPoolPassword) this.$refs.proxyPoolPassword.value = ""
+				document.getElementById("proxy-pool-name")?.focus()
+			})
+		},
+
+		cancelProxyEditor() {
+			if (this.proxyPoolSaving) return
+			this.proxyPoolEditorOpen = false
+			this.proxyPoolEditingId = ""
+			this.proxyPoolDraft = newProxyPoolDraft()
+			if (this.$refs.proxyPoolPassword) this.$refs.proxyPoolPassword.value = ""
+		},
+
+		openProxyImport() {
+			if (this.proxyPoolSaving) return
+			this.cancelProxyEditor()
+			this.proxyPoolImportOpen = true
+			this.$nextTick(() => document.getElementById("proxy-pool-import")?.focus())
+		},
+
+		closeProxyImport() {
+			if (this.proxyPoolSaving) return
+			this.proxyPoolImportOpen = false
+			if (this.$refs.proxyPoolImport) this.$refs.proxyPoolImport.value = ""
+		},
+
+		async saveProxyDraft() {
+			if (this.proxyPoolSaving) return
+			const normalizedUrl = normalizeProxyUrlInput(this.proxyPoolDraft.url)
+			if (normalizedUrl.problem) {
+				this.showToast(normalizedUrl.problem, "warn")
+				document.getElementById("proxy-pool-url")?.focus()
+				return
+			}
+			const editingId = this.proxyPoolEditingId
+			const current = this.proxyPool.find((proxy) => proxy.id === editingId)
+			const password = String(this.$refs.proxyPoolPassword?.value ?? "")
+			const currentUrl = normalizeProxyUrlInput(current?.url).url ||
+				String(current?.url ?? "").trim()
+			const changedUrl = current && currentUrl !== normalizedUrl.url
+			if (
+				changedUrl && current.hasPassword && !this.proxyPoolDraft.clearPassword &&
+				!password
+			) {
+				this.showToast("修改代理地址时需重新输入密码，或勾选清除密码", "warn")
+				document.getElementById("proxy-pool-password")?.focus()
+				return
+			}
+			const body = {
+				name: String(this.proxyPoolDraft.name ?? "").trim(),
+				url: normalizedUrl.url,
+				enabled: this.proxyPoolDraft.enabled !== false,
+				username: String(this.proxyPoolDraft.username ?? "").trim(),
+			}
+			if (editingId && this.proxyPoolDraft.clearPassword) body.password = null
+			else if (password.trim()) {
+				body.password = password
+			}
+
+			this.proxyPoolSaving = true
+			try {
+				const response = await api(
+					editingId ? `/proxy-pool/${encodeURIComponent(editingId)}` : "/proxy-pool",
+					{
+						method: editingId ? "PUT" : "POST",
+						body,
+					},
+				)
+				const [saved] = normalizeProxyPool([response?.proxy])
+				if (saved) {
+					this.proxyPool = editingId
+						? this.proxyPool.map((proxy) => proxy.id === editingId ? saved : proxy)
+						: [...this.proxyPool, saved]
+				} else {
+					await this.loadProxyPool()
+				}
+				this.$nextTick(() => globalThis.lucide?.createIcons())
+				this.proxyPoolEditorOpen = false
+				this.proxyPoolEditingId = ""
+				this.proxyPoolDraft = newProxyPoolDraft()
+				if (this.$refs.proxyPoolPassword) this.$refs.proxyPoolPassword.value = ""
+				this.showToast(editingId ? "代理已更新" : "代理已添加", "ok")
+			} catch (error) {
+				this.reportError(error, editingId ? "更新代理" : "添加代理")
+			} finally {
+				this.proxyPoolSaving = false
+			}
+		},
+
+		async importProxyUrls() {
+			if (this.proxyPoolSaving) return
+			const urls = [
+				...new Set(
+					String(this.$refs.proxyPoolImport?.value ?? "").split(/\r?\n/)
+						.map((line) => line.trim()).filter(Boolean),
+				),
+			]
+			if (!urls.length) {
+				this.showToast("请至少填写一个代理地址", "warn")
+				return
+			}
+			const invalidIndex = urls.findIndex((url) =>
+				proxyUrlProblem(url, { allowCredentials: true })
+			)
+			if (invalidIndex >= 0) {
+				this.showToast(
+					`第 ${invalidIndex + 1} 行：${
+						proxyUrlProblem(urls[invalidIndex], { allowCredentials: true })
+					}`,
+					"warn",
+				)
+				return
+			}
+
+			this.proxyPoolSaving = true
+			try {
+				const response = await api("/proxy-pool", { method: "POST", body: { urls } })
+				const refreshed = normalizeProxyPool(response?.proxies)
+				if (Array.isArray(response?.proxies)) this.proxyPool = refreshed
+				else await this.loadProxyPool()
+				this.$nextTick(() => globalThis.lucide?.createIcons())
+				this.proxyPoolImportOpen = false
+				if (this.$refs.proxyPoolImport) this.$refs.proxyPoolImport.value = ""
+				const imported = Number(response?.imported ?? urls.length)
+				const skipped = Number(response?.skipped ?? 0)
+				this.showToast(
+					skipped > 0
+						? `已导入 ${imported} 个代理，跳过 ${skipped} 个重复项`
+						: `已导入 ${imported} 个代理`,
+					"ok",
+				)
+			} catch (error) {
+				this.reportError(error, "导入代理")
+			} finally {
+				this.proxyPoolSaving = false
+			}
+		},
+
+		async setProxyEnabled(proxy, enabled) {
+			if (!proxy?.id || this.proxyPoolActionLoading[proxy.id]) return
+			this.proxyPoolActionLoading = { ...this.proxyPoolActionLoading, [proxy.id]: true }
+			try {
+				const response = await api(`/proxy-pool/${encodeURIComponent(proxy.id)}`, {
+					method: "PUT",
+					body: { enabled: Boolean(enabled) },
+				})
+				const [updated] = normalizeProxyPool([response?.proxy])
+				this.proxyPool = this.proxyPool.map((item) =>
+					item.id === proxy.id
+						? (updated ?? { ...item, enabled: Boolean(enabled) })
+						: item
+				)
+				this.showToast(enabled ? "代理已启用" : "代理已停用", "ok")
+			} catch (error) {
+				this.proxyPool = [...this.proxyPool]
+				this.reportError(error, enabled ? "启用代理" : "停用代理")
+			} finally {
+				this.proxyPoolActionLoading = { ...this.proxyPoolActionLoading, [proxy.id]: false }
+			}
+		},
+
+		async deleteProxy(proxy) {
+			if (!proxy?.id || this.proxyPoolActionLoading[proxy.id]) return
+			const bound = this.proxyPoolBoundCount(proxy.id)
+			if (bound > 0) {
+				this.showToast(`当前有 ${bound} 个渠道绑定此代理，请先解除绑定`, "warn")
+				return
+			}
+			if (!confirm(`确认删除代理「${proxy.name || proxy.url}」？`)) return
+			this.proxyPoolActionLoading = { ...this.proxyPoolActionLoading, [proxy.id]: true }
+			try {
+				await api(`/proxy-pool/${encodeURIComponent(proxy.id)}`, { method: "DELETE" })
+				this.proxyPool = this.proxyPool.filter((item) => item.id !== proxy.id)
+				if (this.proxyPoolEditingId === proxy.id) this.cancelProxyEditor()
+				this.showToast("代理已删除", "ok")
+			} catch (error) {
+				this.reportError(error, "删除代理")
+			} finally {
+				this.proxyPoolActionLoading = { ...this.proxyPoolActionLoading, [proxy.id]: false }
+			}
+		},
+
 		async saveSettings() {
 			if (this.settingsSaving || this.proxyKeyRegenerating) return
 			const issues = this.collectSettingsIssues()
@@ -1861,7 +3028,10 @@ function app() {
 			}
 			this.searchCookieSaving = true
 			try {
-				const resp = await api("/settings/search-cookie", { method: "POST", body: { cookie } })
+				const resp = await api("/settings/search-cookie", {
+					method: "POST",
+					body: { cookie },
+				})
 				this.applySettings(resp.settings ?? this.settings)
 				this.closeSearchCookieDialog()
 				this.showToast("已保存搜索 Cookie，立即生效", "ok")
@@ -2049,7 +3219,9 @@ function app() {
 			const balance = ch?.balance
 			if (!balance) return ""
 			const parts = []
-			if (balance.checkedAt) parts.push(`成功时间 ${window.fmtTimeWithRelative(balance.checkedAt)}`)
+			if (balance.checkedAt) {
+				parts.push(`成功时间 ${window.fmtTimeWithRelative(balance.checkedAt)}`)
+			}
 			if (balance.lastAttemptAt && balance.lastAttemptAt !== balance.checkedAt) {
 				parts.push(`尝试时间 ${window.fmtTimeWithRelative(balance.lastAttemptAt)}`)
 			}
@@ -2162,7 +3334,9 @@ function app() {
 							},
 						},
 						tooltip: {
-							backgroundColor: isLight ? "rgba(255, 255, 255, .96)" : "rgba(17, 22, 34, .96)",
+							backgroundColor: isLight
+								? "rgba(255, 255, 255, .96)"
+								: "rgba(17, 22, 34, .96)",
 							borderColor: isLight ? "rgba(0, 0, 0, .08)" : "rgba(255,255,255,.08)",
 							borderWidth: 1,
 							titleColor: isLight ? "#0f172a" : "#f1f5f9",
@@ -2435,7 +3609,11 @@ function app() {
 			this.toast = { show: true, msg: text, type }
 			if (this._toastTimer) clearTimeout(this._toastTimer)
 			// Errors need reading time; confirmations should get out of the way.
-			const duration = type === "warn" || type === "error" ? 6000 : type === "ok" ? 1800 : 2500
+			const duration = type === "warn" || type === "error"
+				? 6000
+				: type === "ok"
+				? 1800
+				: 2500
 			this._toastTimer = setTimeout(() => {
 				this.toast.show = false
 				this._toastTimer = 0
@@ -2461,9 +3639,14 @@ function newChannelData() {
 		name: "",
 		notes: "",
 		type: "openai",
+		protocols: Object.fromEntries(
+			activeProtocolDefinitions.map((protocol) => [protocol.key, protocol.key === "openai"]),
+		),
+		baseUrls: {},
 		baseUrl: "",
 		baseUrlClaude: "",
 		apiKey: "",
+		proxyId: "",
 		modelMap: {},
 		manualModels: [],
 		treat401AsCooldown: false,
@@ -2488,12 +3671,7 @@ function newChannelModal(channels) {
 	return {
 		open: false,
 		isNew: true,
-		tab: "manual",
-		importFormat: "newapi",
-		importType: "openai+claude",
-		importRaw: "",
-		importError: "",
-		templateError: "",
+		tab: "source",
 		data: newChannelData(),
 		mappingRows: [],
 		upstreamModels: [],
@@ -2507,15 +3685,43 @@ function newChannelModal(channels) {
 		pluginFields: [],
 		pluginName: "",
 		manualModelInput: "",
+		// Per-plugin-protocol iframe state, keyed by protocol key:
+		// { status: "loading"|"ready"|"error", html, error?, height, iframe }.
+		protocolUi: {},
 	}
+}
+
+/**
+ * Tab strip order for the channel modal: built-in protocols first in their
+ * stable OpenAI→Anthropic order, then plugin-contributed protocols by name.
+ */
+function orderedProtocolTabs(definitions) {
+	const rank = (definition) =>
+		definition.key === "openai" ? 0 : definition.key === "anthropic" ? 1 : 2
+	const sorted = [...(definitions ?? [])].sort((a, b) =>
+		rank(a) - rank(b) ||
+		String(a.name ?? "").localeCompare(String(b.name ?? "")) ||
+		a.key.localeCompare(b.key)
+	)
+	return sorted
+}
+
+/**
+ * Which tab owns a validation issue, so "save" can put the fix one click away
+ * instead of pointing at a field buried in a hidden panel.
+ */
+function issueTabForField(field) {
+	const key = String(field ?? "")
+	if (key === "protocols") return "protocol:openai"
+	if (key === "baseUrl") return "protocol:openai"
+	if (key === "baseUrlClaude") return "protocol:anthropic"
+	if (key.startsWith("baseUrls.")) return `protocol:${key.slice("baseUrls.".length)}`
+	return "source"
 }
 
 function buildModalSnapshot(modal) {
 	return {
 		tab: modal.tab,
-		importFormat: modal.importFormat,
-		importType: modal.importType,
-		importRaw: modal.importRaw,
 		data: {
 			...modal.data,
 			pluginExtra: { ...(modal.data?.pluginExtra ?? {}) },

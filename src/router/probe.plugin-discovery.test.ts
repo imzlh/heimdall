@@ -15,7 +15,11 @@ Deno.test({
 		setKvForTesting(kv)
 		let revision = 1
 		globalThis.fetch = ((input: RequestInfo | URL) => {
-			const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url
+			const url = typeof input === "string"
+				? input
+				: input instanceof URL
+				? input.href
+				: input.url
 			if (url === "https://catalog.example.com/models") {
 				return Promise.resolve(Response.json({
 					data: [{ id: revision === 1 ? "plugin-v1" : "plugin-v2" }],
@@ -46,11 +50,17 @@ Deno.test({
 		try {
 			const saved = await saveChannelWithProbe(channel, { expectedVersionstamp: null })
 			assertEquals(saved.capabilities.openai?.models, ["standard", "plugin-v1"])
-			assertEquals((await getCapabilities(channel.id))?.openai?.models, ["standard", "plugin-v1"])
+			assertEquals((await getCapabilities(channel.id))?.openai?.models, [
+				"standard",
+				"plugin-v1",
+			])
 
 			revision = 2
 			await probeOne(channel)
-			assertEquals((await getCapabilities(channel.id))?.openai?.models, ["standard", "plugin-v2"])
+			assertEquals((await getCapabilities(channel.id))?.openai?.models, [
+				"standard",
+				"plugin-v2",
+			])
 			assertEquals((await getHealth(channel.id))?.status, "available")
 		} finally {
 			globalThis.fetch = originalFetch

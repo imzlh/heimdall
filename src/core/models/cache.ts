@@ -23,7 +23,9 @@ export class TtlCache<T> {
 		private readonly maxInflightAgeMs = ttlMs,
 		private readonly now: () => number = Date.now,
 	) {
-		if (!Number.isFinite(ttlMs) || ttlMs < 0) throw new RangeError("cache TTL must be non-negative")
+		if (!Number.isFinite(ttlMs) || ttlMs < 0) {
+			throw new RangeError("cache TTL must be non-negative")
+		}
 		if (!Number.isFinite(maxInflightAgeMs) || maxInflightAgeMs <= 0) {
 			throw new RangeError("cache in-flight max age must be positive")
 		}

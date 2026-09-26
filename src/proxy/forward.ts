@@ -21,7 +21,16 @@ import { providerErrorFromSseEvent } from "../streaming/sse.ts"
 import { extractUsageFromPayload } from "../streaming/usage.ts"
 import { recordFailure, recordSuccess } from "../router/health.ts"
 import { selectCandidatesDetailed, type SelectionExclusion } from "../router/selector.ts"
-import { isReplaySafe, runAttempt } from "./attempt.ts"
+import { rememberAffineChannel } from "../router/affinity.ts"
+import { isReplaySafe } from "./attempt.ts"
+import { defaultSourceExecutor } from "../plugins/source/index.ts"
+import {
+	type AttemptMiddleware,
+	MiddlewareBindingError,
+	MiddlewareHookError,
+	resolveChannelMiddleware,
+	withAttemptMiddleware,
+} from "../plugins/middleware/index.ts"
 import { boundText, log, redactText } from "../util/log.ts"
 import { BodyTooLargeError, readResponseBody } from "../util/http.ts"
 
@@ -68,6 +77,9 @@ export interface ForwardHooks {
 
 export interface ForwardOptions {
 	signal?: AbortSignal
+	/** Source seam used by Phase 3; defaults to the behavior-preserving legacy HTTP executor. */
+	executor?: import("../plugins/source/index.ts").SourceExecutor
+	middleware?: readonly AttemptMiddleware[]
 }
 
 class RouteSelectionTimeoutError extends Error {
@@ -99,7 +111,10 @@ export async function withRouteSelectionDeadline<T>(
 	try {
 		const blockers: Promise<never>[] = [
 			new Promise((_, reject) => {
-				timer = setTimeout(() => reject(new RouteSelectionTimeoutError(timeoutMs)), timeoutMs)
+				timer = setTimeout(
+					() => reject(new RouteSelectionTimeoutError(timeoutMs)),
+					timeoutMs,
+				)
 			}),
 		]
 		if (signal) {
@@ -677,6 +692,13 @@ async function buildSuccess(
 		terminal: "success",
 	}
 
+	// Pin this conversation to the channel that just served it, so a stateful
+	// upstream (ChatHub) keeps the follow-up turns on the same account. Only when
+	// the caller supplied a conversation id; fire-and-forget and best-effort.
+	if (inbound.conversationId) {
+		void rememberAffineChannel(inbound.conversationId, route.channel.id)
+	}
+
 	if (outcome.stream) {
 		if (!outcome.response.body) {
 			await outcome.cleanup?.()
@@ -707,17 +729,28 @@ async function buildSuccess(
 									protocol: route.upstreamProtocol,
 									rateLimit: outcome.rateLimit,
 								}),
-							{ channel: route.channel.id, transition: "success", reason: "stream_complete" },
+							{
+								channel: route.channel.id,
+								transition: "success",
+								reason: "stream_complete",
+							},
 						)
 					} else if (reason === "error") {
 						await bestEffortHealthUpdate(
 							() =>
 								recordFailure(
 									route.channel,
-									{ error: "upstream stream failed", rateLimit: outcome.rateLimit },
+									{
+										error: "upstream stream failed",
+										rateLimit: outcome.rateLimit,
+									},
 									{ protocol: route.upstreamProtocol },
 								),
-							{ channel: route.channel.id, transition: "failure", reason: "stream_error" },
+							{
+								channel: route.channel.id,
+								transition: "failure",
+								reason: "stream_error",
+							},
 						)
 					}
 					await notifyResult(hooks, {
@@ -864,12 +897,18 @@ async function buildSuccess(
 			bytes: bytes.byteLength,
 			// `null` and `[…]` are valid JSON but not objects; naming the parsed shape
 			// separates those from a body that is not JSON at all.
-			parsed: data === undefined ? "unparseable" : Array.isArray(data) ? "array" : typeof data,
+			parsed: data === undefined
+				? "unparseable"
+				: Array.isArray(data)
+				? "array"
+				: typeof data,
 			// A binary body decodes to replacement characters, which say nothing. The
 			// leading bytes identify it: an image relay that answers an image request
 			// with the picture itself rather than a JSON envelope is indistinguishable
 			// from a broken one without them.
-			leadingBytes: [...bytes.subarray(0, 12)].map((byte) => byte.toString(16).padStart(2, "0"))
+			leadingBytes: [...bytes.subarray(0, 12)].map((byte) =>
+				byte.toString(16).padStart(2, "0")
+			)
 				.join(" "),
 			preview: boundText(redactText(text), MAX_LOGGED_UPSTREAM_CHARS),
 		})
@@ -935,7 +974,11 @@ async function buildSuccess(
 		// actually served the request.
 		if (extractUsageFromPayload(data) === undefined) {
 			return {
-				response: gatewayErrorResponse(inbound, 502, "upstream returned an incompatible response"),
+				response: gatewayErrorResponse(
+					inbound,
+					502,
+					"upstream returned an incompatible response",
+				),
 				route,
 				base: { ...base, status: 502, terminal: "upstream_error" },
 			}
@@ -961,7 +1004,10 @@ async function buildSuccess(
 				() =>
 					recordFailure(
 						route.channel,
-						{ error: "upstream response conversion failed", rateLimit: outcome.rateLimit },
+						{
+							error: "upstream response conversion failed",
+							rateLimit: outcome.rateLimit,
+						},
 						{ protocol: route.upstreamProtocol },
 					),
 				{ channel: route.channel.id, transition: "failure", reason: "response_conversion" },
@@ -999,6 +1045,7 @@ export async function forwardInference(
 	hooks: ForwardHooks = {},
 	options: ForwardOptions = {},
 ): Promise<Response> {
+	const baseExecutor = options.executor ?? defaultSourceExecutor
 	if (!inbound.model) {
 		await notifyResult(hooks, {
 			channelId: "",
@@ -1029,6 +1076,7 @@ export async function forwardInference(
 				selectCandidatesDetailed(inbound.endpoint, inbound.model!, {
 					imageOperation: inbound.imageOperation ??
 						(inbound.attachment ? "edits" : undefined),
+					conversationId: inbound.conversationId,
 				}),
 			ROUTE_SELECTION_TIMEOUT_MS,
 			options.signal,
@@ -1185,7 +1233,42 @@ export async function forwardInference(
 
 		let outcome: AttemptOutcome
 		try {
-			outcome = await runAttempt(inbound, next.route, { signal: options.signal })
+			const resolvedMiddleware = resolveChannelMiddleware(next.route.channel, {
+				signal: options.signal,
+			})
+			if (resolvedMiddleware.missing.length > 0) {
+				log.error("channel references unavailable middleware", {
+					channel: next.route.channel.id,
+					plugins: resolvedMiddleware.missing,
+				})
+				await notifyResult(hooks, {
+					channelId: next.route.channel.id,
+					channelName: next.route.channel.name,
+					requestedModel: inbound.model,
+					upstreamProtocol: next.route.upstreamProtocol,
+					stream: inbound.stream,
+					status: 503,
+					terminal: "no_upstream",
+				})
+				return unavailableResponse(
+					503,
+					gatewayErrorBody(inbound, 503, "required middleware is unavailable", {
+						model: inbound.model,
+					}),
+					UNAVAILABLE_RETRY_AFTER_MS,
+				)
+			}
+			const middleware = [
+				...(options.middleware ?? []),
+				...resolvedMiddleware.middleware,
+			] as readonly AttemptMiddleware[]
+			const executor = withAttemptMiddleware(baseExecutor, middleware)
+			outcome = await executor.execute({
+				inbound,
+				route: next.route,
+				signal: options.signal,
+				middleware,
+			})
 		} catch (err) {
 			if (options.signal?.aborted) {
 				await notifyResult(hooks, {
@@ -1198,6 +1281,50 @@ export async function forwardInference(
 					terminal: "client_cancel",
 				})
 				return gatewayErrorResponse(inbound, 499, "client cancelled request")
+			}
+			if (err instanceof MiddlewareBindingError) {
+				log.error("middleware binding could not be materialized", {
+					channel: next.route.channel.id,
+					plugin: err.pluginId,
+					error: err.message,
+				})
+				await notifyResult(hooks, {
+					channelId: next.route.channel.id,
+					channelName: next.route.channel.name,
+					requestedModel: inbound.model,
+					upstreamProtocol: next.route.upstreamProtocol,
+					stream: inbound.stream,
+					status: 503,
+					terminal: "no_upstream",
+				})
+				return unavailableResponse(
+					503,
+					gatewayErrorBody(inbound, 503, "middleware configuration is invalid", {
+						model: inbound.model,
+					}),
+					UNAVAILABLE_RETRY_AFTER_MS,
+				)
+			}
+			if (err instanceof MiddlewareHookError) {
+				log.warn("middleware hook failed", {
+					channel: next.route.channel.id,
+					plugin: err.pluginId,
+					hook: err.hook,
+				})
+				await notifyResult(hooks, {
+					channelId: next.route.channel.id,
+					channelName: next.route.channel.name,
+					requestedModel: inbound.model,
+					upstreamProtocol: next.route.upstreamProtocol,
+					stream: inbound.stream,
+					status: 502,
+					terminal: "upstream_error",
+				})
+				return gatewayErrorResponse(
+					inbound,
+					502,
+					"middleware failed to process the upstream exchange",
+				)
 			}
 			throw err
 		}
@@ -1395,7 +1522,9 @@ export async function forwardInference(
 		// is fine. With one channel this is also the whole story — there was nowhere
 		// to fail over to, which is why the answer came back immediately.
 		: notes.length > 0 && rateLimited
-		? (notes.length === 1 ? "the only upstream is rate limited" : "every upstream is rate limited")
+		? (notes.length === 1
+			? "the only upstream is rate limited"
+			: "every upstream is rate limited")
 		: notes.length > 0
 		? "all upstreams failed"
 		: exclusions.some((row) => row.status === "dead")

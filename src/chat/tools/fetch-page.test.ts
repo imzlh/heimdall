@@ -26,7 +26,11 @@ function stubFetch(handler: (url: string) => Response | Promise<Response>): {
 } {
 	const calls: string[] = []
 	const impl = ((input: string | URL | Request) => {
-		const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url
+		const url = typeof input === "string"
+			? input
+			: input instanceof URL
+			? input.href
+			: input.url
 		calls.push(url)
 		try {
 			return Promise.resolve(handler(url))
@@ -204,7 +208,10 @@ Deno.test("a redirect chain is followed and finalUrl names the last hop", async 
 	])
 	assertEquals(bodies.length, 2)
 	for (const state of bodies) {
-		assert(state.cancelled, "a redirect body must be cancelled, not left holding the connection")
+		assert(
+			state.cancelled,
+			"a redirect body must be cancelled, not left holding the connection",
+		)
 		assert(!state.read, "a redirect body must not be buffered")
 	}
 })
@@ -231,7 +238,9 @@ Deno.test("a redirect to a private address is blocked and never fetched", async 
 			"https://localhost/",
 		]
 	) {
-		const stub = stubFetch((url) => (url.includes("example.com") ? redirect(target) : html(PAGE)))
+		const stub = stubFetch((
+			url,
+		) => (url.includes("example.com") ? redirect(target) : html(PAGE)))
 		const error = await assertRejects(
 			() => fetchPage("https://example.com/docs", { fetch: stub.impl }),
 			PageFetchError,
@@ -354,7 +363,10 @@ Deno.test("a body larger than the limit is too_large", async () => {
 Deno.test("text/plain is not treated as markup", async () => {
 	const body = "Release 2.1 &amp; later require <b>bold</b> config keys."
 	const stub = stubFetch(() =>
-		new Response(body, { status: 200, headers: { "content-type": "text/plain; charset=utf-8" } })
+		new Response(body, {
+			status: 200,
+			headers: { "content-type": "text/plain; charset=utf-8" },
+		})
 	)
 	const page = await fetchPage("https://example.com/notes.txt", { fetch: stub.impl })
 	assertEquals(page.contentType, "text/plain")
@@ -457,7 +469,10 @@ Deno.test("a declared Shift_JIS page survives the non-text check", async () => {
 		...new TextEncoder().encode("</p></body></html>"),
 	])
 	const stub = stubFetch(() =>
-		new Response(body, { status: 200, headers: { "content-type": "text/html; charset=shift_jis" } })
+		new Response(body, {
+			status: 200,
+			headers: { "content-type": "text/html; charset=shift_jis" },
+		})
 	)
 	const page = await fetchPage("https://example.com/jp", { fetch: stub.impl })
 	assert(!page.text.includes("\uFFFD"), "a declared Shift_JIS page must decode cleanly")
@@ -666,7 +681,10 @@ Deno.test("a RIFF header with no known container ID is not refused on the prefix
 		"More explanatory text follows. ".repeat(20)
 	}`
 	const stub = stubFetch(() =>
-		new Response(body, { status: 200, headers: { "content-type": "text/plain; charset=utf-8" } })
+		new Response(body, {
+			status: 200,
+			headers: { "content-type": "text/plain; charset=utf-8" },
+		})
 	)
 	const page = await fetchPage("https://example.com/notes.txt", { fetch: stub.impl })
 	assertStringIncludes(page.text, "container formats")
@@ -839,7 +857,9 @@ Deno.test("an ordinary page extracts without warning an operator", async () => {
 	}
 	try {
 		const filler = "<p>Torque settings for the widget are described here. </p>"
-		const stub = stubFetch(() => html(`<html><body><main>${filler.repeat(18_000)}</main></body>`))
+		const stub = stubFetch(() =>
+			html(`<html><body><main>${filler.repeat(18_000)}</main></body>`)
+		)
 		await fetchPage("https://example.com/big", {
 			fetch: stub.impl,
 			maxBytes: 8 * 1024 * 1024,

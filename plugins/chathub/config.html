@@ -1,0 +1,904 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+	<head>
+		<meta charset="utf-8">
+		<meta name="viewport" content="width=device-width, initial-scale=1">
+		<title>Microsoft ChatHub 配置</title>
+		<style>
+		/* Design tokens mirror ui/variables.css so the embedded page shares the
+		   dashboard's exact palette; metrics (labels, inputs, buttons) mirror
+		   components.css so the iframe reads as part of the channel form. */
+		:root,
+		[data-theme="dark"] {
+			color-scheme: dark;
+			--bg: #080b10;
+			--surface: #111622;
+			--surface-hover: #181d2c;
+			--surface-2: #1b2234;
+			--border: rgba(195, 214, 255, 0.08);
+			--border-strong: rgba(195, 214, 255, 0.16);
+			--text: #f1f5f9;
+			--text-secondary: #94a3b8;
+			--text-muted: #64748b;
+			--accent: #3b82f6;
+			--accent-hover: #2563eb;
+			--ok: #10b981;
+			--warn: #f59e0b;
+			--danger: #ef4444;
+			--radius: 12px;
+			--radius-sm: 8px;
+			--ring: rgba(59, 130, 246, 0.18);
+			--card-bg: rgba(255, 255, 255, 0.02);
+		}
+		[data-theme="light"] {
+			color-scheme: light;
+			--bg: #f8fafc;
+			--surface: #ffffff;
+			--surface-hover: #f1f5f9;
+			--surface-2: #e2e8f0;
+			--border: #e2e8f0;
+			--border-strong: #cbd5e1;
+			--text: #0f172a;
+			--text-secondary: #475569;
+			--text-muted: #94a3b8;
+			--accent: #3b82f6;
+			--accent-hover: #2563eb;
+			--ok: #059669;
+			--warn: #d97706;
+			--danger: #dc2626;
+			--radius: 12px;
+			--radius-sm: 8px;
+			--ring: rgba(59, 130, 246, 0.18);
+			--card-bg: #ffffff;
+		}
+		* {
+			box-sizing: border-box;
+		}
+		body {
+			margin: 0;
+			font: 14px/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto,
+				"Microsoft YaHei", "Noto Sans SC", sans-serif;
+			color: var(--text);
+			/* Same surface token as the channel modal behind this frame, so the
+			   page blends in instead of floating on an arbitrary backdrop. */
+			background: var(--surface);
+			-webkit-font-smoothing: antialiased;
+			transition: background 0.3s ease, color 0.3s ease;
+		}
+		.card {
+			background: var(--card-bg);
+			border: 1px solid var(--border);
+			border-radius: var(--radius);
+			padding: 16px;
+			margin-bottom: 14px;
+		}
+		.card-title {
+			display: flex;
+			align-items: center;
+			gap: 7px;
+			margin: 0 0 12px;
+			/* Fieldset-legend language from the dashboard forms. */
+			color: var(--text-muted);
+			font-size: 12px;
+			font-weight: 600;
+			letter-spacing: 0.05em;
+			text-transform: uppercase;
+		}
+		label.field {
+			display: block;
+			margin-bottom: 14px;
+		}
+		.grid-2 {
+			display: grid;
+			grid-template-columns: 1fr 1fr;
+			column-gap: 16px;
+		}
+		span.name {
+			display: block;
+			margin-bottom: 6px;
+			font-size: 13px;
+			font-weight: 600;
+			color: var(--text-secondary);
+		}
+		span.req {
+			color: var(--accent);
+		}
+		input,
+		textarea {
+			width: 100%;
+			padding: 10px 14px;
+			font: inherit;
+			font-size: 14px;
+			color: var(--text);
+			background: var(--bg);
+			border: 1px solid var(--border);
+			border-radius: var(--radius-sm);
+			transition: all 0.2s ease;
+		}
+		textarea {
+			min-height: 62px;
+			resize: vertical;
+			line-height: 1.5;
+		}
+		input::placeholder,
+		textarea::placeholder {
+			color: var(--text-muted);
+		}
+		input:focus,
+		textarea:focus {
+			outline: none;
+			border-color: var(--accent);
+			box-shadow: 0 0 0 3px var(--ring);
+			background: var(--surface);
+		}
+		small {
+			display: block;
+			margin-top: 4px;
+			color: var(--text-muted);
+			font-size: 12px;
+			line-height: 1.5;
+		}
+		button {
+			display: inline-flex;
+			align-items: center;
+			justify-content: center;
+			gap: 8px;
+			padding: 10px 20px;
+			font: inherit;
+			font-size: 14px;
+			font-weight: 600;
+			color: #fff;
+			background: var(--accent);
+			border: 1px solid transparent;
+			border-radius: var(--radius-sm);
+			cursor: pointer;
+			box-shadow: 0 4px 12px rgba(59, 130, 246, 0.18);
+			transition: background 0.2s ease, border-color 0.2s ease, color 0.2s ease;
+		}
+		button:hover:not(:disabled) {
+			background: var(--accent-hover);
+		}
+		button:disabled {
+			opacity: 0.5;
+			cursor: default;
+		}
+		button:focus-visible {
+			outline: 2px solid var(--accent);
+			outline-offset: 2px;
+		}
+		button.ghost {
+			background: transparent;
+			color: var(--text-secondary);
+			border-color: var(--border);
+			box-shadow: none;
+			font-weight: 500;
+		}
+		button.ghost:hover:not(:disabled) {
+			background: var(--surface-hover);
+			color: var(--text);
+		}
+		button.ghost.danger {
+			color: var(--danger);
+			border-color: rgba(239, 68, 68, 0.35);
+		}
+		button.ghost.danger:hover:not(:disabled) {
+			background: rgba(239, 68, 68, 0.1);
+			color: var(--danger);
+		}
+		/* ── Account card (logged-in state) ── */
+		.account {
+			display: flex;
+			align-items: center;
+			gap: 12px;
+		}
+		.avatar {
+			display: grid;
+			place-items: center;
+			width: 42px;
+			height: 42px;
+			border-radius: 50%;
+			flex: none;
+			font-size: 16px;
+			font-weight: 700;
+			color: #fff;
+			background: linear-gradient(135deg, #3b82f6, #8b5cf6);
+			user-select: none;
+		}
+		.account .who {
+			min-width: 0;
+			flex: 1;
+		}
+		.account .who .name {
+			font-size: 14px;
+			font-weight: 600;
+			white-space: nowrap;
+			overflow: hidden;
+			text-overflow: ellipsis;
+		}
+		.account .who .sub {
+			font-size: 12px;
+			color: var(--text-muted);
+			white-space: nowrap;
+			overflow: hidden;
+			text-overflow: ellipsis;
+		}
+		.pill {
+			display: inline-flex;
+			align-items: center;
+			gap: 6px;
+			padding: 4px 10px;
+			border-radius: 999px;
+			font-size: 12px;
+			font-weight: 600;
+			flex: none;
+		}
+		.pill::before {
+			content: "";
+			width: 6px;
+			height: 6px;
+			border-radius: 50%;
+			background: currentColor;
+		}
+		.pill.ok {
+			color: var(--ok);
+			background: rgba(16, 185, 129, 0.12);
+		}
+		.pill.warn {
+			color: var(--warn);
+			background: rgba(245, 158, 11, 0.12);
+		}
+		#expiryStatus {
+			margin: 10px 0 14px;
+		}
+		/* ── Login stepper ── */
+		.steps {
+			list-style: none;
+			margin: 0;
+			padding: 0;
+		}
+		.steps li {
+			position: relative;
+			display: flex;
+			gap: 12px;
+			padding: 0 0 18px 0;
+		}
+		.steps li:last-child {
+			padding-bottom: 0;
+		}
+		.steps li:not(:last-child)::before {
+			content: "";
+			position: absolute;
+			left: 11px;
+			top: 28px;
+			bottom: 2px;
+			width: 1px;
+			background: var(--border-strong);
+		}
+		.step-no {
+			display: grid;
+			place-items: center;
+			width: 23px;
+			height: 23px;
+			border-radius: 50%;
+			flex: none;
+			font-size: 12px;
+			font-weight: 700;
+			color: var(--text-secondary);
+			background: var(--surface-2);
+			border: 1px solid var(--border-strong);
+		}
+		.step-body {
+			flex: 1;
+			min-width: 0;
+			padding-top: 1px;
+		}
+		.step-body .hint {
+			margin-top: 6px;
+			color: var(--text-muted);
+			font-size: 12px;
+			line-height: 1.55;
+		}
+		.step-body code {
+			font-family: ui-monospace, Consolas, monospace;
+			font-size: 11px;
+			color: var(--text-secondary);
+			background: var(--surface-2);
+			border: 1px solid var(--border);
+			border-radius: 5px;
+			padding: 1px 5px;
+			word-break: break-all;
+		}
+		.status {
+			display: flex;
+			align-items: flex-start;
+			gap: 7px;
+			margin: 10px 0 0;
+			color: var(--text-secondary);
+			font-size: 12px;
+			line-height: 1.5;
+		}
+		.status:empty {
+			display: none;
+		}
+		.status::before {
+			content: "";
+			flex: none;
+			width: 6px;
+			height: 6px;
+			border-radius: 50%;
+			margin-top: 6px;
+			background: var(--text-muted);
+		}
+		.status.ok {
+			color: var(--ok);
+		}
+		.status.ok::before {
+			background: var(--ok);
+		}
+		.status.warn {
+			color: var(--warn);
+		}
+		.status.warn::before {
+			background: var(--warn);
+		}
+		.status.err {
+			color: var(--danger);
+		}
+		.status.err::before {
+			background: var(--danger);
+		}
+		details.advanced {
+			border: 1px solid var(--border);
+			border-radius: var(--radius);
+			background: var(--card-bg);
+			margin-bottom: 14px;
+		}
+		details.advanced summary {
+			display: flex;
+			align-items: center;
+			gap: 7px;
+			padding: 14px 16px;
+			color: var(--text-muted);
+			font-size: 12px;
+			font-weight: 600;
+			letter-spacing: 0.05em;
+			text-transform: uppercase;
+			cursor: pointer;
+			list-style: none;
+			user-select: none;
+		}
+		details.advanced summary::-webkit-details-marker {
+			display: none;
+		}
+		details.advanced summary .chevron {
+			margin-left: auto;
+			transition: transform 0.15s ease;
+		}
+		details.advanced[open] summary .chevron {
+			transform: rotate(90deg);
+		}
+		details.advanced[open] summary {
+			border-bottom: 1px solid var(--border);
+		}
+		details.advanced .advanced-body {
+			padding: 16px;
+		}
+		.row {
+			display: flex;
+			gap: 10px;
+			align-items: center;
+			flex-wrap: wrap;
+		}
+		.row .spacer {
+			flex: 1;
+		}
+		</style>
+	</head>
+	<body>
+		<div class="card">
+			<p class="card-title">Microsoft 账号</p>
+
+			<div id="authLoggedIn" hidden>
+				<div class="account">
+					<span class="avatar" id="avatar">–</span>
+					<div class="who">
+						<div class="name" id="accountName"></div>
+						<div class="sub" id="accountSub"></div>
+					</div>
+					<span class="pill ok" id="expiryPill"></span>
+				</div>
+				<p class="status" id="expiryStatus"></p>
+				<div class="row">
+					<button id="renewBtn" type="button">续期令牌</button>
+					<button id="reauthBtn" type="button" class="ghost">重新授权</button>
+					<span class="spacer"></span>
+					<button id="logoutBtn" type="button" class="ghost danger">退出登录</button>
+				</div>
+			</div>
+
+			<div id="authLogin">
+				<ol class="steps">
+					<li>
+						<span class="step-no">1</span>
+						<div class="step-body">
+							<button id="loginBtn" type="button">
+								<svg width="14" height="14" viewBox="0 0 21 21" aria-hidden="true">
+									<rect x="1" y="1" width="9" height="9" fill="#f25022"></rect>
+									<rect x="11" y="1" width="9" height="9" fill="#7fba00"></rect>
+									<rect x="1" y="11" width="9" height="9" fill="#00a4ef"></rect>
+									<rect x="11" y="11" width="9" height="9" fill="#ffb900"></rect>
+								</svg>
+								登录 Microsoft 账号
+							</button>
+							<div
+								class="hint">在新窗口打开微软登录页，使用有 M365 Copilot 权限的账号登录。</div>
+						</div>
+					</li>
+					<li>
+						<span class="step-no">2</span>
+						<div class="step-body">
+							<div class="hint" style="margin-top:2px">
+								登录完成后浏览器会跳到一个「打不开网页」的空白页——这是预期行为，
+								复制地址栏完整网址，形如
+								<code>…/oauth2/nativeclient?code=…</code>。
+							</div>
+						</div>
+					</li>
+					<li>
+						<span class="step-no">3</span>
+						<div class="step-body">
+							<textarea id="callback"
+								placeholder="粘贴回调网址，或只粘贴 code= 后面的授权码"
+								spellcheck="false"></textarea>
+							<div class="row" style="margin-top:10px">
+								<button id="exchangeBtn" type="button">完成登录并自动填写</button>
+							</div>
+						</div>
+					</li>
+				</ol>
+			</div>
+			<p class="status" id="authStatus"></p>
+		</div>
+
+		<div class="card">
+			<p class="card-title">连接与模型</p>
+			<label class="field">
+				<span class="name">Base URL <span class="req">*</span></span>
+				<input id="baseUrl" type="url" placeholder="https://substrate.office.com"
+					autocomplete="off" spellcheck="false">
+				<small>仅用于让渠道参与网关既有的路由与模型编目，保持默认即可。</small>
+			</label>
+			<label class="field">
+				<span class="name">模型列表 <span class="req">*</span></span>
+				<input id="models" type="text"
+					placeholder="claude-sonnet-reasoning,gpt-5.6-reasoning,gpt-5.5-reasoning"
+					autocomplete="off"
+					spellcheck="false">
+				<small>逗号分隔，决定本渠道向 OpenAI 客户端暴露哪些模型 id。</small>
+			</label>
+			<label class="field">
+				<span class="name">WebSocket 端点</span>
+				<input id="endpoint" type="text"
+					placeholder="wss://substrate.office.com/m365Copilot/Chathub"
+					autocomplete="off" spellcheck="false">
+				<small>留空使用默认端点。</small>
+			</label>
+			<div class="grid-2">
+				<label class="field">
+					<span class="name">Scenario</span>
+					<input id="scenario" type="text" placeholder="OfficeWeb" autocomplete="off"
+						spellcheck="false">
+				</label>
+				<label class="field">
+					<span class="name">License type</span>
+					<input id="licenseType" type="text" autocomplete="off" spellcheck="false">
+				</label>
+				<label class="field">
+					<span class="name">Locale</span>
+					<input id="locale" type="text" placeholder="en-us" autocomplete="off"
+						spellcheck="false">
+				</label>
+				<label class="field">
+					<span class="name">Timezone</span>
+					<input id="timezone" type="text" placeholder="UTC" autocomplete="off"
+						spellcheck="false">
+				</label>
+			</div>
+		</div>
+
+		<details class="advanced" id="manualAuth">
+			<summary>
+				手动配置凭据（高级）
+				<svg class="chevron" width="12" height="12" viewBox="0 0 24 24" fill="none"
+					stroke="currentColor" stroke-width="2.5" stroke-linecap="round"
+					stroke-linejoin="round" aria-hidden="true">
+					<polyline points="9 18 15 12 9 6"></polyline>
+				</svg>
+			</summary>
+			<div class="advanced-body">
+				<label class="field">
+					<span class="name">用户 OID <span class="req">*</span></span>
+					<input id="oid" type="text" autocomplete="off" spellcheck="false">
+					<small>一键登录会自动填写；仅在不便使用浏览器登录时手动填写。</small>
+				</label>
+				<label class="field">
+					<span class="name">租户 ID <span class="req">*</span></span>
+					<input id="tid" type="text" autocomplete="off" spellcheck="false">
+				</label>
+				<label class="field">
+					<span class="name">Access Token <span class="req">*</span></span>
+					<input id="accessToken" type="password" autocomplete="off" spellcheck="false">
+				</label>
+				<label class="field">
+					<span class="name">Refresh Token</span>
+					<input id="refreshToken" type="password" autocomplete="off" spellcheck="false">
+					<small>一键登录成功后保存，网关会用它在令牌过期时自动续期。</small>
+				</label>
+			</div>
+		</details>
+
+		<!-- Login-state bookkeeping: never shown as inputs, but mirrored into
+		     pluginExtra through the same publish() loop as the visible fields. -->
+		<input type="hidden" id="accountEmail">
+		<input type="hidden" id="expiresAt">
+
+		<p class="status" id="status">正在连接渠道表单…</p>
+
+		<script>
+		// Keys mirrored into channel.pluginExtra; `baseUrl` is handled separately
+		// because it lives on the channel's compat entry rather than pluginExtra.
+		const EXTRA_KEYS = [
+			"oid",
+			"tid",
+			"accessToken",
+			"refreshToken",
+			"accountEmail",
+			"expiresAt",
+			"models",
+			"endpoint",
+			"licenseType",
+			"scenario",
+			"locale",
+			"timezone",
+		]
+		const CREDENTIAL_KEYS = ["oid", "tid", "accessToken", "refreshToken", "accountEmail", "expiresAt"]
+		// The admin API masks password-typed fields (refreshToken) before they
+		// reach this frame, so the box may hold this bullet mask rather than the
+		// real token. A manual renew must send the channel id and let the gateway
+		// use the stored token instead of posting the mask to AAD.
+		const SECRET_MASK = "••••••••"
+		// Populated from the channel-context message; lets the renew action name
+		// the channel whose stored refresh token should be used.
+		let channelId = ""
+		const DEFAULTS = {
+			baseUrl: "https://substrate.office.com",
+			models: "claude-sonnet-reasoning,gpt-5.6-reasoning,gpt-5.5-reasoning",
+		}
+		const statusEl = document.getElementById("status")
+		const authStatusEl = document.getElementById("authStatus")
+		// The dashboard embeds this page in a sandboxed (opaque-origin) frame,
+		// so "*" is the only usable postMessage target. Nothing secret is ever
+		// sent upward — only values the operator typed or pasted here.
+		const send = (message) => parent.postMessage(message, "*")
+
+		let applying = false
+		let prefilled = false
+
+		function publish() {
+			if (applying) return
+			const pluginExtra = {}
+			for (const key of EXTRA_KEYS) pluginExtra[key] = document.getElementById(key).value
+			send({
+				type: "hm:channel-patch",
+				patch: { baseUrl: document.getElementById("baseUrl").value, pluginExtra },
+			})
+		}
+
+		function reportHeight() {
+			send({
+				type: "hm:channel-resize",
+				height: document.documentElement.scrollHeight,
+			})
+		}
+
+		function setAuthStatus(text, cls) {
+			authStatusEl.textContent = text
+			authStatusEl.className = cls ? `status ${cls}` : "status"
+			reportHeight()
+		}
+
+		// ── Auth bridge: the parent relays requests to the gateway's
+		// chathub.auth capability, since this sandboxed frame has no token. ──
+		let authRequestId = 0
+		const pendingAuth = new Map()
+
+		function requestAuth(payload) {
+			return new Promise((resolve, reject) => {
+				const requestId = ++authRequestId
+				pendingAuth.set(requestId, { resolve, reject })
+				send({
+					type: "hm:channel-auth-request",
+					requestId,
+					capabilityId: "chathub.auth",
+					payload,
+				})
+				setTimeout(() => {
+					if (!pendingAuth.has(requestId)) return
+					pendingAuth.delete(requestId)
+					reject(new Error("网关没有响应，请确认 Heimdall 服务正在运行后重试"))
+				}, 20000)
+			})
+		}
+
+		const loggedInView = document.getElementById("authLoggedIn")
+		const loginView = document.getElementById("authLogin")
+		const loginBtn = document.getElementById("loginBtn")
+		const exchangeBtn = document.getElementById("exchangeBtn")
+		const renewBtn = document.getElementById("renewBtn")
+		const reauthBtn = document.getElementById("reauthBtn")
+		const logoutBtn = document.getElementById("logoutBtn")
+		const expiryPill = document.getElementById("expiryPill")
+		const expiryStatus = document.getElementById("expiryStatus")
+
+		const fieldValue = (key) => document.getElementById(key).value.trim()
+		const loggedIn = () => fieldValue("accessToken").length > 0
+
+		// Operators can flip to the login flow from an authenticated channel via
+		// 重新授权; it only flips back once that flow succeeds (or on logout).
+		let loginFlowVisible = false
+
+		function renderAuthState() {
+			const authed = loggedIn()
+			loginView.hidden = authed && !loginFlowVisible
+			loggedInView.hidden = !authed
+			if (!authed) {
+				reportHeight()
+				return
+			}
+			const email = fieldValue("accountEmail")
+			const oid = fieldValue("oid")
+			const name = email || oid || "已配置的 Microsoft 账号"
+			document.getElementById("accountName").textContent = name
+			document.getElementById("accountSub").textContent = email && oid
+				? `OID ${oid.slice(0, 8)}…`
+				: "Microsoft 账号"
+			document.getElementById("avatar").textContent = (name[0] ?? "?").toUpperCase()
+			const hasRefresh = fieldValue("refreshToken").length > 0
+			renewBtn.hidden = !hasRefresh
+			const expiryMs = Date.parse(fieldValue("expiresAt"))
+			if (Number.isFinite(expiryMs) && expiryMs > 0) {
+				const expired = expiryMs <= Date.now()
+				expiryPill.textContent = expired ? "已过期" : "令牌有效"
+				expiryPill.className = expired ? "pill warn" : "pill ok"
+				expiryStatus.textContent = expired
+					? `令牌已于 ${new Date(expiryMs).toLocaleString()} 过期：` +
+						(hasRefresh
+							? "下次请求时网关会自动续期，也可立即手动续期。"
+							: "没有已保存的刷新令牌，请重新授权。")
+					: `有效期至 ${new Date(expiryMs).toLocaleString()}，过期前会自动续期。`
+				expiryStatus.className = expired ? "status warn" : "status"
+			} else {
+				expiryPill.textContent = "已配置"
+				expiryPill.className = "pill ok"
+				expiryStatus.textContent = hasRefresh
+					? "已配置凭据；令牌过期后网关会自动续期。"
+					: "已配置凭据。"
+				expiryStatus.className = "status"
+			}
+			reportHeight()
+		}
+
+		let loginSession = null
+
+		async function refreshAuthSession() {
+			try {
+				const result = await requestAuth({ action: "start" })
+				if (result.ok) loginSession = { authUrl: result.authUrl, state: result.state }
+				return result.ok ? result : { ok: false, error: "获取登录地址失败" }
+			} catch (error) {
+				return { ok: false, error: error.message }
+			}
+		}
+
+		loginBtn.addEventListener("click", async () => {
+			if (loginSession) {
+				const opened = window.open(loginSession.authUrl, "_blank", "noopener,noreferrer")
+				setAuthStatus(
+					opened
+						? "已打开微软登录窗口，完成登录后回到第 3 步。"
+						: "浏览器拦截了弹出窗口，请允许弹出窗口后重试。",
+					opened ? "" : "err",
+				)
+				// Pre-fetch a fresh session so the next attempt starts clean.
+				refreshAuthSession()
+				return
+			}
+			loginBtn.disabled = true
+			setAuthStatus("正在获取登录地址…")
+			const result = await refreshAuthSession()
+			loginBtn.disabled = false
+			if (result.ok) {
+				setAuthStatus("登录地址已就绪，请再次点击「登录 Microsoft 账号」。")
+			} else {
+				setAuthStatus(result.error, "err")
+			}
+			reportHeight()
+		})
+
+		function applyAuthResult(result) {
+			document.getElementById("oid").value = result.oid ?? ""
+			document.getElementById("tid").value = result.tid ?? ""
+			document.getElementById("accessToken").value = result.accessToken ?? ""
+			document.getElementById("refreshToken").value = result.refreshToken ?? ""
+			document.getElementById("accountEmail").value = result.email ?? ""
+			document.getElementById("expiresAt").value = result.expiresAt ?? ""
+			loginFlowVisible = false
+			publish()
+			renderAuthState()
+		}
+
+		exchangeBtn.addEventListener("click", async () => {
+			const callback = document.getElementById("callback").value.trim()
+			if (!callback) {
+				setAuthStatus("请先粘贴登录完成后浏览器地址栏里的回调网址。", "err")
+				return
+			}
+			exchangeBtn.disabled = true
+			setAuthStatus("正在换取令牌…")
+			try {
+				const result = await requestAuth({
+					action: "exchange",
+					state: loginSession?.state ?? "",
+					callback,
+				})
+				if (!result.ok) {
+					setAuthStatus(result.error, "err")
+					refreshAuthSession()
+					return
+				}
+				applyAuthResult(result)
+				document.getElementById("callback").value = ""
+				setAuthStatus(`已登录 ${result.email || result.oid}，凭据已写入下方表单。`, "ok")
+				refreshAuthSession()
+			} catch (error) {
+				setAuthStatus(error.message, "err")
+			} finally {
+				exchangeBtn.disabled = false
+				reportHeight()
+			}
+		})
+
+		renewBtn.addEventListener("click", async () => {
+			const refreshToken = fieldValue("refreshToken")
+			// The field may hold the bullet mask rather than the real token; in
+			// that case the gateway resolves the stored token by channel id. Only a
+			// genuinely empty field (no stored token at all) blocks the renew.
+			if (!refreshToken && !channelId) {
+				setAuthStatus("没有已保存的刷新令牌，请使用一键登录。", "err")
+				return
+			}
+			renewBtn.disabled = true
+			setAuthStatus("正在续期令牌…")
+			try {
+				// Never send the mask as a token; let the backend fall back to the
+				// channel's stored value when the box is masked or empty.
+				const tokenArg = refreshToken && refreshToken !== SECRET_MASK ? refreshToken : ""
+				const result = await requestAuth({ action: "refresh", refreshToken: tokenArg, channelId })
+				if (!result.ok) {
+					setAuthStatus(`${result.error}（也可以重新授权解决）`, "err")
+					return
+				}
+				applyAuthResult(result)
+				setAuthStatus(`已续期 ${result.email || result.oid}。`, "ok")
+			} catch (error) {
+				setAuthStatus(error.message, "err")
+			} finally {
+				renewBtn.disabled = false
+				reportHeight()
+			}
+		})
+
+		reauthBtn.addEventListener("click", async () => {
+			loginFlowVisible = true
+			renderAuthState()
+			if (!loginSession) {
+				setAuthStatus("正在获取登录地址…")
+				const result = await refreshAuthSession()
+				setAuthStatus(
+					result.ok ? "请点击「登录 Microsoft 账号」。" : result.error,
+					result.ok ? "" : "err",
+				)
+			}
+		})
+
+		// The sandboxed frame has no allow-modals, so window.confirm is always
+		// false here — arming the button replaces the confirmation dialog.
+		let logoutArmed = 0
+		logoutBtn.addEventListener("click", () => {
+			if (!loggedIn()) return
+			if (Date.now() - logoutArmed > 4000) {
+				logoutArmed = Date.now()
+				logoutBtn.textContent = "确认退出？"
+				setTimeout(() => {
+					if (Date.now() - logoutArmed >= 4000) {
+						logoutBtn.textContent = "退出登录"
+						logoutArmed = 0
+					}
+				}, 4200)
+				return
+			}
+			logoutArmed = 0
+			logoutBtn.textContent = "退出登录"
+			for (const key of CREDENTIAL_KEYS) document.getElementById(key).value = ""
+			document.getElementById("callback").value = ""
+			loginFlowVisible = false
+			publish()
+			renderAuthState()
+			setAuthStatus("已退出：凭据已从渠道表单清除，保存渠道后生效。")
+		})
+
+		function prefillDefaults() {
+			if (prefilled) return
+			prefilled = true
+			let touched = false
+			for (const [key, value] of Object.entries(DEFAULTS)) {
+				const input = document.getElementById(key)
+				if (!input.value.trim()) {
+					input.value = value
+					touched = true
+				}
+			}
+			if (touched) publish()
+		}
+
+		for (const input of document.querySelectorAll("input, textarea")) {
+			if (input.type === "hidden") continue
+			input.addEventListener("input", publish)
+			input.addEventListener("change", publish)
+		}
+
+		window.addEventListener("message", (event) => {
+			const data = event.data
+			if (!data || typeof data !== "object") return
+			if (data.type === "hm:channel-auth-response") {
+				const pending = pendingAuth.get(data.requestId)
+				if (!pending) return
+				pendingAuth.delete(data.requestId)
+				if (data.ok) pending.resolve(data.result)
+				else pending.reject(new Error(data.error || "登录请求失败"))
+				return
+			}
+			if (data.type !== "hm:channel-context") return
+			// Follow the dashboard's theme so the embedded page blends in.
+			if (data.theme === "light" || data.theme === "dark") {
+				document.documentElement.dataset.theme = data.theme
+			}
+			// Echoing our own patch back would fight the operator's cursor.
+			applying = true
+			try {
+				document.getElementById("baseUrl").value = data.baseUrl ?? ""
+				channelId = data.channel?.id ?? ""
+				const extra = data.pluginExtra ?? {}
+				for (const key of EXTRA_KEYS) {
+					document.getElementById(key).value = extra[key] ?? ""
+				}
+				statusEl.textContent = data.enabled
+					? "已连接渠道表单，修改会即时写回。"
+					: "此协议当前未启用：在上方打开开关后本页的配置才会生效。"
+			} finally {
+				applying = false
+			}
+			prefillDefaults()
+			renderAuthState()
+			// Context messages arrive after every keystroke echo; only warm up
+			// the login session once so typing cannot churn gateway sessions.
+			if (!loginSession) refreshAuthSession()
+			reportHeight()
+		})
+
+		send({ type: "hm:channel-ready" })
+		reportHeight()
+		globalThis.addEventListener?.("resize", reportHeight)
+		</script>
+	</body>
+</html>

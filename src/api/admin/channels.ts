@@ -1,5 +1,5 @@
 import { type Context, Hono } from "hono"
-import type { Channel, ChannelCompat } from "../../types/channel.ts"
+import type { Channel, ChannelBindings, ChannelCompat } from "../../types/channel.ts"
 import { newId } from "../../util/id.ts"
 import {
 	deleteChannelIfCurrent,
@@ -33,6 +33,7 @@ import {
 import { log } from "../../util/log.ts"
 import { invalidateModelCatalog } from "../../core/models/discovery.ts"
 import { getPlugin } from "../../plugins/registry.ts"
+import { isPluginRole } from "../../plugins/api/roles.ts"
 import { validateExtra } from "../../plugins/base.ts"
 import {
 	channelRequiresApiKey,
@@ -40,6 +41,7 @@ import {
 	transportConfigError,
 } from "../../core/upstream-transport.ts"
 import { MAX_MODEL_ID_CHARS, MAX_MODELS_PER_CHANNEL } from "../../config/constants.ts"
+import { ChannelProxyConfigurationError, getChannelProxy } from "../../core/outbound-proxy.ts"
 
 /**
  * Channel CRUD. Writes go through `saveChannelWithProbe`, so every create/update
@@ -74,6 +76,8 @@ const MAX_BASE_URL_CHARS = 2_048
 const MAX_PLUGIN_EXTRA_KEYS = 64
 const MAX_PLUGIN_EXTRA_KEY_CHARS = 128
 const MAX_PLUGIN_EXTRA_VALUE_CHARS = 4_096
+const MAX_BINDINGS_PER_ROLE = 32
+const MAX_BINDING_CONFIG_BYTES = 8 * 1024
 /** KV versionstamps are 20 bytes hex-encoded; this only rejects absurd input. */
 const MAX_VERSION_CHARS = 128
 
@@ -117,6 +121,7 @@ interface ChannelInput {
 	enabled?: boolean
 	priority?: number
 	apiKey?: string
+	proxyId?: string
 	compat?: ChannelCompat
 	modelMap?: Record<string, string>
 	cooldownMs?: number | null
@@ -124,10 +129,88 @@ interface ChannelInput {
 	pluginId?: string
 	pluginExtra?: Record<string, unknown>
 	checkinEnabled?: boolean
+	bindings?: ChannelBindings
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value)
+}
+
+const BINDING_ROLES = ["source", "middleware", "discovery", "health", "account"] as const
+type BindingCollection = typeof BINDING_ROLES[number]
+
+function bindingItemError(
+	value: unknown,
+	path: string,
+	expectedRole: BindingCollection,
+): string | null {
+	if (!isRecord(value)) return `${path} must be an object`
+	const allowed = new Set(["id", "pluginId", "config", "enabled", "order", "role", "version"])
+	const unknown = Object.keys(value).find((key) => !allowed.has(key))
+	if (unknown) return `${path}.${unknown} is not supported`
+	if (typeof value.pluginId !== "string" || !value.pluginId.trim()) {
+		return `${path}.pluginId must be a non-empty string`
+	}
+	if (value.pluginId.length > MAX_PLUGIN_ID_CHARS) {
+		return `${path}.pluginId must be at most ${MAX_PLUGIN_ID_CHARS} characters`
+	}
+	if (!isRecord(value.config)) return `${path}.config must be an object`
+	if (jsonByteLength(value.config) > MAX_BINDING_CONFIG_BYTES) {
+		return `${path}.config is too large (limit ${MAX_BINDING_CONFIG_BYTES} bytes)`
+	}
+	if (value.id !== undefined && (typeof value.id !== "string" || value.id.length > 128)) {
+		return `${path}.id must be a string of at most 128 characters`
+	}
+	if (
+		value.version !== undefined &&
+		(typeof value.version !== "string" || value.version.length > 128)
+	) {
+		return `${path}.version must be a string of at most 128 characters`
+	}
+	if (value.enabled !== undefined && typeof value.enabled !== "boolean") {
+		return `${path}.enabled must be a boolean`
+	}
+	if (
+		value.order !== undefined &&
+		(typeof value.order !== "number" || !Number.isSafeInteger(value.order) ||
+			Math.abs(value.order) > 1_000_000)
+	) return `${path}.order must be an integer between -1000000 and 1000000`
+	if (value.role !== undefined && (typeof value.role !== "string" || !isPluginRole(value.role))) {
+		return `${path}.role is invalid`
+	}
+	if (value.role !== undefined && value.role !== expectedRole) {
+		return `${path}.role must be ${expectedRole}`
+	}
+	return null
+}
+
+/** Validate the role-separated plugin binding wire shape before probing/storing. */
+function bindingsError(value: unknown): string | null {
+	if (value === undefined) return null
+	if (!isRecord(value)) return "bindings must be an object"
+	for (const key of Object.keys(value)) {
+		if (!(BINDING_ROLES as readonly string[]).includes(key)) {
+			return `bindings.${key} is not supported`
+		}
+	}
+	for (const role of BINDING_ROLES) {
+		const raw = value[role]
+		if (raw === undefined) continue
+		if (role === "source") {
+			const error = bindingItemError(raw, "bindings.source", role)
+			if (error) return error
+			continue
+		}
+		if (!Array.isArray(raw)) return `bindings.${role} must be an array`
+		if (raw.length > MAX_BINDINGS_PER_ROLE) {
+			return `bindings.${role} must contain at most ${MAX_BINDINGS_PER_ROLE} entries`
+		}
+		for (let index = 0; index < raw.length; index++) {
+			const error = bindingItemError(raw[index], `bindings.${role}[${index}]`, role)
+			if (error) return error
+		}
+	}
+	return null
 }
 
 const STRING_FIELD_LIMITS = {
@@ -136,6 +219,7 @@ const STRING_FIELD_LIMITS = {
 	name: MAX_CHANNEL_NAME_CHARS,
 	notes: MAX_CHANNEL_NOTES_CHARS,
 	apiKey: MAX_API_KEY_CHARS,
+	proxyId: MAX_CHANNEL_ID_CHARS,
 	pluginId: MAX_PLUGIN_ID_CHARS,
 } as const
 
@@ -166,7 +250,9 @@ function pluginExtraError(extra: Record<string, unknown>): string | null {
 
 function channelInputError(value: unknown): string | null {
 	if (!isRecord(value)) return "body must be a JSON object"
-	for (const key of ["id", "version", "name", "notes", "apiKey", "pluginId"] as const) {
+	for (
+		const key of ["id", "version", "name", "notes", "apiKey", "proxyId", "pluginId"] as const
+	) {
 		if (value[key] === undefined) continue
 		if (typeof value[key] !== "string") return `${key} must be a string`
 		const limit = STRING_FIELD_LIMITS[key]
@@ -210,6 +296,8 @@ function channelInputError(value: unknown): string | null {
 		const extraError = pluginExtraError(value.pluginExtra)
 		if (extraError) return extraError
 	}
+	const bindingsErrorMessage = bindingsError(value.bindings)
+	if (bindingsErrorMessage) return bindingsErrorMessage
 	if (value.compat !== undefined) {
 		if (!isRecord(value.compat)) return "compat must be an object"
 		for (const protocol of ["openai", "anthropic"] as const) {
@@ -241,7 +329,8 @@ function channelInputError(value: unknown): string | null {
 				}
 				if (
 					config.models.some((model) =>
-						typeof model !== "string" || !model.trim() || model.length > MAX_MODEL_ID_CHARS
+						typeof model !== "string" || !model.trim() ||
+						model.length > MAX_MODEL_ID_CHARS
 					)
 				) {
 					return `compat.${protocol}.models ids must be non-empty strings of at most ${MAX_MODEL_ID_CHARS} characters`
@@ -286,7 +375,10 @@ function baseUrlError(compat: ChannelCompat | undefined): string | null {
 		if (!raw) continue
 		try {
 			const url = new URL(raw)
-			if ((url.protocol !== "http:" && url.protocol !== "https:") || url.username || url.password) {
+			if (
+				(url.protocol !== "http:" && url.protocol !== "https:") || url.username ||
+				url.password
+			) {
 				return `${protocol} baseUrl must be an http(s) URL without embedded credentials`
 			}
 			if (url.search || url.hash) {
@@ -444,7 +536,9 @@ function pluginCredentialError(
 	if (!pluginCredentialTargetsChanged(existing, next)) return null
 	const plugin = getPlugin(next.pluginId)
 	const secretKeys = new Set(
-		(plugin?.fields ?? []).filter((field) => field.type === "password").map((field) => field.key),
+		(plugin?.fields ?? []).filter((field) => field.type === "password").map((field) =>
+			field.key
+		),
 	)
 	for (const key of Object.keys(existing.pluginExtra ?? {})) {
 		if (isPluginSecretKey(key)) secretKeys.add(key)
@@ -462,6 +556,7 @@ function pluginCredentialError(
 
 function probeInputsChanged(existing: Channel, next: Channel): boolean {
 	return existing.apiKey !== next.apiKey ||
+		existing.proxyId !== next.proxyId ||
 		JSON.stringify(existing.compat) !== JSON.stringify(next.compat) ||
 		JSON.stringify(existing.modelMap) !== JSON.stringify(next.modelMap) ||
 		existing.pluginId !== next.pluginId ||
@@ -555,7 +650,9 @@ function buildChannel(input: ChannelInput, existing: Channel | null): Channel {
 	const now = new Date().toISOString()
 	const { pluginId, samePlugin } = resolvePluginTarget(input, existing)
 	const storedExtra = samePlugin ? existing?.pluginExtra : undefined
-	const shownExtra = storedExtra ? redactPluginExtra(storedExtra, getPlugin(pluginId)?.fields) : {}
+	const shownExtra = storedExtra
+		? redactPluginExtra(storedExtra, getPlugin(pluginId)?.fields)
+		: {}
 	const pluginExtra = !pluginId
 		? undefined
 		: input.pluginExtra === undefined
@@ -575,7 +672,12 @@ function buildChannel(input: ChannelInput, existing: Channel | null): Channel {
 		enabled: input.enabled ?? existing?.enabled ?? true,
 		priority: input.priority ?? existing?.priority ?? 0,
 		// Keep the stored key when the client omits it (it only ever sees a mask).
-		apiKey: input.apiKey && input.apiKey !== SECRET_MASK ? input.apiKey : existing?.apiKey ?? "",
+		apiKey: input.apiKey && input.apiKey !== SECRET_MASK
+			? input.apiKey
+			: existing?.apiKey ?? "",
+		proxyId: input.proxyId === undefined
+			? existing?.proxyId
+			: input.proxyId.trim() || undefined,
 		compat: input.compat ?? existing?.compat ?? {},
 		modelMap: input.modelMap ?? existing?.modelMap,
 		cooldownMs: input.cooldownMs === undefined
@@ -586,8 +688,19 @@ function buildChannel(input: ChannelInput, existing: Channel | null): Channel {
 		// Same redaction concern as apiKey: omitted plugin config keeps the stored one.
 		pluginExtra,
 		checkinEnabled: input.checkinEnabled ?? existing?.checkinEnabled,
+		bindings: input.bindings ?? existing?.bindings,
 		createdAt: existing?.createdAt ?? now,
 		updatedAt: now,
+	}
+}
+
+async function proxyBindingError(channel: Channel): Promise<string | null> {
+	try {
+		await getChannelProxy(channel)
+		return null
+	} catch (err) {
+		if (err instanceof ChannelProxyConfigurationError) return err.message
+		throw err
 	}
 }
 
@@ -707,6 +820,10 @@ export function createChannelsApp(): Hono {
 		}
 
 		const channel = buildChannel(input, existing)
+		const bindingError = bindingsError(channel.bindings)
+		if (bindingError) {
+			return c.json({ error: { message: bindingError, type: "invalid_request_error" } }, 400)
+		}
 		if (existing) {
 			const credentialError = pluginCredentialError(existing, input, channel)
 			if (credentialError) {
@@ -717,7 +834,14 @@ export function createChannelsApp(): Hono {
 		}
 		const transportError = channelTransportConfigError(channel)
 		if (transportError) {
-			return c.json({ error: { message: transportError, type: "invalid_request_error" } }, 400)
+			return c.json(
+				{ error: { message: transportError, type: "invalid_request_error" } },
+				400,
+			)
+		}
+		const proxyError = await proxyBindingError(channel)
+		if (proxyError) {
+			return c.json({ error: { message: proxyError, type: "invalid_request_error" } }, 400)
 		}
 		if (!channel.apiKey && channelRequiresApiKey(channel)) {
 			return c.json(
@@ -749,7 +873,9 @@ export function createChannelsApp(): Hono {
 		}
 		const entry = await getChannelEntry(id)
 		const channel = entry.value
-		if (!channel) return c.json({ error: { message: "channel not found", type: "not_found" } }, 404)
+		if (!channel) {
+			return c.json({ error: { message: "channel not found", type: "not_found" } }, 404)
+		}
 		const [health, capabilities, checkin, balance] = await Promise.all([
 			getHealth(id),
 			getCapabilities(id),
@@ -789,17 +915,28 @@ export function createChannelsApp(): Hono {
 			return c.json({ error: { message: maskedError, type: "invalid_request_error" } }, 400)
 		}
 		const channel = buildChannel(input, null)
+		const bindingError = bindingsError(channel.bindings)
+		if (bindingError) {
+			return c.json({ error: { message: bindingError, type: "invalid_request_error" } }, 400)
+		}
 		const recordError = channelRecordError(channel)
 		if (recordError) {
 			return c.json({ error: { message: recordError, type: "invalid_request_error" } }, 400)
 		}
 		const transportError = channelTransportConfigError(channel)
 		if (transportError) {
-			return c.json({ error: { message: transportError, type: "invalid_request_error" } }, 400)
+			return c.json(
+				{ error: { message: transportError, type: "invalid_request_error" } },
+				400,
+			)
 		}
 		const pluginError = pluginConfigError(channel)
 		if (pluginError) {
 			return c.json({ error: { message: pluginError, type: "invalid_request_error" } }, 400)
+		}
+		const proxyError = await proxyBindingError(channel)
+		if (proxyError) {
+			return c.json({ error: { message: proxyError, type: "invalid_request_error" } }, 400)
 		}
 		if (!channel.apiKey && channelRequiresApiKey(channel)) {
 			return c.json(
@@ -867,6 +1004,10 @@ export function createChannelsApp(): Hono {
 			}, 400)
 		}
 		const channel = buildChannel(input, existing)
+		const bindingError = bindingsError(channel.bindings)
+		if (bindingError) {
+			return c.json({ error: { message: bindingError, type: "invalid_request_error" } }, 400)
+		}
 		const enablesUnlimitedRetry = existing.cooldownMs !== 0 && channel.cooldownMs === 0
 		const recordError = channelRecordError(channel)
 		if (recordError) {
@@ -884,13 +1025,23 @@ export function createChannelsApp(): Hono {
 		}
 		const transportError = channelTransportConfigError(channel)
 		if (transportError) {
-			return c.json({ error: { message: transportError, type: "invalid_request_error" } }, 400)
+			return c.json(
+				{ error: { message: transportError, type: "invalid_request_error" } },
+				400,
+			)
 		}
 		if (pluginInputChanged(input)) {
 			const pluginError = pluginConfigError(channel)
 			if (pluginError) {
-				return c.json({ error: { message: pluginError, type: "invalid_request_error" } }, 400)
+				return c.json(
+					{ error: { message: pluginError, type: "invalid_request_error" } },
+					400,
+				)
 			}
+		}
+		const proxyError = await proxyBindingError(channel)
+		if (proxyError) {
+			return c.json({ error: { message: proxyError, type: "invalid_request_error" } }, 400)
 		}
 		if (!channel.apiKey && channelRequiresApiKey(channel)) {
 			return c.json(
@@ -978,7 +1129,9 @@ export function createChannelsApp(): Hono {
 			return c.json({ error: { message: idError, type: "invalid_request_error" } }, 400)
 		}
 		const channel = await getChannel(id)
-		if (!channel) return c.json({ error: { message: "channel not found", type: "not_found" } }, 404)
+		if (!channel) {
+			return c.json({ error: { message: "channel not found", type: "not_found" } }, 404)
+		}
 
 		const protocols = healthProtocols(channel)
 		await redeemHealth(channel)
@@ -1015,7 +1168,13 @@ export function createChannelsApp(): Hono {
 			return c.json({ error: { message: idError, type: "invalid_request_error" } }, 400)
 		}
 		const channel = await getChannel(id)
-		if (!channel) return c.json({ error: { message: "channel not found", type: "not_found" } }, 404)
+		if (!channel) {
+			return c.json({ error: { message: "channel not found", type: "not_found" } }, 404)
+		}
+		const proxyError = await proxyBindingError(channel)
+		if (proxyError) {
+			return c.json({ error: { message: proxyError, type: "invalid_request_error" } }, 400)
+		}
 		await probeOne(channel, probeChannel, { signal: c.req.raw.signal })
 		const [current, health, capabilities, checkin, balance] = await Promise.all([
 			getChannelEntry(id),

@@ -21,7 +21,10 @@ Deno.test("harness: gateway + fake upstream exchange real bytes", async () => {
 		const res = await fetch(`${gw.url}/v1/chat/completions`, {
 			method: "POST",
 			headers: clientHeaders(key),
-			body: JSON.stringify({ model: "e2e-model", messages: [{ role: "user", content: "hi" }] }),
+			body: JSON.stringify({
+				model: "e2e-model",
+				messages: [{ role: "user", content: "hi" }],
+			}),
 		})
 		const body = await res.json()
 		assertEquals(res.status, 200)

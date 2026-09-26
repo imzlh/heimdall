@@ -503,7 +503,8 @@ export function createSettingsApp(): Hono {
 
 		// Never let a masked/empty proxy key overwrite the real one.
 		if (
-			patch.proxyApiKey === undefined || patch.proxyApiKey === KEY_MASK || patch.proxyApiKey === ""
+			patch.proxyApiKey === undefined || patch.proxyApiKey === KEY_MASK ||
+			patch.proxyApiKey === ""
 		) {
 			delete patch.proxyApiKey
 		}
@@ -526,7 +527,8 @@ export function createSettingsApp(): Hono {
 		if (bytes > MAX_SETTINGS_RECORD_BYTES) {
 			return c.json({
 				error: {
-					message: `settings are too large (${bytes} bytes; limit ${MAX_SETTINGS_RECORD_BYTES})`,
+					message:
+						`settings are too large (${bytes} bytes; limit ${MAX_SETTINGS_RECORD_BYTES})`,
 					type: "invalid_request_error",
 				},
 			}, 400)

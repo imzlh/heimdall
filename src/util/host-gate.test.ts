@@ -10,7 +10,11 @@ import {
 /** Assert every host in the list lands on the same class, reporting the culprit. */
 function assertClass(hosts: string[], expected: HostClass): void {
 	for (const host of hosts) {
-		assertEquals(classifyHostname(host), expected, `${JSON.stringify(host)} should be ${expected}`)
+		assertEquals(
+			classifyHostname(host),
+			expected,
+			`${JSON.stringify(host)} should be ${expected}`,
+		)
 	}
 }
 
@@ -398,7 +402,14 @@ Deno.test("brackets come off only as a matched pair", () => {
 })
 
 Deno.test("classifyHostname never throws and always returns a class", () => {
-	const classes: HostClass[] = ["public", "loopback", "private", "linkLocal", "special", "invalid"]
+	const classes: HostClass[] = [
+		"public",
+		"loopback",
+		"private",
+		"linkLocal",
+		"special",
+		"invalid",
+	]
 	const inputs: unknown[] = [
 		"",
 		" ",
@@ -476,8 +487,15 @@ Deno.test("isPubliclyRoutableHostname is true only for the public class", () => 
 		"a".repeat(300),
 	]
 	for (const host of nonPublic) {
-		assertNotEquals(classifyHostname(host), "public", `${JSON.stringify(host)} must not be public`)
-		assertFalse(isPubliclyRoutableHostname(host), `${JSON.stringify(host)} must not be routable`)
+		assertNotEquals(
+			classifyHostname(host),
+			"public",
+			`${JSON.stringify(host)} must not be public`,
+		)
+		assertFalse(
+			isPubliclyRoutableHostname(host),
+			`${JSON.stringify(host)} must not be routable`,
+		)
 	}
 	for (const host of ["example.com", "1.1.1.1", "2606:4700:4700::1111", "sub.example.co.uk"]) {
 		assertEquals(isPubliclyRoutableHostname(host), true, host)

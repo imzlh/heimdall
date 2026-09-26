@@ -78,7 +78,8 @@ export async function chatRequestToResponses(
 		}
 		const content = await responseContent(message.content, upload)
 		if (
-			(typeof content === "string" && content) || (Array.isArray(content) && content.length > 0)
+			(typeof content === "string" && content) ||
+			(Array.isArray(content) && content.length > 0)
 		) {
 			input.push({ type: "message", role: message.role, content })
 		}
@@ -124,7 +125,9 @@ function responseText(output: unknown): string {
 		if (record.type !== "message" || !Array.isArray(record.content)) continue
 		for (const part of record.content) {
 			const value = part as Record<string, unknown>
-			if (value.type === "output_text" && typeof value.text === "string") chunks.push(value.text)
+			if (value.type === "output_text" && typeof value.text === "string") {
+				chunks.push(value.text)
+			}
 		}
 	}
 	return chunks.join("")
@@ -207,7 +210,9 @@ export class ResponsesToChatStream implements StreamConverter {
 			const response = data.response as Record<string, unknown> | undefined
 			this.id = typeof response?.id === "string" ? response.id : ""
 			this.model = typeof response?.model === "string" ? response.model : ""
-			this.created = typeof response?.created_at === "number" ? response.created_at : this.created
+			this.created = typeof response?.created_at === "number"
+				? response.created_at
+				: this.created
 			return [this.chunk({ role: "assistant", content: "" })]
 		}
 		if (type === "response.output_text.delta" && typeof data.delta === "string") {
@@ -249,7 +254,9 @@ export class ResponsesToChatStream implements StreamConverter {
 			if (!entry) return []
 			entry.emitted += data.delta
 			return [
-				this.chunk({ tool_calls: [{ index: entry.index, function: { arguments: data.delta } }] }),
+				this.chunk({
+					tool_calls: [{ index: entry.index, function: { arguments: data.delta } }],
+				}),
 			]
 		}
 		if (type === "response.completed" || type === "response.incomplete") {
@@ -261,7 +268,11 @@ export class ResponsesToChatStream implements StreamConverter {
 			return [
 				this.chunk(
 					{},
-					this.calls.size ? "tool_calls" : type === "response.incomplete" ? "length" : "stop",
+					this.calls.size
+						? "tool_calls"
+						: type === "response.incomplete"
+						? "length"
+						: "stop",
 				),
 				encodeSseData({
 					id: this.id,

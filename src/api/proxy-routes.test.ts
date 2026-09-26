@@ -8,12 +8,21 @@ import { setCapabilities } from "../store/capabilities.ts"
 import { drainHealthSinkForTesting } from "../proxy/forward.ts"
 import { drainStatsSinkForTesting } from "../proxy/stats-hooks.ts"
 import { getDailyStats } from "../store/stats.ts"
+import {
+	registerBusinessCapability,
+	unregisterBusinessCapability,
+} from "../plugins/business/index.ts"
 
 async function freshProxyApp(
 	proxyApiKey = "sk-test",
 	chatMessageHandler?: (body: unknown, options?: { signal?: AbortSignal }) => Promise<Response>,
 	maxRequestBytes?: number,
 ) {
+	// Previous tests may have scheduled fire-and-forget observability writes.
+	// Drain them before replacing the process-global test KV so those writes do
+	// not target a store that a prior test has already closed.
+	await drainStatsSinkForTesting()
+	await drainHealthSinkForTesting()
 	const kv = await Deno.openKv(":memory:")
 	setKvForTesting(kv)
 	await updateSettings({ proxyApiKey })
@@ -22,6 +31,149 @@ async function freshProxyApp(
 		kv,
 	}
 }
+
+Deno.test({
+	name: "POST /v1/embeddings dispatches through the Phase 8 embedding capability",
+	permissions: { env: true, read: true, write: true },
+	fn: async () => {
+		const { app, kv } = await freshProxyApp()
+		let invoked = false
+		registerBusinessCapability({
+			id: "operation.embedding",
+			role: "operation",
+			invoke: (input: { inbound: { endpoint: string; model?: string } }) => {
+				invoked = true
+				assertEquals(input.inbound.endpoint, "openai.embeddings")
+				assertEquals(input.inbound.model, "embedding-model")
+				return Promise.resolve(Response.json({ object: "list", data: [] }))
+			},
+		})
+		try {
+			const response = await app.request("/v1/embeddings", {
+				method: "POST",
+				headers: {
+					"content-type": "application/json",
+					"x-api-key": "sk-test",
+				},
+				body: JSON.stringify({ model: "embedding-model", input: "hello" }),
+			})
+			assertEquals(response.status, 200)
+			assertEquals(invoked, true)
+			assertEquals(await response.json(), { object: "list", data: [] })
+		} finally {
+			unregisterBusinessCapability("operation.embedding")
+			resetRateLimits()
+			kv.close()
+		}
+	},
+})
+
+Deno.test({
+	name: "/v1 authentication uses the registered business capability active path",
+	permissions: { env: true, read: true, write: true },
+	fn: async () => {
+		const { app, kv } = await freshProxyApp(
+			"sk-expected",
+			() => Promise.resolve(Response.json({ ok: true })),
+		)
+		let receivedInput: { presented: string | null; expected: string } | undefined
+		let receivedSignal: AbortSignal | undefined
+		let receivedDeadline: number | undefined
+
+		registerBusinessCapability({
+			id: "authentication.proxy",
+			role: "authentication",
+			invoke: (input: { presented: string | null; expected: string }, context) => {
+				receivedInput = input
+				receivedSignal = context.signal
+				receivedDeadline = context.deadline
+				return Promise.resolve(true)
+			},
+		})
+
+		try {
+			const response = await app.request("/v1/chat/message", {
+				method: "POST",
+				headers: {
+					"content-type": "application/json",
+					"x-api-key": "plugin-accepted",
+				},
+				body: JSON.stringify({ model: "m", messages: [] }),
+			})
+
+			assertEquals(response.status, 200)
+			assertEquals(receivedInput, {
+				presented: "plugin-accepted",
+				expected: "sk-expected",
+			})
+			assertEquals(receivedSignal instanceof AbortSignal, true)
+			assertEquals(typeof receivedDeadline, "number")
+			assertEquals((receivedDeadline ?? 0) > Date.now(), true)
+		} finally {
+			unregisterBusinessCapability("authentication.proxy")
+			resetRateLimits()
+			kv.close()
+		}
+	},
+})
+
+Deno.test({
+	name: "/v1 rate limiting uses the registered business capability active path",
+	permissions: { env: true, read: true, write: true },
+	fn: async () => {
+		let handlerCalled = false
+		const { app, kv } = await freshProxyApp("sk-test", () => {
+			handlerCalled = true
+			return Promise.resolve(Response.json({ ok: true }))
+		})
+		let receivedInput: {
+			key: string
+			limit: number
+			category: "authentication" | "request"
+		} | undefined
+		let receivedSignal: AbortSignal | undefined
+		let receivedDeadline: number | undefined
+
+		registerBusinessCapability({
+			id: "rate-limit.proxy",
+			role: "rate-limit",
+			invoke: (input: {
+				key: string
+				limit: number
+				category: "authentication" | "request"
+			}, context) => {
+				receivedInput = input
+				receivedSignal = context.signal
+				receivedDeadline = context.deadline
+				return Promise.resolve(false)
+			},
+		})
+
+		try {
+			const response = await app.request("/v1/chat/message", {
+				method: "POST",
+				headers: {
+					"content-type": "application/json",
+					"x-api-key": "sk-test",
+				},
+				body: JSON.stringify({ model: "m", messages: [] }),
+			})
+
+			assertEquals(response.status, 429)
+			assertEquals(handlerCalled, false)
+			assertEquals(receivedInput?.category, "request")
+			assertEquals(receivedInput?.limit, 0)
+			assertEquals(typeof receivedInput?.key, "string")
+			assertEquals(receivedSignal instanceof AbortSignal, true)
+			assertEquals(typeof receivedDeadline, "number")
+			assertEquals((receivedDeadline ?? 0) > Date.now(), true)
+		} finally {
+			unregisterBusinessCapability("rate-limit.proxy")
+			resetRateLimits()
+			kv.close()
+		}
+	},
+})
 
 Deno.test({
 	name: "POST /v1/images/edits accepts OpenAI multipart without losing the image",
@@ -38,7 +190,10 @@ Deno.test({
 				priority: 1,
 				apiKey: "sk-upstream",
 				compat: {
-					openai: { baseUrl: "https://paid-editor.example/v1", models: ["provider-image"] },
+					openai: {
+						baseUrl: "https://paid-editor.example/v1",
+						models: ["provider-image"],
+					},
 				},
 				modelMap: { "public-image": "provider-image" },
 				createdAt: "",
@@ -92,7 +247,8 @@ Deno.test({
 			for (
 				let i = 0;
 				i < 100 &&
-				(counters.requests - before.requests !== 1 || counters.successes - before.successes !== 1);
+				(counters.requests - before.requests !== 1 ||
+					counters.successes - before.successes !== 1);
 				i++
 			) {
 				await new Promise((resolve) => setTimeout(resolve, 5))
@@ -379,6 +535,56 @@ Deno.test({
 			assertEquals(statuses.filter((s) => s === 429).length, 9)
 		} finally {
 			resetRateLimits()
+			kv.close()
+		}
+	},
+})
+
+Deno.test({
+	name: "/v1: registered authentication plugin controls the active proxy path",
+	permissions: { env: true, read: true, write: true },
+	fn: async () => {
+		const { app, kv } = await freshProxyApp(
+			"sk-core",
+			() => Promise.resolve(Response.json({ ok: true })),
+		)
+		let invocations = 0
+		registerBusinessCapability({
+			id: "authentication.proxy",
+			role: "authentication",
+			invoke: (input) => {
+				invocations++
+				const { presented, expected } = input as {
+					presented?: string
+					expected: string
+				}
+				assertEquals(expected, "sk-core")
+				return Promise.resolve(presented === "sk-plugin")
+			},
+		})
+		try {
+			const accepted = await app.request("/v1/chat/message", {
+				method: "POST",
+				headers: {
+					"content-type": "application/json",
+					"x-api-key": "sk-plugin",
+				},
+				body: JSON.stringify({ model: "m", messages: [] }),
+			})
+			assertEquals(accepted.status, 200)
+
+			const rejected = await app.request("/v1/chat/message", {
+				method: "POST",
+				headers: {
+					"content-type": "application/json",
+					"x-api-key": "sk-core",
+				},
+				body: JSON.stringify({ model: "m", messages: [] }),
+			})
+			assertEquals(rejected.status, 401)
+			assertEquals(invocations, 2)
+		} finally {
+			unregisterBusinessCapability("authentication.proxy")
 			kv.close()
 		}
 	},
@@ -677,6 +883,37 @@ async function freshCatalogApp(models: string[]) {
 }
 
 Deno.test({
+	name: "GET /v1/models uses the registered catalog aggregation capability",
+	permissions: { env: true, read: true, write: true },
+	fn: async () => {
+		const { app, kv } = await freshCatalogApp(["legacy-model"])
+		let invocations = 0
+		registerBusinessCapability({
+			id: "catalog.public",
+			role: "catalog",
+			invoke: (input) => {
+				invocations++
+				assertEquals(input, { endpoint: "openai.models" })
+				return Promise.resolve(["plugin-model"])
+			},
+		})
+		try {
+			const res = await app.request("/v1/models", {
+				headers: { "x-api-key": "sk-catalog" },
+			})
+			assertEquals(res.status, 200)
+			const body = await res.json() as { data: Array<{ id: string }> }
+			assertEquals(body.data.map((entry) => entry.id), ["plugin-model"])
+			assertEquals(invocations, 1)
+		} finally {
+			unregisterBusinessCapability("catalog.public")
+			resetRateLimits()
+			kv.close()
+		}
+	},
+})
+
+Deno.test({
 	name: "GET /v1/models: an OpenAI client receives the OpenAI catalog shape",
 	permissions: { env: true, read: true, write: true },
 	fn: async () => {
@@ -740,7 +977,9 @@ Deno.test({
 	fn: async () => {
 		const { app, kv } = await freshCatalogApp([])
 		try {
-			const openai = await app.request("/v1/models", { headers: { "x-api-key": "sk-catalog" } })
+			const openai = await app.request("/v1/models", {
+				headers: { "x-api-key": "sk-catalog" },
+			})
 			assertEquals(openai.status, 200)
 			assertEquals(await openai.json(), { object: "list", data: [] })
 

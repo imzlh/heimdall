@@ -18,6 +18,22 @@ interface AdminUiAdapters {
 	runIndependentLoads(
 		loads: Array<{ label: string; run: () => Promise<unknown> }>,
 	): Promise<Array<{ label: string; error: unknown }>>
+	createUiExtensionHost(options: Record<string, unknown>): {
+		sync(extensions: Array<Record<string, unknown>>): Promise<void>
+		dispose(): Promise<void>
+	}
+	normalizeProtocolDefinitions(value: unknown): Array<Record<string, unknown>>
+	orderedProtocolTabs(
+		definitions: Array<Record<string, unknown>>,
+	): Array<Record<string, unknown>>
+	issueTabForField(field: string): string
+	decoratePlugins(
+		plugins: unknown,
+		managed: unknown,
+	): Array<Record<string, unknown>>
+	protocolUiFormFields(protocol: unknown, pluginFields: unknown): Array<Record<string, unknown>>
+	sourcePluginFields(protocolTabs: unknown, pluginFields: unknown): Array<Record<string, unknown>>
+	protocolUiFrameStyle(protocol: unknown, frameState: unknown): string
 }
 
 async function loadAdapters(): Promise<AdminUiAdapters> {
@@ -38,6 +54,14 @@ async function loadAdapters(): Promise<AdminUiAdapters> {
 					buildSettingsBody,
 					buildChannelBody,
 					runIndependentLoads,
+					createUiExtensionHost,
+					normalizeProtocolDefinitions,
+					orderedProtocolTabs,
+					issueTabForField,
+					decoratePlugins,
+					protocolUiFormFields,
+					sourcePluginFields,
+					protocolUiFrameStyle,
 				}
 	`)
 	return load() as AdminUiAdapters
@@ -232,6 +256,236 @@ Deno.test("admin UI preserves disabled compat siblings without treating them as 
 	)
 })
 
+Deno.test("admin UI protocol selection independently controls emitted compatibility", async () => {
+	const { adaptChannel, buildChannelBody, channelDataRequiresApiKey } = await loadAdapters()
+	const existing = adaptChannel({
+		name: "dual",
+		enabled: true,
+		priority: 50,
+		compat: {
+			openai: { baseUrl: "https://openai.example/v1", level: "full" },
+			anthropic: { baseUrl: "https://anthropic.example/v1", level: "full" },
+		},
+	})
+	assertEquals(existing.protocols, { openai: true, anthropic: true })
+
+	const anthropicOnly = {
+		...existing,
+		protocols: { openai: false, anthropic: true },
+		apiKey: "secret",
+	}
+	const body = buildChannelBody(anthropicOnly, [])
+	assertEquals(body.compat, {
+		anthropic: {
+			baseUrl: "https://anthropic.example/v1",
+			level: "full",
+			models: undefined,
+			transport: undefined,
+		},
+	})
+	assertEquals(channelDataRequiresApiKey(anthropicOnly), true)
+})
+
+Deno.test("admin UI leaves the compatibility level to the save-time probe", async () => {
+	const { buildChannelBody } = await loadAdapters()
+	// The protocol switches decide whether a protocol is served at all; the
+	// full/partial split is probed, so a new channel must not assert one. The
+	// old form guessed it from a "兼容模式" select that duplicated the switches.
+	const fresh = buildChannelBody({
+		name: "fresh",
+		protocols: { openai: true, anthropic: false },
+		baseUrl: "https://openai.example/v1",
+		apiKey: "sk-test",
+		priority: 50,
+	}, []) as { compat: Record<string, Record<string, unknown>> }
+	assertEquals(Object.keys(fresh.compat), ["openai"])
+	assertEquals("level" in fresh.compat.openai, false)
+	assertEquals(fresh.compat.openai.baseUrl, "https://openai.example/v1")
+
+	// An existing record keeps whatever level it already carries, so editing an
+	// unrelated field never silently re-rates a probed channel.
+	const edited = buildChannelBody({
+		name: "edited",
+		protocols: { openai: true },
+		baseUrl: "https://openai.example/v1",
+		compat: { openai: { baseUrl: "https://openai.example/v1", level: "partial" } },
+		priority: 50,
+	}, []) as { compat: Record<string, Record<string, unknown>> }
+	assertEquals(edited.compat.openai.level, "partial")
+})
+
+Deno.test("admin UI renders protocol choices from the registry payload", async () => {
+	const source = await Deno.readTextFile(new URL("../../../ui/index.html", import.meta.url))
+	// Tab strip driven from registry via modalProtocolTabs computed property.
+	assertEquals(source.includes('x-for="protocol in modalProtocolTabs"'), true)
+	// Per-protocol panels also generated from the registry.
+	assertEquals(source.includes("channel-protocol-panel"), true)
+	// No hard-coded per-protocol checkboxes.
+	assertEquals(source.includes('x-model="modal.data.protocols.openai"'), false)
+	assertEquals(source.includes('x-model="modal.data.protocols.anthropic"'), false)
+})
+
+Deno.test("admin UI accepts a same-origin protocol config UI href and rejects the rest", async () => {
+	const { normalizeProtocolDefinitions } = await loadAdapters()
+	const [ok] = normalizeProtocolDefinitions([
+		{ key: "p", name: "P", ui: { href: "/api/admin/plugins/p/assets/x.html", title: "设置" } },
+	])
+	assertEquals(ok.ui, { href: "/api/admin/plugins/p/assets/x.html", title: "设置" })
+
+	// Protocol-relative and off-origin hrefs must not become embeddable frames.
+	const [offOrigin] = normalizeProtocolDefinitions([
+		{ key: "p", name: "P", ui: { href: "//evil.example/x.html" } },
+	])
+	assertEquals(offOrigin.ui, undefined)
+	const [relative] = normalizeProtocolDefinitions([
+		{ key: "p", name: "P", ui: { href: "assets/x.html" } },
+	])
+	assertEquals(relative.ui, undefined)
+	// A missing title is optional and simply omitted.
+	const [noTitle] = normalizeProtocolDefinitions([
+		{ key: "p", name: "P", ui: { href: "/ok.html" } },
+	])
+	assertEquals(noTitle.ui, { href: "/ok.html" })
+})
+
+Deno.test("admin UI orders protocol tabs built-ins first, then plugins by name", async () => {
+	const { orderedProtocolTabs } = await loadAdapters()
+	const ordered = orderedProtocolTabs([
+		{ key: "zeta", name: "Zeta" },
+		{ key: "anthropic", name: "Anthropic" },
+		{ key: "acme", name: "Acme" },
+		{ key: "openai", name: "OpenAI" },
+	])
+	assertEquals(ordered.map((protocol) => protocol.key), ["openai", "anthropic", "acme", "zeta"])
+})
+
+Deno.test("admin UI maps a validation field to the tab that owns it", async () => {
+	const { issueTabForField } = await loadAdapters()
+	assertEquals(issueTabForField("name"), "source")
+	assertEquals(issueTabForField("priority"), "source")
+	assertEquals(issueTabForField("protocols"), "protocol:openai")
+	assertEquals(issueTabForField("baseUrl"), "protocol:openai")
+	assertEquals(issueTabForField("baseUrlClaude"), "protocol:anthropic")
+	assertEquals(issueTabForField("baseUrls.chathub"), "protocol:chathub")
+})
+
+Deno.test("admin UI separates bundled plugins from managed ones", async () => {
+	const { decoratePlugins } = await loadAdapters()
+	const [bundled, enabled, disabled] = decoratePlugins([
+		{ id: "builtin", name: "Built In", capabilities: { balance: true, checkin: true } },
+		{ id: "kept", name: "Kept", capabilities: {} },
+		{ id: "off", name: "Off", capabilities: {} },
+	], [
+		{ id: "kept", enabled: true, installedAt: "2026-01-01T00:00:00Z" },
+		{ id: "off", enabled: false, lastError: "boom" },
+	])
+
+	// No lifecycle record means the package ships with the build: always on,
+	// and it must not be offered an enable/disable control.
+	assertEquals(bundled.managed, false)
+	assertEquals(bundled.enabled, true)
+	assertEquals(bundled.lastError, "")
+	assertEquals(bundled.capabilityLabels, ["余额查询", "自动签到"])
+
+	assertEquals(enabled.managed, true)
+	assertEquals(enabled.enabled, true)
+	assertEquals(enabled.installedAt, "2026-01-01T00:00:00Z")
+	assertEquals(enabled.capabilityLabels, [])
+
+	// A disabled package stays listed, and a failed restore is surfaced.
+	assertEquals(disabled.managed, true)
+	assertEquals(disabled.enabled, false)
+	assertEquals(disabled.lastError, "boom")
+})
+
+Deno.test("admin UI plugin decoration tolerates missing payloads", async () => {
+	const { decoratePlugins } = await loadAdapters()
+	assertEquals(decoratePlugins(undefined, undefined), [])
+	assertEquals(decoratePlugins(null, null), [])
+	const [only] = decoratePlugins([{ id: "solo" }], undefined)
+	assertEquals(only.managed, false)
+	assertEquals(only.capabilityLabels, [])
+})
+
+Deno.test("admin UI keeps an unregistered managed plugin visible", async () => {
+	const { decoratePlugins } = await loadAdapters()
+	// Disabling unregisters the package, so the active list omits it entirely.
+	// The card must still render from the lifecycle record, or the admin loses
+	// the only control that can re-enable or uninstall the package.
+	const cards = decoratePlugins([
+		{ id: "active", name: "Active", capabilities: {} },
+	], [
+		{ id: "active", enabled: true, installedAt: "2026-01-01T00:00:00Z" },
+		{
+			id: "stopped",
+			enabled: false,
+			installedAt: "2026-01-02T00:00:00Z",
+			lastError: "restore failed",
+		},
+	])
+	assertEquals(cards.length, 2)
+	const stopped = cards.find((plugin) => plugin.id === "stopped")
+	assertEquals(stopped?.managed, true)
+	assertEquals(stopped?.enabled, false)
+	assertEquals(stopped?.lastError, "restore failed")
+	assertEquals(stopped?.installedAt, "2026-01-02T00:00:00Z")
+	assertEquals(stopped?.roles, [])
+})
+
+Deno.test("admin UI form-mode protocol owns its declared plugin fields", async () => {
+	const { protocolUiFormFields, sourcePluginFields } = await loadAdapters()
+	const fields = [
+		{ key: "oid", label: "OID", type: "text" },
+		{ key: "endpoint", label: "Endpoint", type: "text" },
+		{ key: "scenario", label: "Scenario", type: "text" },
+	]
+	const form = { ui: { mode: "form", fields: ["scenario", "endpoint"] } }
+	const iframe = { ui: { href: "/x", mode: "iframe" } }
+
+	// Declared order wins, unknown keys drop, non-form protocols render nothing.
+	assertEquals(
+		protocolUiFormFields(form, fields).map((field) => field.key),
+		["scenario", "endpoint"],
+	)
+	assertEquals(protocolUiFormFields(iframe, fields), [])
+	assertEquals(
+		protocolUiFormFields({ ui: { mode: "form" } }, fields).map((field) => field.key),
+		["oid", "endpoint", "scenario"],
+	)
+
+	// The source tab hides the fields a form-mode tab owns.
+	assertEquals(
+		sourcePluginFields([form], fields).map((field) => field.key),
+		["oid"],
+	)
+	assertEquals(
+		sourcePluginFields([iframe], fields).map((field) => field.key),
+		["oid", "endpoint", "scenario"],
+	)
+	assertEquals(sourcePluginFields([], fields), fields)
+})
+
+Deno.test("admin UI sizes a protocol iframe from the manifest and live state", async () => {
+	const { protocolUiFrameStyle } = await loadAdapters()
+	const protocol = { ui: { href: "/x", height: 480, width: 640 } }
+	assertEquals(
+		protocolUiFrameStyle(protocol, undefined),
+		"height:480px;width:640px;max-width:100%",
+	)
+	// Resize messages override the manifest height; width stays manifest-fixed.
+	assertEquals(
+		protocolUiFrameStyle(protocol, { height: 900 }),
+		"height:900px;width:640px;max-width:100%",
+	)
+	// No width: the frame spans the form column and only the height applies.
+	assertEquals(protocolUiFrameStyle({ ui: { href: "/x" } }, { height: 520 }), "height:520px")
+	assertEquals(protocolUiFrameStyle({ ui: { href: "/x" } }, undefined), "height:360px")
+	// Nonsense widths clamp instead of breaking the layout.
+	assertEquals(
+		protocolUiFrameStyle({ ui: { href: "/x", width: 10 } }, undefined),
+		"height:360px;width:240px;max-width:100%",
+	)
+})
 Deno.test("admin UI formats structured plugin results", async () => {
 	const { adaptCheckinResult, formatBalanceInfo } = await loadAdapters()
 	assertEquals(
@@ -421,13 +675,15 @@ Deno.test("admin UI keyed action buttons start enabled", async () => {
 	// present `disabled` attribute. These maps intentionally start empty, so every
 	// lookup must be coerced to false until that row actually begins an action.
 	assertEquals(
-		/:disabled="(?![^"]*Boolean\()[^"]*(?:channelActionLoading|checkinLoading|memoryActionLoading)\[/.test(
-			html,
-		),
+		/:disabled="(?![^"]*Boolean\()[^"]*(?:channelActionLoading|checkinLoading|memoryActionLoading|pluginActionLoading)\[/
+			.test(
+				html,
+			),
 		false,
 	)
 	assertEquals(html.includes(':disabled="Boolean(channelActionLoading[ch.id])"'), true)
 	assertEquals(html.includes(':disabled="Boolean(checkinLoading[ch.id])"'), true)
+	assertEquals(html.includes(':disabled="Boolean(pluginActionLoading[plugin.id])"'), true)
 	assertEquals(
 		html.includes(':disabled="Boolean(memoryClearing || memoryActionLoading[note.id])"'),
 		true,
@@ -484,4 +740,100 @@ Deno.test("admin UI initial loads are isolated from sibling failures", async () 
 
 	assertEquals(completed, ["设置"])
 	assertEquals(failures.map((failure) => failure.label), ["渠道"])
+})
+
+Deno.test("admin UI exposes discovered plugin extensions", async () => {
+	const [html, source] = await Promise.all([
+		Deno.readTextFile(new URL("../../../ui/index.html", import.meta.url)),
+		Deno.readTextFile(new URL("../../../ui/app.js", import.meta.url)),
+	])
+	assertEquals(source.includes('{ id: "plugins", label: "插件", icon: "blocks" }'), true)
+	assertEquals(source.includes("businessCapabilities: []"), true)
+	assertEquals(source.includes("_pd.businessCapabilities ?? []"), true)
+	assertEquals(html.includes("page === 'plugins'"), true)
+	assertEquals(html.includes('aria-label="已注册的业务扩展能力"'), true)
+	assertEquals(html.includes("capability.role"), true)
+})
+
+Deno.test("admin UI extensions initialize independently and destroy cleanly", async () => {
+	const { createUiExtensionHost } = await loadAdapters()
+	const events: string[] = []
+	const failures: string[] = []
+	const host = createUiExtensionHost({
+		load: async (href: string) => {
+			if (href === "/broken.js") throw new Error("broken module")
+			return {
+				init: ({ extension }: { extension: { id: string } }) => {
+					events.push(`init:${extension.id}`)
+					return () => events.push(`destroy:${extension.id}`)
+				},
+			}
+		},
+		onError: (extension: { id: string }, phase: string) =>
+			failures.push(`${phase}:${extension.id}`),
+	})
+
+	await host.sync([
+		{ id: "healthy", href: "/healthy.js" },
+		{ id: "broken", href: "/broken.js" },
+	])
+	assertEquals(events, ["init:healthy"])
+	assertEquals(failures, ["init:broken"])
+
+	await host.dispose()
+	assertEquals(events, ["init:healthy", "destroy:healthy"])
+})
+
+Deno.test("admin UI extension sync replaces changed entries and removes stale ones", async () => {
+	const { createUiExtensionHost } = await loadAdapters()
+	const events: string[] = []
+	const host = createUiExtensionHost({
+		load: async (href: string) => ({
+			init: ({ extension }: { extension: { id: string } }) => {
+				events.push(`init:${extension.id}:${href}`)
+				return { destroy: () => events.push(`destroy:${extension.id}:${href}`) }
+			},
+		}),
+	})
+
+	await host.sync([{ id: "diagnostics", href: "/v1.js" }])
+	await host.sync([{ id: "diagnostics", href: "/v2.js" }])
+	await host.sync([])
+	assertEquals(events, [
+		"init:diagnostics:/v1.js",
+		"destroy:diagnostics:/v1.js",
+		"init:diagnostics:/v2.js",
+		"destroy:diagnostics:/v2.js",
+	])
+})
+
+Deno.test("admin UI binds channels to outbound proxies without leaking pool secrets", async () => {
+	const { adaptChannel, buildChannelBody, flattenSettings, buildSettingsBody } =
+		await loadAdapters()
+	const channel = adaptChannel({
+		id: "c-proxy",
+		name: "Proxied",
+		enabled: true,
+		priority: 50,
+		proxyId: "px-1",
+		compat: { openai: { baseUrl: "https://example.com", level: "full" } },
+	})
+	assertEquals(channel.proxyId, "px-1")
+	assertEquals(buildChannelBody(channel, []).proxyId, "px-1")
+	assertEquals(buildChannelBody({ ...channel, proxyId: "" }, []).proxyId, "")
+
+	const form = flattenSettings({
+		proxyPool: [{ id: "px-1", url: "http://proxy", password: "••••••••" }],
+	})
+	assertEquals(Object.hasOwn(form, "proxyPool"), false)
+	assertEquals(Object.hasOwn(buildSettingsBody(form), "proxyPool"), false)
+
+	const [html, js] = await Promise.all([
+		Deno.readTextFile(new URL("../../../ui/index.html", import.meta.url)),
+		Deno.readTextFile(new URL("../../../ui/app.js", import.meta.url)),
+	])
+	assertEquals(html.includes('id="channel-proxy"'), true)
+	assertEquals(html.includes("代理池"), true)
+	assertEquals(js.includes('api("/proxy-pool")'), true)
+	assertEquals(js.includes("hasPassword: item.hasPassword === true"), true)
 })

@@ -1,0 +1,49 @@
+{
+	"id": "custom-model-discovery",
+	"name": "Custom Model Discovery",
+	"version": "2.0.0",
+	"apiVersion": "1",
+	"roles": [
+		"discovery"
+	],
+	"config": {
+		"fields": [
+			{
+				"key": "models_url",
+				"label": "Models URL",
+				"type": "text",
+				"required": true,
+				"placeholder": "https://provider.example/catalog"
+			},
+			{
+				"key": "models_path",
+				"label": "Models Array Path",
+				"type": "text",
+				"placeholder": "data",
+				"hint": "点号路径；留空会依次尝试 data、models 和根数组"
+			},
+			{
+				"key": "model_id_path",
+				"label": "Model ID Path",
+				"type": "text",
+				"placeholder": "id",
+				"hint": "数组元素为对象时，模型 ID 的点号路径"
+			},
+			{
+				"key": "auth_mode",
+				"label": "Authentication",
+				"type": "select",
+				"options": [
+					{ "value": "bearer", "label": "Channel key as Bearer" },
+					{ "value": "x-api-key", "label": "Channel key as x-api-key" },
+					{ "value": "none", "label": "No authentication" },
+					{ "value": "custom", "label": "Custom header" }
+				]
+			},
+			{ "key": "header_name", "label": "Custom Header Name", "type": "text" },
+			{ "key": "header_value", "label": "Custom Header Value", "type": "password" }
+		]
+	},
+	"trust": "in-process",
+	"entry": "./mod.ts"
+}

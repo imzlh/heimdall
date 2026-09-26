@@ -82,7 +82,9 @@ Deno.test("parseInbound records which image operation the caller asked for", () 
 		path: "/v1/images/generations",
 		search: "",
 		headers: json,
-		bodyBytes: new TextEncoder().encode(JSON.stringify({ model: "gpt-image-1", prompt: "a cat" })),
+		bodyBytes: new TextEncoder().encode(
+			JSON.stringify({ model: "gpt-image-1", prompt: "a cat" }),
+		),
 	})
 
 	// Both share one EndpointKind, because they share capability, routing and

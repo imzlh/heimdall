@@ -192,7 +192,10 @@ Deno.test("long fields are bounded", () => {
 })
 
 Deno.test("the row count is bounded however many blocks a page carries", () => {
-	const blocks = Array.from({ length: 200 }, (_, i) => organic({ href: `https://e.example/${i}` }))
+	const blocks = Array.from(
+		{ length: 200 },
+		(_, i) => organic({ href: `https://e.example/${i}` }),
+	)
 	const out = parseSerp(serp(...blocks), gate)
 	assert(out.results.length <= 50, `kept ${out.results.length} rows`)
 })

@@ -5,8 +5,12 @@ import { getSettings, updateSettings } from "./src/store/settings.ts"
 import { drainPendingStats } from "./src/store/stats.ts"
 import { createProxyApp } from "./src/api/proxy-routes.ts"
 import { createAdminApp } from "./src/api/admin/index.ts"
+import { pluginLifecycle } from "./src/api/admin/plugins.ts"
+import { disposePluginRuntime } from "./src/plugins/registry.ts"
+import { closeOutboundHttpClients } from "./src/core/outbound-proxy.ts"
 import { createChatApi } from "./src/api/chat.ts"
 import { createStaticApp } from "./src/api/static.ts"
+import { createPluginStaticApp } from "./src/api/plugin-static.ts"
 import { startProbeLoop } from "./src/router/probe.ts"
 import { startRateLimitSweeper } from "./src/util/ratelimit.ts"
 import { startScheduler } from "./src/services/scheduler.ts"
@@ -158,6 +162,9 @@ export function buildApp(env: Env): Hono {
 	// (for example nginx Basic Auth) covers both its REST requests and WebSocket
 	// upgrade, without requiring the browser to expose an admin credential.
 	app.route("/api/chat", createChatApi())
+	// Plugin static files: unauthenticated by design, like /ui — see
+	// createPluginStaticApp for the scope of what is exposed.
+	app.route("/plugin", createPluginStaticApp())
 
 	// Public gateway (proxy-key auth + rate limit) and the static UI.
 	app.route("/", createProxyApp())
@@ -181,6 +188,8 @@ export interface ShutdownDeps {
 	stopWorkers: () => void
 	/** Stop accepting connections and wait for in-flight requests. */
 	drainServer: () => Promise<void>
+	/** Dispose plugin instances after requests drain and before stores close. */
+	disposePlugins?: () => Promise<void>
 	/** Drain buffered log records. */
 	flush: () => Promise<void>
 	/** Close KV and the chat store. */
@@ -233,6 +242,9 @@ export function createShutdownSequence(deps: ShutdownDeps): () => Promise<void> 
 		running = (async () => {
 			deps.stopWorkers()
 			await deps.drainServer().catch(() => {})
+			await deps.disposePlugins?.().catch(() => {
+				log.warn("plugin runtime disposal failed during shutdown")
+			})
 			await flushWithTimeout().catch(() => {})
 			deps.closeStores()
 			clearTimeout(force)
@@ -251,6 +263,15 @@ async function main(): Promise<void> {
 	await Deno.mkdir(env.dataDir, { recursive: true })
 	await Deno.chmod(env.dataDir, 0o700).catch(() => {})
 	await initKv(env.kvPath)
+	const pluginRestoreResults = await pluginLifecycle.restore()
+	for (const result of pluginRestoreResults) {
+		if (result.error) {
+			log.warn("dynamic plugin restore failed", {
+				plugin: result.id,
+				error: result.error,
+			})
+		}
+	}
 	const settings = await getSettings()
 	configureLogger({ path: env.logPath, maxBytes: (settings.logMaxMb ?? 10) * 1024 * 1024 })
 	await initChatStore({ dbPath: env.sqlitePath, filesDir: env.filesDir })
@@ -309,6 +330,7 @@ async function main(): Promise<void> {
 			stopScheduler()
 		},
 		drainServer: () => server.shutdown(),
+		disposePlugins: disposePluginRuntime,
 		flush: async () => {
 			// Counted work must not be lost on exit: stat increments are buffered per
 			// date and committed by a single writer, so a burst can still be pending
@@ -317,6 +339,7 @@ async function main(): Promise<void> {
 			await flushLogs()
 		},
 		closeStores: () => {
+			closeOutboundHttpClients()
 			closeChatStore()
 			closeKv()
 		},

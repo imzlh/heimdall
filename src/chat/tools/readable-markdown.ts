@@ -786,7 +786,9 @@ function extract(raw: string, maxChars: number, pageUrl?: string): ReadablePage 
 			const article = scoreArticle(document)
 			if (article) {
 				const root = fragmentBody(article.contentHtml)
-				const body = root ? nodeToMarkdown(root, pageUrl) : collapseMarkdown(article.textContent)
+				const body = root
+					? nodeToMarkdown(root, pageUrl)
+					: collapseMarkdown(article.textContent)
 				if (body.length >= MIN_READABILITY_MARKDOWN_CHARS) {
 					return finish(article.title ?? title, body, maxChars, "readability")
 				}

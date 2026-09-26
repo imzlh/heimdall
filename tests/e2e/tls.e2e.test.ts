@@ -207,7 +207,10 @@ Deno.test("tls: SSE streams incrementally over TLS", async () => {
 				const { text, arrivals, dataLines, error } = await readSse(res)
 				assertEquals(error, undefined, `stream failed: ${error}`)
 				assertStringIncludes(text, "Hello")
-				assert(text.trimEnd().endsWith("data: [DONE]"), "the stream must terminate with [DONE]")
+				assert(
+					text.trimEnd().endsWith("data: [DONE]"),
+					"the stream must terminate with [DONE]",
+				)
 				assert(dataLines.length > 3, `expected several SSE frames, got ${dataLines.length}`)
 				assert(
 					arrivals.length > 1,
@@ -232,7 +235,9 @@ Deno.test("tls: capability probing discovers models over TLS", async () => {
 				await configureChannel(gw, { baseUrl: upstream.baseUrl })
 				assert(
 					upstream.paths.some((p) => p.endsWith("/v1/models")),
-					`probe should have listed models over TLS, saw paths: ${JSON.stringify(upstream.paths)}`,
+					`probe should have listed models over TLS, saw paths: ${
+						JSON.stringify(upstream.paths)
+					}`,
 				)
 
 				const channels = await listChannels(gw)
@@ -240,7 +245,11 @@ Deno.test("tls: capability probing discovers models over TLS", async () => {
 				const caps = channels[0].capabilities
 				assert(caps, "the saved channel must carry a capability snapshot")
 				assertEquals(caps.error, undefined)
-				assertEquals(caps.openai?.reachable, true, `probe not reachable: ${JSON.stringify(caps)}`)
+				assertEquals(
+					caps.openai?.reachable,
+					true,
+					`probe not reachable: ${JSON.stringify(caps)}`,
+				)
 				assertEquals(caps.openai?.endpoints?.models, true)
 				// The upstream advertises exactly these two ids; discovery must reflect them.
 				assertEquals([...(caps.openai?.models ?? [])].sort(), ["e2e-model", "e2e-stream"])
@@ -322,7 +331,9 @@ Deno.test("tls: an untrusted certificate makes the upstream unusable", async () 
 			assertEquals(
 				upstream.hits,
 				0,
-				`no request may reach an untrusted upstream, saw paths ${JSON.stringify(upstream.paths)}`,
+				`no request may reach an untrusted upstream, saw paths ${
+					JSON.stringify(upstream.paths)
+				}`,
 			)
 
 			// With no channel saved there is nothing to route to, and the client is told
@@ -337,12 +348,20 @@ Deno.test("tls: an untrusted certificate makes the upstream unusable", async () 
 				}),
 			})
 			const text = await res.text()
-			assertEquals(res.status, 503, `expected no-upstream failure, got ${res.status}: ${text}`)
+			assertEquals(
+				res.status,
+				503,
+				`expected no-upstream failure, got ${res.status}: ${text}`,
+			)
 			assert(
 				!text.includes("real socket reply"),
 				"no upstream payload may reach the client across a rejected certificate",
 			)
-			assertEquals(upstream.hits, 0, "the proxy attempt must not have reached the upstream either")
+			assertEquals(
+				upstream.hits,
+				0,
+				"the proxy attempt must not have reached the upstream either",
+			)
 
 			// Control: the same upstream, same certificate, now trusted. This must
 			// succeed, which proves the failures above were caused by trust alone.
@@ -362,7 +381,11 @@ Deno.test("tls: an untrusted certificate makes the upstream unusable", async () 
 				}),
 			})
 			const okBody = await okRes.json()
-			assertEquals(okRes.status, 200, `the trusted control must succeed: ${JSON.stringify(okBody)}`)
+			assertEquals(
+				okRes.status,
+				200,
+				`the trusted control must succeed: ${JSON.stringify(okBody)}`,
+			)
 			assertEquals(okBody.choices[0].message.content, "real socket reply")
 		})
 	} finally {
@@ -398,16 +421,24 @@ Deno.test("tls: the upstream key crosses TLS but never leaks", async () => {
 
 				assert(
 					upstream.auths.includes(`Bearer ${UPSTREAM_KEY}`),
-					`the upstream key must be presented over TLS, saw: ${JSON.stringify(upstream.auths)}`,
+					`the upstream key must be presented over TLS, saw: ${
+						JSON.stringify(upstream.auths)
+					}`,
 				)
 				// The client's own key is not the upstream's, and must not be swapped in.
 				assert(
 					!upstream.auths.includes(`Bearer ${key}`),
 					"the client's proxy key must never be forwarded upstream",
 				)
-				assert(!raw.includes(UPSTREAM_KEY), "the upstream key must not appear in the response body")
+				assert(
+					!raw.includes(UPSTREAM_KEY),
+					"the upstream key must not appear in the response body",
+				)
 				for (const [name, value] of res.headers) {
-					assert(!value.includes(UPSTREAM_KEY), `the upstream key leaked in header ${name}`)
+					assert(
+						!value.includes(UPSTREAM_KEY),
+						`the upstream key leaked in header ${name}`,
+					)
 				}
 				assert(
 					!gw.output().includes(UPSTREAM_KEY),
@@ -415,7 +446,9 @@ Deno.test("tls: the upstream key crosses TLS but never leaks", async () => {
 				)
 
 				// The admin API is authenticated but still must not hand back the secret.
-				const admin = await fetch(`${gw.url}/api/admin/channels`, { headers: gw.adminHeaders })
+				const admin = await fetch(`${gw.url}/api/admin/channels`, {
+					headers: gw.adminHeaders,
+				})
 				const adminBody = await admin.text()
 				assert(
 					!adminBody.includes(UPSTREAM_KEY),

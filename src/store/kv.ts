@@ -1,3 +1,5 @@
+import { invokeBusinessCapability } from "../plugins/business/index.ts"
+
 /**
  * Deno KV access. A single connection is opened at startup and shared.
  * All KV key prefixes live here so the key-space is documented in one place.
@@ -6,8 +8,14 @@
 let kv: Deno.Kv | null = null
 
 export const KV_KEYS = {
+	/** Persisted lifecycle state for dynamically managed plugins. */
+	pluginLifecycle: (id: string) => ["plugins", "lifecycle", id] as const,
+	pluginLifecyclePrefix: () => ["plugins", "lifecycle"] as const,
 	channel: (id: string) => ["channels", id] as const,
 	channelPrefix: () => ["channels"] as const,
+	/** Outbound proxy definitions. Credentials stay separate from global settings. */
+	proxy: (id: string) => ["proxies", id] as const,
+	proxyPrefix: () => ["proxies"] as const,
 	health: (id: string) => ["health", id] as const,
 	protocolHealth: (id: string, protocol: "openai" | "anthropic") =>
 		["health", id, protocol] as const,
@@ -19,7 +27,8 @@ export const KV_KEYS = {
 	dailyStats: (date: string) => ["stats", "daily", date] as const,
 	dailyStatsPrefix: () => ["stats", "daily"] as const,
 	/** Daily per-model stats. */
-	modelDailyStats: (date: string, model: string) => ["stats", "model_daily", date, model] as const,
+	modelDailyStats: (date: string, model: string) =>
+		["stats", "model_daily", date, model] as const,
 	modelDailyPrefix: (date: string) => ["stats", "model_daily", date] as const,
 	/** Namespaced scratch space handed to plugins. */
 	plugin: (pluginId: string, channelId: string, key: string) =>
@@ -30,6 +39,12 @@ export const KV_KEYS = {
 	/** Last display-safe balance query state for a channel. */
 	balance: (channelId: string) => ["balance", channelId] as const,
 	balancePrefix: () => ["balance"] as const,
+	/**
+	 * Conversation→channel affinity: which channel served a conversation's
+	 * earlier turns, so a stateful upstream (ChatHub) stays on the same account.
+	 * Keyed by the caller's conversation id.
+	 */
+	routeAffinity: (conversationId: string) => ["route-affinity", conversationId] as const,
 	/**
 	 * Durable assistant notes about the user, one row per note. Global: the chat
 	 * surface has no user identity to scope by, so there is no per-user variant.
@@ -60,8 +75,16 @@ function kvOpenError(path: string, cause: unknown): Error {
  */
 export async function initKv(path: string, opener: KvOpener = Deno.openKv): Promise<Deno.Kv> {
 	if (kv) return kv
+	if (!Deno.openKv) {
+		throw new Error("KV is not enabled. Please specific --unstable-kv to run the app")
+	}
 	try {
-		kv = await opener(path)
+		kv = await invokeBusinessCapability(
+			"storage.kv.open",
+			{ path },
+			{ deadline: Date.now() + 10_000 },
+			({ path }) => opener(path),
+		)
 	} catch (cause) {
 		throw kvOpenError(path, cause)
 	}

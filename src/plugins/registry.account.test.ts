@@ -1,5 +1,5 @@
 import { assert, assertEquals, assertLess, assertRejects } from "@std/assert"
-import type { Channel } from "../types/channel.ts"
+import type { Channel } from "../../src/types/channel.ts"
 import { queryChannelBalance, runChannelCheckin } from "./registry.ts"
 
 function channel(pluginId: string, pluginExtra: Record<string, unknown> = {}): Channel {

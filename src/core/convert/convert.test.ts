@@ -32,7 +32,10 @@ Deno.test("anthropic->openai: image block becomes image_url data URL", () => {
 			role: "user",
 			content: [
 				{ type: "text", text: "what is this" },
-				{ type: "image", source: { type: "base64", media_type: "image/png", data: "AAAA" } },
+				{
+					type: "image",
+					source: { type: "base64", media_type: "image/png", data: "AAAA" },
+				},
 			],
 		}],
 	}
@@ -176,7 +179,11 @@ Deno.test("openai->anthropic response: tool_calls -> tool_use + stop_reason", ()
 			message: {
 				role: "assistant",
 				content: null,
-				tool_calls: [{ id: "c1", type: "function", function: { name: "f", arguments: '{"a":1}' } }],
+				tool_calls: [{
+					id: "c1",
+					type: "function",
+					function: { name: "f", arguments: '{"a":1}' },
+				}],
 			},
 			finish_reason: "tool_calls",
 		}],
@@ -213,7 +220,11 @@ Deno.test("openai->anthropic request: consecutive tool + user merge into one use
 			{
 				role: "assistant",
 				content: null,
-				tool_calls: [{ id: "t1", type: "function", function: { name: "f", arguments: "{}" } }],
+				tool_calls: [{
+					id: "t1",
+					type: "function",
+					function: { name: "f", arguments: "{}" },
+				}],
 			},
 			{ role: "tool", tool_call_id: "t1", content: "result" },
 			{ role: "user", content: "thanks" },
@@ -405,7 +416,11 @@ Deno.test("cached input tokens keep their meaning across both conversions", () =
 		object: "chat.completion",
 		created: 1,
 		model: "m",
-		choices: [{ index: 0, message: { role: "assistant", content: "hi" }, finish_reason: "stop" }],
+		choices: [{
+			index: 0,
+			message: { role: "assistant", content: "hi" },
+			finish_reason: "stop",
+		}],
 		usage: {
 			prompt_tokens: 100,
 			completion_tokens: 10,

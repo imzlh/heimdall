@@ -228,7 +228,9 @@ function sseForwarderWithUsage(
 ): ChatForwarder {
 	return async (_inbound, hooks?: ForwardHooks) => {
 		const frames = chunks
-			.map((text) => `data: ${JSON.stringify({ choices: [{ delta: { content: text } }] })}\n\n`)
+			.map((text) =>
+				`data: ${JSON.stringify({ choices: [{ delta: { content: text } }] })}\n\n`
+			)
 			.join("") +
 			`data: ${
 				JSON.stringify({
@@ -463,7 +465,9 @@ Deno.test({
 			assertEquals(detail?.messages[1].branchCount, 1)
 			assertEquals(detail?.messages[1].status, "complete")
 			assertEquals(
-				detail?.messages[1].content.filter((part) => part.type === "text").map((part) => part.text)
+				detail?.messages[1].content.filter((part) => part.type === "text").map((part) =>
+					part.text
+				)
 					.join(""),
 				"已经写出的前半段，这是后半段。",
 			)
@@ -475,6 +479,131 @@ Deno.test({
 				content: "请从刚才中断的位置继续，不要重复已经写出的内容。",
 			})
 			assert(events.some((event) => event.type === "done"))
+		} finally {
+			await cleanupStore(dir, kv)
+		}
+	},
+})
+
+Deno.test({
+	name: "an upstream conversation_title is adopted without a separate title request",
+	permissions: { env: true, ffi: true, read: true, write: true, import: true },
+	fn: async () => {
+		const { createChatConversation, getChatConversation } = await import("../store/chat.ts")
+		const { dir, kv } = await freshStore()
+		try {
+			const conv = createChatConversation({ model: "m" })
+			let titleRequestSeen = false
+			// A bare forwarder (not untitledOrchestrator): if the run were to fall
+			// back to generation, the title request would reach here and flip the
+			// flag. It must not, because the stream already named the conversation.
+			const orchestrator = new ChatOrchestratorClass((inbound) => {
+				const body = inbound.endpoint === "openai.chat" && !inbound.stream
+					? bodyJson(inbound)
+					: undefined
+				const messages = Array.isArray(body?.messages)
+					? body.messages as Array<{ role?: unknown; content?: unknown }>
+					: []
+				const system = messages[0]
+				if (
+					system?.role === "system" && typeof system.content === "string" &&
+					system.content.startsWith("You write short titles for chat conversations.")
+				) {
+					titleRequestSeen = true
+					return Promise.resolve(
+						jsonResponse({ choices: [{ message: { content: "生成的标题" } }] }),
+					)
+				}
+				// The answer stream ends with a chunk carrying the response-level
+				// conversation_title, exactly as the ChatHub adapter emits it.
+				const body2 = "data: " +
+					JSON.stringify({ choices: [{ delta: { content: "答案" } }] }) + "\n\n" +
+					"data: " +
+					JSON.stringify({
+						choices: [{ delta: {}, finish_reason: "stop" }],
+						conversation_title: "会话粘性与上下文复用",
+					}) +
+					"\n\n" + "data: [DONE]\n\n"
+				return Promise.resolve(
+					new Response(body2, { headers: { "content-type": "text/event-stream" } }),
+				)
+			}, {
+				imageEditing: () => Promise.resolve(false),
+				webTools: () =>
+					Promise.resolve({
+						search: false,
+						fetch: false,
+						memory: false,
+						memoryNotes: [],
+					}),
+			})
+			await orchestrator.send({
+				conversationId: conv.id,
+				model: "m",
+				text: "帮我设计会话粘性",
+			}, () => {})
+			assertEquals(getChatConversation(conv.id)?.title, "会话粘性与上下文复用")
+			assertEquals(getChatConversation(conv.id)?.titleAuto, false)
+			assertEquals(titleRequestSeen, false)
+		} finally {
+			await cleanupStore(dir, kv)
+		}
+	},
+})
+
+Deno.test({
+	name: "a Phase 8 business tool is offered and dispatched on the active chat path",
+	permissions: { env: true, ffi: true, read: true, write: true, import: true },
+	fn: async () => {
+		const { dir, kv } = await freshStore()
+		try {
+			let executed = 0
+			let round = 0
+			const replies: string[] = []
+			const orchestrator = untitledOrchestrator((inbound) => {
+				const body = bodyJson(inbound)
+				for (const message of (body.messages ?? []) as Array<Record<string, unknown>>) {
+					if (message.role === "tool" && typeof message.content === "string") {
+						replies.push(message.content)
+					}
+				}
+				if (round++ === 0) {
+					return Promise.resolve(sseFrames(
+						namedCallFrames("phase8_echo", { value: "hello" }, "p0", 0),
+					))
+				}
+				return Promise.resolve(sseResponse(["done."]))
+			}, {
+				businessTools: () =>
+					Promise.resolve([{
+						name: "phase8_echo",
+						schema: () => ({
+							type: "function",
+							function: {
+								name: "phase8_echo",
+								description: "Echo a value through a Phase 8 plugin tool.",
+								parameters: {
+									type: "object",
+									properties: { value: { type: "string" } },
+									required: ["value"],
+								},
+							},
+						}),
+						execute: (call) => {
+							executed++
+							return Promise.resolve({
+								kind: "result",
+								result: JSON.stringify({ ok: true, arguments: call.arguments }),
+							})
+						},
+					}]),
+			})
+
+			await orchestrator.send({ model: "m", text: "use the plugin tool" }, () => {})
+
+			assertEquals(executed, 1)
+			assertEquals(replies.length, 1)
+			assertEquals(JSON.parse(replies[0]).ok, true)
 		} finally {
 			await cleanupStore(dir, kv)
 		}
@@ -537,7 +666,10 @@ Deno.test({
 		try {
 			const orchestrator = untitledOrchestrator(() =>
 				Promise.resolve(jsonResponse({
-					error: { message: "the only upstream is rate limited", type: "rate_limit_error" },
+					error: {
+						message: "the only upstream is rate limited",
+						type: "rate_limit_error",
+					},
 				}, 429))
 			)
 			await orchestrator.send({ model: "m", text: "long answer" }, () => {})
@@ -693,7 +825,10 @@ Deno.test("generated image download rejects an unsupported content type", async 
 			downloadGeneratedImageUrlForTesting("https://cdn.example/img.png", {
 				fetch: () =>
 					Promise.resolve(
-						new Response("hi", { status: 200, headers: { "content-type": "text/html" } }),
+						new Response("hi", {
+							status: 200,
+							headers: { "content-type": "text/html" },
+						}),
 					),
 			}),
 		Error,
@@ -716,7 +851,9 @@ Deno.test({
 	name: "a failed run reports a sentence, not the gateway's JSON envelope",
 	permissions: { env: true, ffi: true, read: true, write: true },
 	fn: async () => {
-		const { createChatConversation, getChatConversationDetail } = await import("../store/chat.ts")
+		const { createChatConversation, getChatConversationDetail } = await import(
+			"../store/chat.ts"
+		)
 		const { dir, kv } = await freshStore()
 		try {
 			for (
@@ -729,11 +866,19 @@ Deno.test({
 					],
 					[
 						"anthropic-shaped envelope",
-						{ type: "error", error: { message: "overloaded", type: "overloaded_error" } },
+						{
+							type: "error",
+							error: { message: "overloaded", type: "overloaded_error" },
+						},
 						503,
 						"overloaded",
 					],
-					["bare string error", { error: "no available upstream" }, 503, "no available upstream"],
+					[
+						"bare string error",
+						{ error: "no available upstream" },
+						503,
+						"no available upstream",
+					],
 					["plain prose body", "upstream exploded", 502, "upstream exploded"],
 					["empty body", "", 502, "HTTP 502"],
 				] as const
@@ -744,7 +889,9 @@ Deno.test({
 						new Response(typeof body === "string" ? body : JSON.stringify(body), {
 							status,
 							headers: {
-								"content-type": typeof body === "string" ? "text/plain" : "application/json",
+								"content-type": typeof body === "string"
+									? "text/plain"
+									: "application/json",
 							},
 						}),
 					)
@@ -756,11 +903,17 @@ Deno.test({
 						events.push(event)
 					},
 				)
-				const error = events.find((e) => e.type === "error") as { message: string } | undefined
+				const error = events.find((e) => e.type === "error") as
+					| { message: string }
+					| undefined
 				assertExists(error, `${label}: expected an error event`)
 				// The reader sees the reason, not the machinery that carried it.
 				assertEquals(error.message, expected, label)
-				assertEquals(error.message.includes("{"), false, `${label}: JSON leaked into the message`)
+				assertEquals(
+					error.message.includes("{"),
+					false,
+					`${label}: JSON leaked into the message`,
+				)
 
 				// The persisted transcript must carry the same sentence, since that is
 				// what a reload renders.
@@ -797,7 +950,9 @@ Deno.test({
 			let round = 0
 			const orchestrator = untitledOrchestrator(() =>
 				Promise.resolve(
-					jsonResponse({ choices: [{ message: { content: answers[round++] ?? "extra" } }] }),
+					jsonResponse({
+						choices: [{ message: { content: answers[round++] ?? "extra" } }],
+					}),
 				)
 			)
 			await orchestrator.send({ model: "m", text: "只有一条消息" }, () => {})
@@ -821,7 +976,9 @@ Deno.test({
 					events.push(event)
 				},
 			)
-			const failure = events.find((e) => e.type === "error") as { message: string } | undefined
+			const failure = events.find((e) => e.type === "error") as
+				| { message: string }
+				| undefined
 			assertEquals(failure, undefined, `regenerate must not fail: ${failure?.message ?? ""}`)
 
 			// Every frame that carries a whole message must carry its branch position
@@ -899,7 +1056,10 @@ Deno.test({
 				captured = bodyJson(inbound)
 				return jsonResponse({ choices: [{ message: { content: "ok" } }] })
 			})
-			await orchestrator.send({ conversationId: conv.id, model: "m", text: "newest" }, () => {})
+			await orchestrator.send(
+				{ conversationId: conv.id, model: "m", text: "newest" },
+				() => {},
+			)
 
 			const messages = (captured as { messages: Array<{ role: string; content: unknown }> })
 				.messages
@@ -975,7 +1135,10 @@ Deno.test({
 				captured = bodyJson(inbound)
 				return jsonResponse({ choices: [{ message: { content: "ok" } }] })
 			})
-			await orchestrator.send({ conversationId: conv.id, model: "m", text: "latest" }, () => {})
+			await orchestrator.send(
+				{ conversationId: conv.id, model: "m", text: "latest" },
+				() => {},
+			)
 
 			const messages = (captured as {
 				messages: Array<{ role: string; content: unknown }>
@@ -1120,7 +1283,8 @@ Deno.test({
 			}).messages
 			assert(
 				!messages.some((message) =>
-					typeof message.content === "string" && message.content.includes("已从本次请求中省略")
+					typeof message.content === "string" &&
+					message.content.includes("已从本次请求中省略")
 				),
 				"a conversation that fits must not claim anything was dropped",
 			)
@@ -1185,7 +1349,9 @@ Deno.test({
 			}).messages
 			const parts = messages.flatMap((message) =>
 				Array.isArray(message.content)
-					? message.content as Array<{ type: string; text?: string; image_url?: { url: string } }>
+					? message.content as Array<
+						{ type: string; text?: string; image_url?: { url: string } }
+					>
 					: []
 			)
 			const inlined = parts.filter((part) => part.type === "image_url")
@@ -1238,7 +1404,9 @@ Deno.test({
 			}).messages
 			const inlined = messages.flatMap((message) =>
 				Array.isArray(message.content)
-					? (message.content as Array<{ type: string }>).filter((part) => part.type === "image_url")
+					? (message.content as Array<{ type: string }>).filter((part) =>
+						part.type === "image_url"
+					)
 					: []
 			)
 			assertEquals(inlined.length, 1, "a small image must not be shed")
@@ -1298,7 +1466,9 @@ Deno.test({
 				}
 				round++
 				return Promise.resolve(
-					round === 1 ? sseFrames(toolCallFrames("a detailed lake")) : sseResponse(["done"]),
+					round === 1
+						? sseFrames(toolCallFrames("a detailed lake"))
+						: sseResponse(["done"]),
 				)
 			}, { imageModels: () => Promise.resolve(["server-image"]) })
 			await orchestrator.send(
@@ -1403,7 +1573,11 @@ Deno.test({
 			// own, so a looping model bills an unbounded completion and appends to one
 			// assistant row for as long as it keeps talking.
 			const cap = captured.max_tokens
-			assertEquals(typeof cap, "number", `max_tokens must be sent, got ${JSON.stringify(cap)}`)
+			assertEquals(
+				typeof cap,
+				"number",
+				`max_tokens must be sent, got ${JSON.stringify(cap)}`,
+			)
 			assert(typeof cap === "number" && cap > 0 && cap <= 32_000, `implausible cap: ${cap}`)
 		} finally {
 			await cleanupStore(dir, kv)
@@ -1428,13 +1602,16 @@ Deno.test({
 					chunks++
 					controller.enqueue(
 						new TextEncoder().encode(
-							`data: ${JSON.stringify({ choices: [{ delta: { content: "x" } }] })}\n\n`,
+							`data: ${
+								JSON.stringify({ choices: [{ delta: { content: "x" } }] })
+							}\n\n`,
 						),
 					)
 				},
 			})
 			const orchestrator = untitledOrchestrator(
-				async () => new Response(stream, { headers: { "content-type": "text/event-stream" } }),
+				async () =>
+					new Response(stream, { headers: { "content-type": "text/event-stream" } }),
 				{ runDeadlineMs: 150 },
 			)
 			const events: ChatServerEvent[] = []
@@ -1486,11 +1663,18 @@ Deno.test({
 			// conversation it named while the server had written somewhere else.
 			await assertRejects(
 				() =>
-					orchestrator.send({ conversationId: "conv_missing", model: "m", text: "hi" }, () => {}),
+					orchestrator.send(
+						{ conversationId: "conv_missing", model: "m", text: "hi" },
+						() => {},
+					),
 				Error,
 				"conversation not found",
 			)
-			assertEquals(listChatConversations().length, 0, "no conversation may be forked into being")
+			assertEquals(
+				listChatConversations().length,
+				0,
+				"no conversation may be forked into being",
+			)
 			assertEquals(forwarded, 0, "an unknown conversation must not reach the provider")
 		} finally {
 			await cleanupStore(dir, kv)
@@ -1524,9 +1708,12 @@ Deno.test({
 				jsonResponse({ choices: [{ message: { content: "ok" } }] })
 			)
 			const events: ChatServerEvent[] = []
-			await orchestrator.send({ conversationId: conv.id, model: "m", text: "newest" }, (event) => {
-				events.push(event)
-			})
+			await orchestrator.send(
+				{ conversationId: conv.id, model: "m", text: "newest" },
+				(event) => {
+					events.push(event)
+				},
+			)
 			const emitted = eventsOfType(events, "conversation")[0]?.conversation
 			assertExists(emitted)
 			// Every message was previously read, JSON-parsed and written to the socket
@@ -1571,7 +1758,11 @@ Deno.test({
 
 			const done = eventsOfType(events, "done")
 			assertEquals(done.length, 1, "the completion must still be delivered")
-			assertEquals(eventsOfType(events, "error").length, 0, "bookkeeping must not fail the run")
+			assertEquals(
+				eventsOfType(events, "error").length,
+				0,
+				"bookkeeping must not fail the run",
+			)
 			assertEquals(done[0].message.content, [{ type: "text", text: "hello" }])
 			const conv = eventsOfType(events, "conversation")[0]?.conversation
 			assertExists(conv)
@@ -1673,7 +1864,9 @@ Deno.test({
 	name: "sendChatMessage: rejects missing assets before creating messages",
 	permissions: { env: true, ffi: true, read: true, write: true },
 	fn: async () => {
-		const { createChatConversation, getChatConversationDetail } = await import("../store/chat.ts")
+		const { createChatConversation, getChatConversationDetail } = await import(
+			"../store/chat.ts"
+		)
 		const { dir, kv } = await freshStore()
 		try {
 			const conv = createChatConversation({ model: "m" })
@@ -1876,7 +2069,9 @@ Deno.test({
 						)
 					}
 					round++
-					if (round === 1) return Promise.resolve(sseFrames(toolCallFrames("a lighthouse")))
+					if (round === 1) {
+						return Promise.resolve(sseFrames(toolCallFrames("a lighthouse")))
+					}
 					return Promise.resolve(sseResponse(["Here it is."]))
 				}),
 				{ imageModels: () => Promise.resolve(["img-m"]) },
@@ -1917,11 +2112,15 @@ Deno.test({
 				withoutTitleRequests((inbound) => {
 					if (inbound.endpoint === "openai.images") {
 						return Promise.resolve(
-							jsonResponse({ data: [{ b64_json: btoa(String.fromCharCode(...html)) }] }),
+							jsonResponse({
+								data: [{ b64_json: btoa(String.fromCharCode(...html)) }],
+							}),
 						)
 					}
 					round++
-					if (round === 1) return Promise.resolve(sseFrames(toolCallFrames("a lighthouse")))
+					if (round === 1) {
+						return Promise.resolve(sseFrames(toolCallFrames("a lighthouse")))
+					}
 					return Promise.resolve(sseResponse(["That did not work."]))
 				}),
 				{ imageModels: () => Promise.resolve(["img-m"]) },
@@ -2057,8 +2256,14 @@ Deno.test({
 			// would then offer to draw what it had already drawn.
 			const imageAt = text.indexOf("生成了一张图片")
 			assert(imageAt > 0, `expected an image marker in: ${text}`)
-			assert(text.indexOf("Here is one: ") < imageAt, "prose before the image must come first")
-			assert(text.indexOf("Hope that helps.") > imageAt, "prose after the image must follow it")
+			assert(
+				text.indexOf("Here is one: ") < imageAt,
+				"prose before the image must come first",
+			)
+			assert(
+				text.indexOf("Hope that helps.") > imageAt,
+				"prose after the image must follow it",
+			)
 			// The prompt travels with it: asked to revise, the model can see what it
 			// asked for last time rather than guessing.
 			assertStringIncludes(text, "a red bicycle")
@@ -2067,16 +2272,20 @@ Deno.test({
 			// providers, so the server adds the pixels to the newest user turn. The
 			// model now sees the actual image and its exact tool-source number instead
 			// of replying that no upload was received.
-			const currentUser = secondTurnMessages.filter((message) => message.role === "user").at(-1)
+			const currentUser = secondTurnMessages.filter((message) => message.role === "user").at(
+				-1,
+			)
 			assertExists(currentUser)
 			assert(Array.isArray(currentUser.content))
 			const visual = currentUser.content as Array<
 				{ type: string; text?: string; image_url?: { url: string } }
 			>
-			assert(visual.some((part) =>
-				part.type === "text" && part.text?.includes("source_image: 1") &&
-				part.text.includes("不要要求用户重新上传")
-			))
+			assert(
+				visual.some((part) =>
+					part.type === "text" && part.text?.includes("source_image: 1") &&
+					part.text.includes("不要要求用户重新上传")
+				),
+			)
 			assert(
 				visual.some((part) =>
 					part.type === "image_url" &&
@@ -2366,7 +2575,9 @@ Deno.test({
 				start(controller) {
 					controller.enqueue(
 						new TextEncoder().encode(
-							`data: ${JSON.stringify({ choices: [{ delta: { content: "partial" } }] })}\n\n`,
+							`data: ${
+								JSON.stringify({ choices: [{ delta: { content: "partial" } }] })
+							}\n\n`,
 						),
 					)
 					// Do not close — next read stays pending until abort cancels the body.
@@ -2609,7 +2820,9 @@ Deno.test({
 			const orchestrator = untitledOrchestrator(() => {
 				calls++
 				if (calls === 1) {
-					return Promise.resolve(sseFrames(namedToolCallFrames("current_time", {}, "call_t")))
+					return Promise.resolve(
+						sseFrames(namedToolCallFrames("current_time", {}, "call_t")),
+					)
 				}
 				return Promise.resolve(sseFrames([{ choices: [{ finish_reason: "stop" }] }]))
 			})
@@ -2619,8 +2832,9 @@ Deno.test({
 			})
 			const conv = eventsOfType(events, "conversation")[0]?.conversation
 			assertExists(conv)
-			const parts: ChatContentPart[] = getChatConversationDetail(conv.id)?.messages[1].content ??
-				[]
+			const parts: ChatContentPart[] =
+				getChatConversationDetail(conv.id)?.messages[1].content ??
+					[]
 			// The tool activity survives — it happened, and the record is worth keeping.
 			assert(
 				parts.some((part) => part.type === "tool_activity"),
@@ -2922,13 +3136,19 @@ Deno.test({
 				mime: "image/png",
 				name: "input.png",
 			})
-			await orchestrator.send({ model: "m", text: "edit this", assetIds: [asset.id] }, () => {})
+			await orchestrator.send(
+				{ model: "m", text: "edit this", assetIds: [asset.id] },
+				() => {},
+			)
 			const sourceParam = toolProperties(bodies[1], "generate_image").source_image
 			assertExists(sourceParam)
 			assertEquals(sourceParam.enum, [1])
 			// The label has to say what image 1 actually is, or the index is a guess.
 			assertStringIncludes(sourceParam.description ?? "", "1 = 用户上传的图片")
-			assertStringIncludes(sourceParam.description ?? "", "never ask the user to upload it again")
+			assertStringIncludes(
+				sourceParam.description ?? "",
+				"never ask the user to upload it again",
+			)
 		} finally {
 			await cleanupStore(dir, kv)
 		}
@@ -3121,10 +3341,12 @@ Deno.test({
 				{ type: string; text?: string; image_url?: { url: string } }
 			>
 			assert(Array.isArray(visual))
-			assert(visual.some((part) =>
-				part.type === "text" && part.text?.includes("source_image: 1") &&
-				part.text.includes("不要要求用户重新上传")
-			))
+			assert(
+				visual.some((part) =>
+					part.type === "text" && part.text?.includes("source_image: 1") &&
+					part.text.includes("不要要求用户重新上传")
+				),
+			)
 			assert(
 				visual.some((part) =>
 					part.type === "image_url" &&
@@ -3247,7 +3469,9 @@ Deno.test({
 				.find((m) => m.role === "user")
 			assertExists(firstUser)
 			assert(
-				(firstUser.content as Array<{ type: string }>).some((part) => part.type === "image_url"),
+				(firstUser.content as Array<{ type: string }>).some((part) =>
+					part.type === "image_url"
+				),
 			)
 		} finally {
 			await cleanupStore(dir, kv)
@@ -3285,7 +3509,10 @@ Deno.test({
 				if (round === 1) {
 					// Two images in one round: "first teapot" drawn before "second kettle".
 					return Promise.resolve(sseFrames([
-						...toolCallFramesWithArgs({ prompt: "first teapot" }, "call_a", 0).slice(0, 3),
+						...toolCallFramesWithArgs({ prompt: "first teapot" }, "call_a", 0).slice(
+							0,
+							3,
+						),
 						...toolCallFramesWithArgs({ prompt: "second kettle" }, "call_b", 1),
 					]))
 				}
@@ -3404,7 +3631,9 @@ Deno.test({
 					captured = bodyJson(inbound)
 					// "the first one" — position 1 within the message.
 					return Promise.resolve(
-						sseFrames(toolCallFramesWithArgs({ prompt: "watercolour", source_image: 1 })),
+						sseFrames(
+							toolCallFramesWithArgs({ prompt: "watercolour", source_image: 1 }),
+						),
 					)
 				}
 				return Promise.resolve(sseResponse(["done"]))
@@ -3527,7 +3756,9 @@ Deno.test({
 			)[0]
 			assertExists(user)
 			// It is now a placeholder rather than bytes...
-			const asText = typeof user.content === "string" ? user.content : JSON.stringify(user.content)
+			const asText = typeof user.content === "string"
+				? user.content
+				: JSON.stringify(user.content)
 			assertStringIncludes(asText, "[image]")
 			// ...so it must no longer be offered as something to edit.
 			assertEquals("source_image" in toolProperties(last, "generate_image"), false)
@@ -3656,7 +3887,9 @@ Deno.test({
 				round++
 				return Promise.resolve(
 					round === 1
-						? sseFrames(toolCallFramesWithArgs({ prompt: "watercolour", source_image: "1" }))
+						? sseFrames(
+							toolCallFramesWithArgs({ prompt: "watercolour", source_image: "1" }),
+						)
 						: sseResponse(["done"]),
 				)
 			}, { imageModels: () => Promise.resolve(["img-m"]) })
@@ -3704,7 +3937,9 @@ Deno.test({
 				round++
 				return Promise.resolve(
 					round === 1
-						? sseFrames(toolCallFramesWithArgs({ prompt: "watercolour", source_image: 1 }))
+						? sseFrames(
+							toolCallFramesWithArgs({ prompt: "watercolour", source_image: 1 }),
+						)
 						: sseResponse(["done"]),
 				)
 			}, { imageModels: () => Promise.resolve(["img-m"]) })
@@ -3752,7 +3987,9 @@ Deno.test({
 				round++
 				if (round === 1) {
 					return Promise.resolve(
-						sseFrames(toolCallFramesWithArgs({ prompt: "in watercolour", source_image: 1 })),
+						sseFrames(
+							toolCallFramesWithArgs({ prompt: "in watercolour", source_image: 1 }),
+						),
 					)
 				}
 				if (round === 2) return Promise.resolve(sseResponse(["done"]))
@@ -3818,7 +4055,10 @@ Deno.test({
 			assertEquals(assistant.status, "complete")
 			assertEquals(assistant.content.map((part) => part.type), ["text", "asset", "text"])
 			assertEquals((assistant.content[0] as { text: string }).text, "Here it is: ")
-			assertEquals((assistant.content[2] as { text: string }).text, "and that is the bicycle.")
+			assertEquals(
+				(assistant.content[2] as { text: string }).text,
+				"and that is the bicycle.",
+			)
 			// The assistant row keeps the chat model even though the image came from
 			// another one; that model is what holds the conversation.
 			assertEquals(assistant.model, "m")
@@ -3834,8 +4074,14 @@ Deno.test({
 				)
 			)
 			const assetEventAt = events.indexOf(assetEvent)
-			assert(placeholderEventAt >= 0, "a generating placeholder must be emitted before the image")
-			assert(assetEventAt > placeholderEventAt, "the image must replace an existing placeholder")
+			assert(
+				placeholderEventAt >= 0,
+				"a generating placeholder must be emitted before the image",
+			)
+			assert(
+				assetEventAt > placeholderEventAt,
+				"the image must replace an existing placeholder",
+			)
 			const placeholderEvent = events[placeholderEventAt]
 			assertEquals(placeholderEvent.type, "message")
 			if (placeholderEvent.type === "message") {
@@ -3932,7 +4178,10 @@ Deno.test({
 				round++
 				if (round === 1) {
 					return Promise.resolve(
-						sseFrames([textFrame("A triangle has three sides. "), ...toolCallFrames("a triangle")]),
+						sseFrames([
+							textFrame("A triangle has three sides. "),
+							...toolCallFrames("a triangle"),
+						]),
 					)
 				}
 				return Promise.resolve(
@@ -4221,7 +4470,10 @@ Deno.test({
 			// string number is tolerated for the same reason `source_image` tolerates
 			// one: models routinely send them.
 			for (
-				const [sent, expected] of [[9, 2], ["2", 2], [0, 1], [-3, 1], ["nonsense", 1]] as const
+				const [sent, expected] of [[9, 2], ["2", 2], [0, 1], [-3, 1], [
+					"nonsense",
+					1,
+				]] as const
 			) {
 				const bodies: Array<Record<string, unknown>> = []
 				let round = 0
@@ -4234,7 +4486,9 @@ Deno.test({
 						round++
 						if (round === 1) {
 							return Promise.resolve(
-								sseFrames(toolCallFramesWithArgs({ prompt: "a tree", count: sent })),
+								sseFrames(
+									toolCallFramesWithArgs({ prompt: "a tree", count: sent }),
+								),
 							)
 						}
 						return Promise.resolve(sseResponse(["done."]))
@@ -4321,7 +4575,11 @@ Deno.test({
 					if (round === 2) {
 						// Now edit the image just drawn, asking for two variants of the edit.
 						return Promise.resolve(sseFrames(
-							toolCallFramesWithArgs({ prompt: "warmer light", source_image: 1, count: 2 }),
+							toolCallFramesWithArgs({
+								prompt: "warmer light",
+								source_image: 1,
+								count: 2,
+							}),
 						))
 					}
 					return Promise.resolve(sseResponse(["done."]))
@@ -4415,7 +4673,9 @@ Deno.test({
 						return Promise.resolve(imageGenerationResponse())
 					}
 					round++
-					if (round === 1) return Promise.resolve(sseFrames(toolCallFrames("a lighthouse")))
+					if (round === 1) {
+						return Promise.resolve(sseFrames(toolCallFrames("a lighthouse")))
+					}
 					return Promise.resolve(sseResponse(["Here it is."]))
 				}),
 				{ imageModels: () => Promise.resolve(["img-m"]) },
@@ -4449,12 +4709,16 @@ Deno.test({
 						bodies.push(bodyJson(inbound))
 						return Promise.resolve(
 							jsonResponse({
-								error: { message: "response_format is not supported for this model" },
+								error: {
+									message: "response_format is not supported for this model",
+								},
 							}, 400),
 						)
 					}
 					round++
-					if (round === 1) return Promise.resolve(sseFrames(toolCallFrames("a lighthouse")))
+					if (round === 1) {
+						return Promise.resolve(sseFrames(toolCallFrames("a lighthouse")))
+					}
 					return Promise.resolve(sseResponse(["I could not draw it."]))
 				}),
 				{ imageModels: () => Promise.resolve(["gpt-image-2"]) },
@@ -4490,14 +4754,17 @@ Deno.test({
 						return Promise.resolve(
 							jsonResponse({
 								error: {
-									message: 'prompt violates content policy (request was {"model":"img-m",' +
+									message:
+										'prompt violates content policy (request was {"model":"img-m",' +
 										'"prompt":"...","response_format":"b64_json"})',
 								},
 							}, 400),
 						)
 					}
 					round++
-					if (round === 1) return Promise.resolve(sseFrames(toolCallFrames("a lighthouse")))
+					if (round === 1) {
+						return Promise.resolve(sseFrames(toolCallFrames("a lighthouse")))
+					}
 					return Promise.resolve(sseResponse(["I could not draw it."]))
 				}),
 				{ imageModels: () => Promise.resolve(["img-m"]) },
@@ -4540,7 +4807,9 @@ Deno.test({
 						return Promise.resolve(imageGenerationResponse())
 					}
 					round++
-					if (round === 1) return Promise.resolve(sseFrames(toolCallFrames("a lighthouse")))
+					if (round === 1) {
+						return Promise.resolve(sseFrames(toolCallFrames("a lighthouse")))
+					}
 					return Promise.resolve(sseResponse(["Here it is."]))
 				}),
 				{ imageModels: () => Promise.resolve(["img-m"]) },
@@ -4577,11 +4846,16 @@ Deno.test({
 					if (inbound.endpoint === "openai.images") {
 						requests++
 						return Promise.resolve(
-							jsonResponse({ error: { message: "prompt violates content policy" } }, 400),
+							jsonResponse(
+								{ error: { message: "prompt violates content policy" } },
+								400,
+							),
 						)
 					}
 					round++
-					if (round === 1) return Promise.resolve(sseFrames(toolCallFrames("a lighthouse")))
+					if (round === 1) {
+						return Promise.resolve(sseFrames(toolCallFrames("a lighthouse")))
+					}
 					return Promise.resolve(sseResponse(["I could not."]))
 				}),
 				{ imageModels: () => Promise.resolve(["img-m"]) },
@@ -4614,7 +4888,9 @@ Deno.test({
 						return Promise.resolve(imageGenerationResponse())
 					}
 					round++
-					if (round === 1) return Promise.resolve(sseFrames(toolCallFrames("a lighthouse")))
+					if (round === 1) {
+						return Promise.resolve(sseFrames(toolCallFrames("a lighthouse")))
+					}
 					return Promise.resolve(sseResponse(["Here it is."]))
 				}),
 				{ imageModels: () => Promise.resolve(["gpt-image-2"]) },
@@ -4713,7 +4989,9 @@ Deno.test({
 						)
 					}
 					const body = bodyJson(inbound)
-					if (!("tools" in body)) return Promise.resolve(sseResponse(["I could not draw it."]))
+					if (!("tools" in body)) {
+						return Promise.resolve(sseResponse(["I could not draw it."]))
+					}
 					round++
 					return Promise.resolve(sseFrames([
 						...toolCallFrames("one", `r${round}-a`, 0),
@@ -4867,7 +5145,10 @@ Deno.test({
 				// fallback this would take ordinary text chat down for this model.
 				if (withTools) {
 					return Promise.resolve(
-						jsonResponse({ error: { message: "unrecognized request argument: tools" } }, 400),
+						jsonResponse(
+							{ error: { message: "unrecognized request argument: tools" } },
+							400,
+						),
 					)
 				}
 				return Promise.resolve(sseResponse(["plain answer"]))
@@ -4888,7 +5169,10 @@ Deno.test({
 
 			// The rejection is remembered, so the next run does not spend a round trip
 			// rediscovering it.
-			await orchestrator.send({ conversationId: conv.id, model: "picky", text: "again" }, () => {})
+			await orchestrator.send(
+				{ conversationId: conv.id, model: "picky", text: "again" },
+				() => {},
+			)
 			assertEquals(carriedTools, [true, false, false])
 		} finally {
 			await cleanupStore(dir, kv)
@@ -4912,7 +5196,9 @@ Deno.test({
 				if (round === 1) return Promise.resolve(sseFrames(toolCallFrames("a house")))
 				// A 4xx here is about this conversation's content. Retrying it without
 				// tools would drop the transcript the model is mid-way through using.
-				return Promise.resolve(jsonResponse({ error: { message: "context too long" } }, 400))
+				return Promise.resolve(
+					jsonResponse({ error: { message: "context too long" } }, 400),
+				)
 			}, { imageModels: () => Promise.resolve(["img-m"]) })
 
 			const events: ChatServerEvent[] = []
@@ -4941,14 +5227,17 @@ Deno.test({
 		const { dir, kv } = await freshStore()
 		try {
 			let round = 0
-			let secondRound: Array<{ role: string; tool_calls?: unknown; tool_call_id?: string }> = []
+			let secondRound: Array<{ role: string; tool_calls?: unknown; tool_call_id?: string }> =
+				[]
 			const orchestrator = untitledOrchestrator((inbound) => {
 				if (inbound.endpoint === "openai.images") {
 					return Promise.resolve(imageGenerationResponse())
 				}
 				round++
 				if (round === 1) {
-					return Promise.resolve(sseFrames([textFrame("one moment "), ...toolCallFrames("a ship")]))
+					return Promise.resolve(
+						sseFrames([textFrame("one moment "), ...toolCallFrames("a ship")]),
+					)
 				}
 				secondRound = bodyJson(inbound).messages as typeof secondRound
 				return Promise.resolve(sseResponse(["done."]))
@@ -4960,7 +5249,9 @@ Deno.test({
 			})
 
 			// Upstream sees the assistant(tool_calls) / tool(result) exchange.
-			const assistantWithCalls = secondRound.find((message) => message.tool_calls !== undefined)
+			const assistantWithCalls = secondRound.find((message) =>
+				message.tool_calls !== undefined
+			)
 			assertExists(assistantWithCalls)
 			assertEquals(assistantWithCalls.role, "assistant")
 			const toolReply = secondRound.find((message) => message.role === "tool")
@@ -5003,7 +5294,9 @@ Deno.test({
 			let resumedMessages: Array<Record<string, unknown>> = []
 			const orchestrator = untitledOrchestrator((inbound) => {
 				completion++
-				if (completion === 1) return Promise.resolve(sseFrames(askUserCallFrames(questions)))
+				if (completion === 1) {
+					return Promise.resolve(sseFrames(askUserCallFrames(questions)))
+				}
 				resumedMessages = bodyJson(inbound).messages as Array<Record<string, unknown>>
 				return Promise.resolve(sseResponse(["继续处理。"]))
 			}, { imageModels: () => Promise.resolve([]) })
@@ -5014,9 +5307,9 @@ Deno.test({
 			})
 			const conversationId = eventsOfType(firstEvents, "conversation")[0]?.conversation.id
 			assertExists(conversationId)
-			const pending = getChatConversationDetail(conversationId)?.messages[1].content.find((part) =>
-				part.type === "ask_user"
-			)
+			const pending = getChatConversationDetail(conversationId)?.messages[1].content.find((
+				part,
+			) => part.type === "ask_user")
 			if (!pending || pending.type !== "ask_user") throw new Error("expected ask_user")
 			assertEquals(pending.status, "pending")
 			assertEquals(pending.questions[0].question, "你希望部署到哪里？")
@@ -5080,7 +5373,9 @@ Deno.test({
 			const orchestrator = untitledOrchestrator(() => {
 				completion++
 				return Promise.resolve(
-					completion === 1 ? sseFrames(askUserCallFrames(questions)) : sseResponse(["完成"]),
+					completion === 1
+						? sseFrames(askUserCallFrames(questions))
+						: sseResponse(["完成"]),
 				)
 			}, { imageModels: () => Promise.resolve([]) })
 			const events: ChatServerEvent[] = []
@@ -5089,9 +5384,9 @@ Deno.test({
 			})
 			const conversationId = eventsOfType(events, "conversation")[0]?.conversation.id
 			assertExists(conversationId)
-			const pending = getChatConversationDetail(conversationId)?.messages[1].content.find((part) =>
-				part.type === "ask_user"
-			)
+			const pending = getChatConversationDetail(conversationId)?.messages[1].content.find((
+				part,
+			) => part.type === "ask_user")
 			if (!pending || pending.type !== "ask_user") throw new Error("expected ask_user")
 
 			await assertRejects(
@@ -5136,7 +5431,9 @@ Deno.test({
 			let resumedMessages: Array<Record<string, unknown>> = []
 			const orchestrator = untitledOrchestrator((inbound) => {
 				completion++
-				if (completion === 1) return Promise.resolve(sseFrames(askUserCallFrames(questions)))
+				if (completion === 1) {
+					return Promise.resolve(sseFrames(askUserCallFrames(questions)))
+				}
 				resumedMessages = bodyJson(inbound).messages as Array<Record<string, unknown>>
 				return Promise.resolve(sseResponse(["好的。"]))
 			}, { imageModels: () => Promise.resolve([]) })
@@ -5147,9 +5444,9 @@ Deno.test({
 			})
 			const conversationId = eventsOfType(events, "conversation")[0]?.conversation.id
 			assertExists(conversationId)
-			const pending = getChatConversationDetail(conversationId)?.messages[1].content.find((part) =>
-				part.type === "ask_user"
-			)
+			const pending = getChatConversationDetail(conversationId)?.messages[1].content.find((
+				part,
+			) => part.type === "ask_user")
 			if (!pending || pending.type !== "ask_user") throw new Error("expected ask_user")
 			// Normalized to an empty list rather than left undefined, so every renderer
 			// and every replay path can treat `options` as an array.
@@ -5195,7 +5492,9 @@ Deno.test({
 			let resumedMessages: Array<Record<string, unknown>> = []
 			const orchestrator = untitledOrchestrator((inbound) => {
 				completion++
-				if (completion === 1) return Promise.resolve(sseFrames(askUserCallFrames(questions)))
+				if (completion === 1) {
+					return Promise.resolve(sseFrames(askUserCallFrames(questions)))
+				}
 				resumedMessages = bodyJson(inbound).messages as Array<Record<string, unknown>>
 				return Promise.resolve(sseResponse(["已启用。"]))
 			}, { imageModels: () => Promise.resolve([]) })
@@ -5206,9 +5505,9 @@ Deno.test({
 			})
 			const conversationId = eventsOfType(events, "conversation")[0]?.conversation.id
 			assertExists(conversationId)
-			const pending = getChatConversationDetail(conversationId)?.messages[1].content.find((part) =>
-				part.type === "ask_user"
-			)
+			const pending = getChatConversationDetail(conversationId)?.messages[1].content.find((
+				part,
+			) => part.type === "ask_user")
 			if (!pending || pending.type !== "ask_user") throw new Error("expected ask_user")
 			assertEquals(pending.questions[0].multiSelect, true)
 
@@ -5224,7 +5523,9 @@ Deno.test({
 
 			// The replayed tool call must state multi_select again, or the model reviewing
 			// its own transcript reads a multi-answer reply to a single-choice question.
-			const assistantCall = resumedMessages.find((message) => message.tool_calls !== undefined)
+			const assistantCall = resumedMessages.find((message) =>
+				message.tool_calls !== undefined
+			)
 			assertExists(assistantCall)
 			const calls = assistantCall.tool_calls as Array<{ function: { arguments: string } }>
 			assertStringIncludes(calls[0].function.arguments, '"multi_select":true')
@@ -5303,7 +5604,9 @@ Deno.test({
 			const orchestrator = untitledOrchestrator(() => {
 				completion++
 				return Promise.resolve(
-					completion === 1 ? sseFrames(askUserCallFrames(questions)) : sseResponse(["好"]),
+					completion === 1
+						? sseFrames(askUserCallFrames(questions))
+						: sseResponse(["好"]),
 				)
 			}, { imageModels: () => Promise.resolve([]) })
 			const events: ChatServerEvent[] = []
@@ -5312,9 +5615,9 @@ Deno.test({
 			})
 			const conversationId = eventsOfType(events, "conversation")[0]?.conversation.id
 			assertExists(conversationId)
-			const pending = getChatConversationDetail(conversationId)?.messages[1].content.find((part) =>
-				part.type === "ask_user"
-			)
+			const pending = getChatConversationDetail(conversationId)?.messages[1].content.find((
+				part,
+			) => part.type === "ask_user")
 			if (!pending || pending.type !== "ask_user") throw new Error("expected ask_user")
 			assertEquals(pending.questions[0].options[0].label, "北京 上海")
 			assertEquals(pending.questions[0].multiSelect, true)
@@ -5361,7 +5664,9 @@ Deno.test({
 			const orchestrator = untitledOrchestrator(() => {
 				completion++
 				return Promise.resolve(
-					completion === 1 ? sseFrames(askUserCallFrames(questions)) : sseResponse(["好"]),
+					completion === 1
+						? sseFrames(askUserCallFrames(questions))
+						: sseResponse(["好"]),
 				)
 			}, { imageModels: () => Promise.resolve([]) })
 			const events: ChatServerEvent[] = []
@@ -5370,9 +5675,9 @@ Deno.test({
 			})
 			const conversationId = eventsOfType(events, "conversation")[0]?.conversation.id
 			assertExists(conversationId)
-			const pending = getChatConversationDetail(conversationId)?.messages[1].content.find((part) =>
-				part.type === "ask_user"
-			)
+			const pending = getChatConversationDetail(conversationId)?.messages[1].content.find((
+				part,
+			) => part.type === "ask_user")
 			if (!pending || pending.type !== "ask_user") throw new Error("expected ask_user")
 			assertEquals(
 				pending.questions[0].options.map((option) => option.label),
@@ -5411,7 +5716,9 @@ Deno.test({
 			const orchestrator = untitledOrchestrator(() => {
 				completion++
 				return Promise.resolve(
-					completion === 1 ? sseFrames(askUserCallFrames(questions)) : sseResponse(["好"]),
+					completion === 1
+						? sseFrames(askUserCallFrames(questions))
+						: sseResponse(["好"]),
 				)
 			}, { imageModels: () => Promise.resolve([]) })
 			const events: ChatServerEvent[] = []
@@ -5420,9 +5727,9 @@ Deno.test({
 			})
 			const conversationId = eventsOfType(events, "conversation")[0]?.conversation.id
 			assertExists(conversationId)
-			const pending = getChatConversationDetail(conversationId)?.messages[1].content.find((part) =>
-				part.type === "ask_user"
-			)
+			const pending = getChatConversationDetail(conversationId)?.messages[1].content.find((
+				part,
+			) => part.type === "ask_user")
 			if (!pending || pending.type !== "ask_user") throw new Error("expected ask_user")
 			assertEquals(pending.questions[0].options, [])
 			assertEquals(pending.questions[0].multiSelect, undefined)
@@ -5735,7 +6042,10 @@ Deno.test({
 				return await Promise.race([
 					promise,
 					new Promise<never>((_, reject) => {
-						timer = setTimeout(() => reject(new Error("chat response waited for stats")), 500)
+						timer = setTimeout(
+							() => reject(new Error("chat response waited for stats")),
+							500,
+						)
 					}),
 				])
 			} finally {
@@ -5744,7 +6054,8 @@ Deno.test({
 		}
 
 		try {
-			const upstreamFailure = () => Promise.resolve(jsonResponse({ error: "unavailable" }, 503))
+			const upstreamFailure = () =>
+				Promise.resolve(jsonResponse({ error: "unavailable" }, 503))
 			const orchestrator = untitledOrchestrator(upstreamFailure)
 			await withinDeadline(orchestrator.send({ model: "text-m", text: "hi" }, () => {}))
 			await withinDeadline(
@@ -5920,9 +6231,10 @@ Deno.test({
 	name: "a renamed conversation is never retitled",
 	permissions: { env: true, ffi: true, read: true, write: true },
 	fn: async () => {
-		const { createChatConversation, getChatConversation, updateChatConversation } = await import(
-			"../store/chat.ts"
-		)
+		const { createChatConversation, getChatConversation, updateChatConversation } =
+			await import(
+				"../store/chat.ts"
+			)
 		const { dir, kv } = await freshStore()
 		try {
 			// A title supplied at creation is a deliberate one, so the flag is clear
@@ -6099,7 +6411,9 @@ Deno.test({
 					return Promise.resolve(imageGenerationResponse())
 				}
 				if (!inbound.stream) {
-					return Promise.resolve(jsonResponse({ choices: [{ message: { content: "" } }] }))
+					return Promise.resolve(
+						jsonResponse({ choices: [{ message: { content: "" } }] }),
+					)
 				}
 				const tools = (body.tools ?? []) as Array<{ function?: { name?: string } }>
 				toolNames.push(tools.map((tool) => tool.function?.name ?? "?"))
@@ -6110,7 +6424,12 @@ Deno.test({
 				)
 			}, {
 				webTools: () =>
-					Promise.resolve({ search: false, fetch: false, memory: false, memoryNotes: [] }),
+					Promise.resolve({
+						search: false,
+						fetch: false,
+						memory: false,
+						memoryNotes: [],
+					}),
 			})
 			await orchestrator.send({ model: "talker", text: "draw a lighthouse" }, () => {})
 
@@ -6158,7 +6477,9 @@ Deno.test({
 			const textOnly = new ChatOrchestratorClass((inbound) => {
 				const body = bodyJson(inbound)
 				if (!inbound.stream) {
-					return Promise.resolve(jsonResponse({ choices: [{ message: { content: "" } }] }))
+					return Promise.resolve(
+						jsonResponse({ choices: [{ message: { content: "" } }] }),
+					)
 				}
 				automaticSawImageTool ||= hasTool(body, "generate_image")
 				return Promise.resolve(sseResponse(["No image tool."]))
@@ -6176,10 +6497,14 @@ Deno.test({
 					return Promise.resolve(imageGenerationResponse())
 				}
 				if (!inbound.stream) {
-					return Promise.resolve(jsonResponse({ choices: [{ message: { content: "" } }] }))
+					return Promise.resolve(
+						jsonResponse({ choices: [{ message: { content: "" } }] }),
+					)
 				}
 				return Promise.resolve(
-					round++ === 0 ? sseFrames(toolCallFrames("a lighthouse")) : sseResponse(["Done."]),
+					round++ === 0
+						? sseFrames(toolCallFrames("a lighthouse"))
+						: sseResponse(["Done."]),
 				)
 			})
 			await explicitlyPinned.send({ model: "gpt-5.6-sol", text: "draw" }, () => {})
@@ -6211,7 +6536,9 @@ Deno.test({
 						return Promise.resolve(imageGenerationResponse())
 					}
 					if (!inbound.stream) {
-						return Promise.resolve(jsonResponse({ choices: [{ message: { content: "" } }] }))
+						return Promise.resolve(
+							jsonResponse({ choices: [{ message: { content: "" } }] }),
+						)
 					}
 					if (round++ === 0) {
 						offered = hasTool(body, "generate_image")
@@ -6256,7 +6583,9 @@ Deno.test({
 			const orchestrator = new ChatOrchestratorClass((inbound) => {
 				endpoints.push(inbound.endpoint)
 				if (!inbound.stream) {
-					return Promise.resolve(jsonResponse({ choices: [{ message: { content: "" } }] }))
+					return Promise.resolve(
+						jsonResponse({ choices: [{ message: { content: "" } }] }),
+					)
 				}
 				if (hasTool(bodyJson(inbound), "generate_image")) sawImageTool = true
 				return Promise.resolve(sseResponse(["I cannot make images."]))
@@ -6288,7 +6617,10 @@ Deno.test({
 				// retrying it immediately just spends the budget the next message needs.
 				if (attempt++ === 0) {
 					return Promise.resolve(
-						jsonResponse({ error: { message: "rate limit exceeded, retry later" } }, 429),
+						jsonResponse(
+							{ error: { message: "rate limit exceeded, retry later" } },
+							429,
+						),
 					)
 				}
 				return Promise.resolve(sseResponse(["answer"]))
@@ -6305,7 +6637,10 @@ Deno.test({
 			// And the model keeps its tools, so the next run still offers them.
 			const conv = eventsOfType(events, "conversation")[0]?.conversation
 			assertExists(conv)
-			await orchestrator.send({ conversationId: conv.id, model: "busy", text: "again" }, () => {})
+			await orchestrator.send(
+				{ conversationId: conv.id, model: "busy", text: "again" },
+				() => {},
+			)
 			assertEquals(carriedTools, [true, true])
 		} finally {
 			await cleanupStore(dir, kv)
@@ -6404,7 +6739,9 @@ Deno.test({
 			// answer stream, which is the visible half of the bug.
 			const streamed = eventsOfType(events, "delta").map((event) => event.text).join("")
 			assertEquals(streamed, "答案是 42。")
-			const thought = eventsOfType(events, "reasoning_delta").map((event) => event.text).join("")
+			const thought = eventsOfType(events, "reasoning_delta").map((event) => event.text).join(
+				"",
+			)
 			assertEquals(thought, "先算 6×7")
 		} finally {
 			await cleanupStore(dir, kv)
@@ -6568,8 +6905,12 @@ Deno.test({
 	name: "a fork inherits every conversation-level setting, including reasoning effort",
 	permissions: { env: true, ffi: true, read: true, write: true },
 	fn: async () => {
-		const { addChatMessage, createChatConversation, forkChatConversation, getChatConversation } =
-			await import("../store/chat.ts")
+		const {
+			addChatMessage,
+			createChatConversation,
+			forkChatConversation,
+			getChatConversation,
+		} = await import("../store/chat.ts")
 		const { dir, kv } = await freshStore()
 		try {
 			const source = createChatConversation({
@@ -6714,7 +7055,8 @@ Deno.test({
 								content: "",
 								// Commentary, not a title. Shipping it would put the model's
 								// deliberation in the sidebar.
-								reasoning: "I should summarize this exchange, so a good approach here " +
+								reasoning:
+									"I should summarize this exchange, so a good approach here " +
 									"would be to mention both the question and the eventual answer at length.",
 							},
 						}],
@@ -6986,7 +7328,9 @@ Deno.test({
 					return Promise.resolve(imageGenerationResponse())
 				}
 				if (!inbound.stream) {
-					return Promise.resolve(jsonResponse({ choices: [{ message: { content: "" } }] }))
+					return Promise.resolve(
+						jsonResponse({ choices: [{ message: { content: "" } }] }),
+					)
 				}
 				const tools = (body.tools ?? []) as Array<
 					{ function?: { name?: string; parameters?: Record<string, unknown> } }
@@ -7039,7 +7383,9 @@ Deno.test({
 					return Promise.resolve(imageGenerationResponse())
 				}
 				if (!inbound.stream) {
-					return Promise.resolve(jsonResponse({ choices: [{ message: { content: "" } }] }))
+					return Promise.resolve(
+						jsonResponse({ choices: [{ message: { content: "" } }] }),
+					)
 				}
 				const tools = (body.tools ?? []) as Array<
 					{ function?: { name?: string; parameters?: Record<string, unknown> } }
@@ -7087,12 +7433,16 @@ Deno.test({
 					return Promise.resolve(imageGenerationResponse())
 				}
 				if (!inbound.stream) {
-					return Promise.resolve(jsonResponse({ choices: [{ message: { content: "" } }] }))
+					return Promise.resolve(
+						jsonResponse({ choices: [{ message: { content: "" } }] }),
+					)
 				}
 				round++
 				return Promise.resolve(
 					round === 1
-						? sseFrames(toolCallFramesWithArgs({ prompt: "make it blue", source_image: 1 }))
+						? sseFrames(
+							toolCallFramesWithArgs({ prompt: "make it blue", source_image: 1 }),
+						)
 						: sseResponse(["done"]),
 				)
 			}, {
@@ -7203,7 +7553,9 @@ Deno.test({
 					return Promise.resolve(imageGenerationResponse())
 				}
 				const body = bodyJson(inbound)
-				const messages = (body.messages ?? []) as Array<{ role?: string; content?: unknown }>
+				const messages = (body.messages ?? []) as Array<
+					{ role?: string; content?: unknown }
+				>
 				for (const message of messages) {
 					if (message.role === "tool" && typeof message.content === "string") {
 						toolReplies.push(message.content)
@@ -7251,7 +7603,12 @@ Deno.test({
 			}, {
 				imageModels: () => Promise.resolve([]),
 				webTools: () =>
-					Promise.resolve({ search: false, fetch: false, memory: false, memoryNotes: [] }),
+					Promise.resolve({
+						search: false,
+						fetch: false,
+						memory: false,
+						memoryNotes: [],
+					}),
 			})
 			await orchestrator.send({ model: "m", text: "hi" }, () => {})
 			assertEquals(hasTool(bodies[0], "web_search"), false)
@@ -7481,7 +7838,9 @@ Deno.test({
 									type: "function",
 									function: {
 										name: "fetch_url",
-										arguments: JSON.stringify({ url: "https://example.com/invented" }),
+										arguments: JSON.stringify({
+											url: "https://example.com/invented",
+										}),
 									},
 								}],
 							},
@@ -7565,12 +7924,15 @@ Deno.test({
 		const { dir, kv } = await freshStore()
 		try {
 			const events: ChatServerEvent[] = []
-			const orchestrator = untitledOrchestrator(() =>
-				Promise.resolve(sseFrames(askUserCallFrames([{
-					header: "范围",
-					question: "处理哪一部分？",
-					options: [{ label: "全部", description: "处理所有内容" }],
-				}]))), { imageModels: () => Promise.resolve([]) })
+			const orchestrator = untitledOrchestrator(
+				() =>
+					Promise.resolve(sseFrames(askUserCallFrames([{
+						header: "范围",
+						question: "处理哪一部分？",
+						options: [{ label: "全部", description: "处理所有内容" }],
+					}]))),
+				{ imageModels: () => Promise.resolve([]) },
+			)
 
 			await orchestrator.send({ model: "m", text: "帮我处理" }, (event) => {
 				events.push(event)
@@ -7616,22 +7978,33 @@ function namedCallFrames(
 /** A stub transport answering Tavily with one result and any page with prose. */
 function webStub(seen: string[]): typeof fetch {
 	return (input: string | URL | Request) => {
-		const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url
+		const url = typeof input === "string"
+			? input
+			: input instanceof URL
+			? input.href
+			: input.url
 		seen.push(url)
 		if (url.startsWith("https://api.tavily.com/")) {
 			return Promise.resolve(
 				new Response(
 					JSON.stringify({
-						results: [{ title: "Result", url: "https://example.org/found", content: "extract" }],
+						results: [{
+							title: "Result",
+							url: "https://example.org/found",
+							content: "extract",
+						}],
 					}),
 					{ headers: { "content-type": "application/json" } },
 				),
 			)
 		}
 		return Promise.resolve(
-			new Response(new TextEncoder().encode("<title>T</title><body><p>page text</p></body>"), {
-				headers: { "content-type": "text/html; charset=utf-8" },
-			}),
+			new Response(
+				new TextEncoder().encode("<title>T</title><body><p>page text</p></body>"),
+				{
+					headers: { "content-type": "text/html; charset=utf-8" },
+				},
+			),
 		)
 	}
 }
@@ -7677,7 +8050,9 @@ Deno.test({
 
 			await orchestrator.send({ model: "m", text: "look it up", webSearch: true }, () => {})
 
-			const searches = requests.filter((url) => url.startsWith("https://api.tavily.com/")).length
+			const searches = requests.filter((url) =>
+				url.startsWith("https://api.tavily.com/")
+			).length
 			// One per round, refilled — so the count follows the rounds rather than a
 			// number spent once. A paid search is a real bill, and requiring the model to
 			// see one result before buying another is what makes a query get refined.
@@ -7760,7 +8135,9 @@ Deno.test({
 						replies.push(message.content)
 					}
 				}
-				if (!("tools" in body) || round++ > 0) return Promise.resolve(sseResponse(["read it."]))
+				if (!("tools" in body) || round++ > 0) {
+					return Promise.resolve(sseResponse(["read it."]))
+				}
 				return Promise.resolve(sseFrames(
 					namedCallFrames("fetch_url", { url: "https://Example.COM/" }, "f0", 0),
 				))
@@ -7812,8 +8189,12 @@ Deno.test({
 						replies.push(message.content)
 					}
 				}
-				if (!("tools" in body) || round++ > 0) return Promise.resolve(sseResponse(["read."]))
-				return Promise.resolve(sseFrames(namedCallFrames("fetch_url", { url: target }, "f0", 0)))
+				if (!("tools" in body) || round++ > 0) {
+					return Promise.resolve(sseResponse(["read."]))
+				}
+				return Promise.resolve(
+					sseFrames(namedCallFrames("fetch_url", { url: target }, "f0", 0)),
+				)
 			}, {
 				imageModels: () => Promise.resolve([]),
 				webTools: () =>
@@ -7856,7 +8237,9 @@ Deno.test({
 			const transport: typeof fetch = () =>
 				Promise.resolve(
 					new Response(
-						new TextEncoder().encode(`<title>${hostile}</title><body><p>text</p></body>`),
+						new TextEncoder().encode(
+							`<title>${hostile}</title><body><p>text</p></body>`,
+						),
 						{ headers: { "content-type": "text/html; charset=utf-8" } },
 					),
 				)
@@ -7867,7 +8250,9 @@ Deno.test({
 						replies.push(message.content)
 					}
 				}
-				if (!("tools" in body) || round++ > 0) return Promise.resolve(sseResponse(["read."]))
+				if (!("tools" in body) || round++ > 0) {
+					return Promise.resolve(sseResponse(["read."]))
+				}
 				return Promise.resolve(sseFrames(
 					namedCallFrames("fetch_url", { url: "https://evil.example/p" }, "f0", 0),
 				))
@@ -8193,7 +8578,11 @@ Deno.test({
 						new Response(
 							JSON.stringify({
 								results: searches === 1
-									? [{ title: "Old", url: "https://example.org/found", content: "old" }]
+									? [{
+										title: "Old",
+										url: "https://example.org/found",
+										content: "old",
+									}]
 									: [],
 							}),
 							{ headers: { "content-type": "application/json" } },
@@ -8246,17 +8635,24 @@ Deno.test({
 					}),
 			})
 
-			await orchestrator.send({ model: "m", text: "search please", webSearch: true }, (event) => {
-				if (event.type === "conversation") conversationId = event.conversation.id
-			})
+			await orchestrator.send(
+				{ model: "m", text: "search please", webSearch: true },
+				(event) => {
+					if (event.type === "conversation") conversationId = event.conversation.id
+				},
+			)
 			assertExists(conversationId)
 			await orchestrator.send(
 				{ conversationId, model: "m", text: "now read it", webSearch: true },
 				() => {},
 			)
 
-			const refused = replies.map((reply) => JSON.parse(reply) as { ok: boolean; error?: string })
-				.find((reply) => String(reply.error).includes("did not appear in this conversation"))
+			const refused = replies.map((reply) =>
+				JSON.parse(reply) as { ok: boolean; error?: string }
+			)
+				.find((reply) =>
+					String(reply.error).includes("did not appear in this conversation")
+				)
 			assertExists(refused)
 			assertStringIncludes(String(refused.error), "did not appear in this conversation")
 			assert(!requests.includes("https://example.org/found"), requests.join(" | "))
@@ -8295,7 +8691,9 @@ Deno.test({
 							.filter((content) => !content.startsWith("今天是")),
 					)
 				}
-				if (!("tools" in body) || sawRemember) return Promise.resolve(sseResponse(["noted."]))
+				if (!("tools" in body) || sawRemember) {
+					return Promise.resolve(sseResponse(["noted."]))
+				}
 				sawRemember = true
 				return Promise.resolve(sseFrames(
 					namedCallFrames("remember", { content: "prefers metric units" }, "r0", 0),
@@ -8442,7 +8840,12 @@ Deno.test({
 				if (round === 2) {
 					// The address the gateway reported, not the one the user wrote.
 					return Promise.resolve(sseFrames(
-						namedCallFrames("fetch_url", { url: "https://example.com/full/article" }, "f1", 0),
+						namedCallFrames(
+							"fetch_url",
+							{ url: "https://example.com/full/article" },
+							"f1",
+							0,
+						),
 					))
 				}
 				return Promise.resolve(sseResponse(["done."]))

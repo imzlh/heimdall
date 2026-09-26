@@ -1,0 +1,11 @@
+{
+	"id": "frontend-insights",
+	"name": "Frontend Insights",
+	"description": "在管理控制台中提供可扩展的前端运行概览面板",
+	"version": "1.0.0",
+	"apiVersion": "1",
+	"roles": ["ui"],
+	"config": { "fields": [] },
+	"trust": "in-process",
+	"entry": "./mod.ts"
+}

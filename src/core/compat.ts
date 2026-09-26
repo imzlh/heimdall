@@ -286,6 +286,10 @@ export interface ValidationResult {
  *   2. An Anthropic source with no manual model list that is neither backed by
  *      an OpenAI sibling nor fully compatible (enumerable) → reject.
  *   3. At least one protocol must be servable.
+ *
+ * Channels bound to a source plugin are validated by that plugin first (see
+ * `SourceContribution.validateChannel`); this generic rule set only runs for
+ * channels on the kernel's built-in HTTP source.
  */
 export function validateChannel(
 	channel: Channel,
@@ -342,7 +346,8 @@ function defaultEndpoints(protocol: WireProtocol): EndpointSupport {
 function hasInferenceEndpoint(protocol: WireProtocol, endpoints: EndpointSupport): boolean {
 	return protocol === "openai"
 		? Boolean(
-			endpoints.chat || endpoints.completions || endpoints.responses || endpoints.embeddings ||
+			endpoints.chat || endpoints.completions || endpoints.responses ||
+				endpoints.embeddings ||
 				endpoints.images || endpoints.imageEdits,
 		)
 		: Boolean(endpoints.messages)
@@ -515,7 +520,10 @@ export function explainRoute(
 	// how it is decided: a split-origin channel can be unreachable on one protocol
 	// and merely missing the endpoint on the other.
 	if (!channel.enabled) {
-		return { route: null, rejections: order.map((protocol) => ({ protocol, reason: "disabled" })) }
+		return {
+			route: null,
+			rejections: order.map((protocol) => ({ protocol, reason: "disabled" })),
+		}
 	}
 
 	const rejections: RouteRejection[] = []

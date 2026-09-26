@@ -17,6 +17,8 @@ import {
 } from "../store/channels.ts"
 import { listCapabilities } from "../store/capabilities.ts"
 import { healthProtocols, isSelectable, promoteExpired, selectionTier } from "./health.ts"
+import { sourceRouteResolverForChannel } from "../plugins/source/index.ts"
+import { recallAffineChannel } from "./affinity.ts"
 
 /**
  * Channel selection.
@@ -270,7 +272,7 @@ export async function selectCandidates(
 export async function selectCandidatesDetailed(
 	inbound: EndpointKind,
 	model: string,
-	options: { imageOperation?: "generations" | "edits" } = {},
+	options: { imageOperation?: "generations" | "edits"; conversationId?: string } = {},
 ): Promise<SelectionResult> {
 	const { channels, capabilities: capsMap, health: healthMap } = await readRouteSnapshot()
 	const now = Date.now()
@@ -313,17 +315,25 @@ export async function selectCandidatesDetailed(
 			// `resolveRoute` may fall through to the sibling when the preferred
 			// protocol cannot serve this endpoint. Filter that result here so the
 			// two passes produce at most one candidate for each actual protocol.
-			const { route, rejections } = explainRoute(
+			const explained = explainRoute(
 				channel,
 				inbound,
 				model,
 				caps,
 				protocol,
 			)
+			// The resolver comes from whatever source plugin the channel binds to;
+			// the kernel never names one. Undefined means the bound plugin is not
+			// loaded, so the channel cannot produce a route at all.
+			const resolver = sourceRouteResolverForChannel(channel)
+			const route = explained.route && resolver
+				? resolver.resolve(channel, inbound, model, caps, protocol)
+				: null
+			const { rejections } = explained
 			if (!route) {
 				// Attributed to the protocol that declined it, which is not necessarily
 				// the one this pass preferred: `explainRoute` tries the sibling too.
-				for (const rejection of rejections) {
+				for (const rejection of rejections ?? []) {
 					if (notedRefusals.has(rejection.reason)) continue
 					notedRefusals.add(rejection.reason)
 					refused.push({
@@ -398,7 +408,34 @@ export async function selectCandidatesDetailed(
 	// Advance the cursor once per selection so successive requests start from a
 	// different channel within each tied pool.
 	rotationCursor = (rotationCursor + 1) % 1_000_000
-	return { candidates: balanced, exclusions: [] }
+	// Conversation affinity: a multi-turn conversation must stay on the channel
+	// that served its earlier turns, or a stateful upstream (ChatHub) loses the
+	// server-side context those turns built. Only reorders — the remembered
+	// channel is moved to the front when it is still a selectable candidate, so
+	// health-based failover to a sibling is untouched. A stateless upstream is
+	// unaffected by which equivalent channel leads.
+	const pinned = await pinAffineChannel(balanced, options.conversationId)
+	return { candidates: pinned, exclusions: [] }
+}
+
+/**
+ * Move the conversation's remembered channel to the front of an already-ranked
+ * candidate list, when it is present. No-op without a conversation id, without a
+ * remembered channel, or when that channel is not among the current candidates
+ * (unhealthy, reconfigured, or gone) — routing then falls back to the balanced
+ * order. Best-effort; a store error leaves the order unchanged.
+ */
+async function pinAffineChannel(
+	candidates: Candidate[],
+	conversationId: string | undefined,
+): Promise<Candidate[]> {
+	if (!conversationId || candidates.length < 2) return candidates
+	const channelId = await recallAffineChannel(conversationId)
+	if (!channelId) return candidates
+	const index = candidates.findIndex((candidate) => candidate.route.channel.id === channelId)
+	if (index <= 0) return candidates
+	const preferred = candidates[index]
+	return [preferred, ...candidates.slice(0, index), ...candidates.slice(index + 1)]
 }
 
 /** Convenience: the single best candidate, or null. */

@@ -151,7 +151,8 @@ export function rememberTool(options: MemoryToolOptions): ChatTool {
 						properties: {
 							content: {
 								type: "string",
-								description: "The fact to remember, in one short sentence, written so it " +
+								description:
+									"The fact to remember, in one short sentence, written so it " +
 									"still makes sense in a conversation months from now.",
 							},
 						},
@@ -214,7 +215,9 @@ export function rememberTool(options: MemoryToolOptions): ChatTool {
 				}
 				// Logged because a failing store looks to a reader like the model
 				// deciding not to remember something they asked it to.
-				log.warn("remember failed", { error: err instanceof Error ? err.message : String(err) })
+				log.warn("remember failed", {
+					error: err instanceof Error ? err.message : String(err),
+				})
 				return {
 					kind: "result",
 					result: toolFailure("the note could not be saved", MAX_TOOL_ERROR_CHARS),
@@ -254,7 +257,8 @@ export function forgetTool(options: MemoryToolOptions): ChatTool {
 								// Enumerated so a number outside the list is a schema violation
 								// rather than a call the tool has to talk the model out of.
 								enum: listed.map((_, index) => index + 1),
-								description: "Which note to delete, by its number in the recorded-notes list.",
+								description:
+									"Which note to delete, by its number in the recorded-notes list.",
 							},
 						},
 						required: ["number"],
@@ -308,7 +312,9 @@ export function forgetTool(options: MemoryToolOptions): ChatTool {
 				}
 				return { kind: "result", result: toolSuccess({ forgotten: note.content }) }
 			} catch (err) {
-				log.warn("forget failed", { error: err instanceof Error ? err.message : String(err) })
+				log.warn("forget failed", {
+					error: err instanceof Error ? err.message : String(err),
+				})
 				return {
 					kind: "result",
 					result: toolFailure("the note could not be deleted", MAX_TOOL_ERROR_CHARS),

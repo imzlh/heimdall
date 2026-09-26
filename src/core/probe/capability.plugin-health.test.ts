@@ -23,14 +23,20 @@ Deno.test({
 	fn: async () => {
 		const originalFetch = globalThis.fetch
 		globalThis.fetch = ((input: RequestInfo | URL) => {
-			const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url
+			const url = typeof input === "string"
+				? input
+				: input instanceof URL
+				? input.href
+				: input.url
 			if (url === "https://provider.example/healthz") {
 				return Promise.resolve(new Response(null, { status: 204 }))
 			}
 			return Promise.resolve(new Response("not found", { status: 404 }))
 		}) as typeof fetch
 		try {
-			const caps = await probeChannel(channel({ health_url: "/healthz", auth_mode: "bearer" }))
+			const caps = await probeChannel(
+				channel({ health_url: "/healthz", auth_mode: "bearer" }),
+			)
 			assertEquals(caps.openai?.reachable, true)
 			assertEquals(caps.openai?.endpoints.chat, false)
 			assertEquals(caps.pluginHealth?.pluginId, "custom-health-probe")
@@ -47,7 +53,11 @@ Deno.test({
 	fn: async () => {
 		const originalFetch = globalThis.fetch
 		globalThis.fetch = ((input: RequestInfo | URL) => {
-			const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url
+			const url = typeof input === "string"
+				? input
+				: input instanceof URL
+				? input.href
+				: input.url
 			if (url === "https://provider.example/healthz") {
 				return Promise.resolve(new Response("maintenance", { status: 503 }))
 			}
@@ -74,7 +84,11 @@ Deno.test({
 	fn: async () => {
 		const originalFetch = globalThis.fetch
 		globalThis.fetch = ((input: RequestInfo | URL) => {
-			const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url
+			const url = typeof input === "string"
+				? input
+				: input instanceof URL
+				? input.href
+				: input.url
 			if (url.endsWith("/v1/models")) {
 				return Promise.resolve(Response.json({ data: [{ id: "standard-model" }] }))
 			}
@@ -98,7 +112,11 @@ Deno.test({
 	fn: async () => {
 		const originalFetch = globalThis.fetch
 		globalThis.fetch = ((input: RequestInfo | URL) => {
-			const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url
+			const url = typeof input === "string"
+				? input
+				: input instanceof URL
+				? input.href
+				: input.url
 			if (url === "https://provider.example/healthz") {
 				return Promise.resolve(new Response(null, { status: 204 }))
 			}
@@ -125,7 +143,11 @@ Deno.test({
 		const originalFetch = globalThis.fetch
 		let healthSignal: AbortSignal | undefined
 		globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
-			const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url
+			const url = typeof input === "string"
+				? input
+				: input instanceof URL
+				? input.href
+				: input.url
 			if (url === "https://provider.example/healthz") {
 				healthSignal = init?.signal ?? undefined
 				assert(healthSignal)

@@ -1,7 +1,245 @@
-import { assert, assertEquals, assertLess } from "@std/assert"
+import { assert, assertEquals, assertExists, assertLess } from "@std/assert"
 import { createPluginsApp } from "./plugins.ts"
 import { closeKv, setKvForTesting } from "../../store/kv.ts"
 import { getBalanceSnapshot, getCheckinState, upsertChannel } from "../../store/channels.ts"
+import {
+	registerBusinessCapability,
+	unregisterBusinessCapability,
+} from "../../plugins/business/index.ts"
+import { registerProtocol, unregisterProtocol } from "../../plugins/protocol/index.ts"
+
+Deno.test("plugin admin surface discovers Phase 8 business capabilities", async () => {
+	const id = `tool.admin-discovery-${crypto.randomUUID()}`
+	registerBusinessCapability({
+		id,
+		role: "tool",
+		invoke: async (input) => input,
+	})
+	const response = await createPluginsApp().request("/")
+	assertEquals(response.status, 200)
+	const body = await response.json()
+	assertEquals(
+		body.businessCapabilities.some(
+			(capability: { id: string; role: string }) =>
+				capability.id === id && capability.role === "tool",
+		),
+		true,
+	)
+})
+
+Deno.test("plugin admin read surface includes persisted lifecycle state", async () => {
+	const kv = await Deno.openKv(":memory:")
+	setKvForTesting(kv)
+	const id = `managed-read-${crypto.randomUUID()}`
+	try {
+		await kv.set(["plugins", "lifecycle", id], {
+			id,
+			packagePath: "file:///plugins/example/",
+			enabled: false,
+			installedAt: "2026-01-01T00:00:00.000Z",
+			updatedAt: "2026-01-02T00:00:00.000Z",
+			lastError: "restore failed",
+		})
+
+		const response = await createPluginsApp().request("/")
+		assertEquals(response.status, 200)
+		const body = await response.json()
+		assertEquals(body.managed, [{
+			id,
+			packagePath: "file:///plugins/example/",
+			enabled: false,
+			installedAt: "2026-01-01T00:00:00.000Z",
+			updatedAt: "2026-01-02T00:00:00.000Z",
+			lastError: "restore failed",
+		}])
+	} finally {
+		closeKv()
+	}
+})
+
+Deno.test("plugin admin surface exposes registry-driven protocol definitions", async () => {
+	const response = await createPluginsApp().request("/protocols")
+	assertEquals(response.status, 200)
+	const body = await response.json()
+	assertEquals(body.protocols.map((protocol: { key: string }) => protocol.key), [
+		"anthropic",
+		"chathub",
+		"openai",
+	])
+	assertEquals(
+		body.protocols.find((protocol: { key: string }) => protocol.key === "openai")
+			.baseUrlPlaceholder,
+		"https://api.openai.com",
+	)
+	assertEquals(
+		body.protocols.find((protocol: { key: string }) => protocol.key === "chathub").compatKey,
+		"openai",
+	)
+})
+
+Deno.test("plugin admin protocol endpoint reflects registered extensions", async () => {
+	registerProtocol({
+		key: "test-protocol",
+		id: "test-protocol",
+		name: "Test Protocol",
+		protocol: "openai",
+		compatKey: "openai",
+		operations: [],
+		plugin: {
+			id: "test-protocol",
+			protocol: "openai",
+			operations: [],
+			parseEndpoint: () => null,
+		},
+	})
+	try {
+		const response = await createPluginsApp().request("/protocols")
+		const body = await response.json()
+		assertEquals(
+			body.protocols.some((protocol: { key: string; name: string }) =>
+				protocol.key === "test-protocol" && protocol.name === "Test Protocol"
+			),
+			true,
+		)
+	} finally {
+		unregisterProtocol("test-protocol")
+	}
+})
+
+Deno.test("plugin admin surface serializes protocol config UI and omits it for built-ins", async () => {
+	registerProtocol({
+		key: "test-protocol-ui",
+		id: "test-protocol-ui",
+		name: "Test Protocol UI",
+		protocol: "openai",
+		compatKey: "openai",
+		operations: [],
+		plugin: {
+			id: "test-protocol-ui",
+			protocol: "openai",
+			operations: [],
+			parseEndpoint: () => null,
+		},
+		ui: { href: "/api/admin/plugins/pkg/assets/setup.html", title: "Setup" },
+	})
+	try {
+		const response = await createPluginsApp().request("/protocols")
+		const body = await response.json()
+		assertEquals(
+			body.protocols.find((protocol: { key: string }) => protocol.key === "test-protocol-ui")
+				.ui,
+			{ href: "/api/admin/plugins/pkg/assets/setup.html", title: "Setup" },
+		)
+		assertEquals(
+			body.protocols.find((protocol: { key: string }) => protocol.key === "openai").ui,
+			undefined,
+		)
+	} finally {
+		unregisterProtocol("test-protocol-ui")
+	}
+})
+
+Deno.test("plugin admin surface reports manifest roles, trust, and contributed protocol", async () => {
+	const response = await createPluginsApp().request("/")
+	assertEquals(response.status, 200)
+	const body = await response.json()
+	const chathub = body.plugins.find((plugin: { id: string }) => plugin.id === "chathub")
+	assertExists(chathub)
+	// An operator deciding whether a package is safe to enable needs more than
+	// its name: what it is allowed to do, how isolated it runs, and which
+	// protocol it contributes.
+	assertEquals(chathub.roles, ["source", "protocol", "authentication", "ui", "account"])
+	assertEquals(chathub.trust, "in-process")
+	assertEquals(chathub.protocolKey, "chathub")
+
+	// A plugin that contributes no protocol simply omits the key.
+	const balance = body.plugins.find((plugin: { id: string }) => plugin.id === "openai-balance")
+	assertExists(balance)
+	assertEquals(balance.protocolKey, undefined)
+	assertEquals(balance.capabilities.balance, true)
+})
+
+Deno.test("plugin admin surface loads registered UI extensions", async () => {
+	const id = "ui.admin.extensions"
+	unregisterBusinessCapability(id)
+	registerBusinessCapability({
+		id,
+		role: "ui",
+		invoke: () =>
+			Promise.resolve([
+				{ id: "diagnostics", title: "Diagnostics", href: "/admin/diagnostics" },
+			]),
+	})
+	try {
+		const response = await createPluginsApp().request("/")
+		assertEquals(response.status, 200)
+		const body = await response.json()
+		assertEquals(body.uiExtensions, [
+			{ id: "diagnostics", title: "Diagnostics", href: "/admin/diagnostics" },
+		])
+	} finally {
+		unregisterBusinessCapability(id)
+	}
+})
+
+Deno.test("plugin admin surface invokes namespaced business capabilities over POST", async () => {
+	const prefix = `captest-${crypto.randomUUID().slice(0, 8)}`
+	const echoId = `${prefix}.echo`
+	registerBusinessCapability({
+		id: echoId,
+		role: "tool",
+		invoke: async (input) => ({ echo: input, seen: true }),
+	})
+	const boomId = `${prefix}.boom`
+	registerBusinessCapability({
+		id: boomId,
+		role: "tool",
+		invoke: async () => {
+			throw new Error("upstream exploded with a secret: super-token")
+		},
+	})
+	try {
+		const app = createPluginsApp()
+		const echoed = await app.request(`/${prefix}/business/${echoId}`, {
+			method: "POST",
+			body: JSON.stringify({ hello: "world" }),
+			headers: { "content-type": "application/json" },
+		})
+		assertEquals(echoed.status, 200)
+		assertEquals(await echoed.json(), { echo: { hello: "world" }, seen: true })
+
+		// A missing JSON body is a valid empty input.
+		const empty = await app.request(`/${prefix}/business/${echoId}`, { method: "POST" })
+		assertEquals(empty.status, 200)
+		assertEquals(await empty.json(), { echo: {}, seen: true })
+
+		// Another plugin's capability id cannot be invoked through this route.
+		const hijack = await app.request(`/${prefix}/business/other-plugin.capability`, {
+			method: "POST",
+		})
+		assertEquals(hijack.status, 400)
+
+		const missing = await app.request(`/${prefix}/business/${prefix}.missing`, {
+			method: "POST",
+		})
+		assertEquals(missing.status, 404)
+
+		const boom = await app.request(`/${prefix}/business/${boomId}`, {
+			method: "POST",
+			body: "{}",
+			headers: { "content-type": "application/json" },
+		})
+		assertEquals(boom.status, 502)
+		const boomBody = await boom.json()
+		assertEquals(boomBody.error.type, "plugin_error")
+		assert(typeof boomBody.error.ref === "string")
+		// The sanitized envelope must not carry plugin error text.
+		assert(!JSON.stringify(boomBody).includes("super-token"))
+	} finally {
+		unregisterBusinessCapability(echoId)
+		unregisterBusinessCapability(boomId)
+	}
+})
 
 function accountChannel(
 	id: string,
@@ -29,7 +267,8 @@ Deno.test({
 		const originalFetch = globalThis.fetch
 		const kv = await Deno.openKv(":memory:")
 		setKvForTesting(kv)
-		globalThis.fetch = (() => Promise.resolve(new Response("success: reward 5"))) as typeof fetch
+		globalThis.fetch = (() =>
+			Promise.resolve(new Response("success: reward 5"))) as typeof fetch
 		try {
 			await upsertChannel({
 				id: "c1",
@@ -50,7 +289,9 @@ Deno.test({
 				updatedAt: "2026-01-01T00:00:00.000Z",
 			})
 
-			const response = await createPluginsApp().request("/channels/c1/checkin", { method: "POST" })
+			const response = await createPluginsApp().request("/channels/c1/checkin", {
+				method: "POST",
+			})
 			assertEquals(response.status, 200)
 			const body = await response.json()
 			assertEquals(body.result.success, true)

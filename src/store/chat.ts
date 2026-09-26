@@ -588,7 +588,10 @@ export function listChatConversations(options: ChatPagination = {}): ChatConvers
 	`
 	const rows = page.limit === undefined
 		? database().prepare(sql).all<ConversationRow>()
-		: database().prepare(`${sql} limit ? offset ?`).all<ConversationRow>(page.limit, page.offset)
+		: database().prepare(`${sql} limit ? offset ?`).all<ConversationRow>(
+			page.limit,
+			page.offset,
+		)
 	return rows.map((row) => {
 		const raw = row.last_preview
 		const parts = typeof raw === "string" ? parseJson<ChatContentPart[]>(raw, []) : []
@@ -648,7 +651,13 @@ export function updateChatConversation(
 	patch: Partial<
 		Pick<
 			ChatConversation,
-			"title" | "model" | "systemPrompt" | "reasoningEffort" | "titleAuto" | "mode" | "imageModel"
+			| "title"
+			| "model"
+			| "systemPrompt"
+			| "reasoningEffort"
+			| "titleAuto"
+			| "mode"
+			| "imageModel"
 		>
 	>,
 ): ChatConversation | null {
@@ -857,7 +866,10 @@ function loadMessageTree(conversationId: string): {
  */
 function activePathIds(conversationId: string, activeRootId: string | null): string[] {
 	const { children, byId } = loadMessageTree(conversationId)
-	const pick = (parentId: string | null, preferred: string | null): MessageTreeRow | undefined => {
+	const pick = (
+		parentId: string | null,
+		preferred: string | null,
+	): MessageTreeRow | undefined => {
 		const bucket = children.get(parentId)
 		if (!bucket || bucket.length === 0) return undefined
 		if (preferred) {
@@ -1219,7 +1231,10 @@ export async function deleteChatMessage(
 		).all<{ id: string }>(id)
 		const parentId = current.parentId ?? null
 		for (const child of children) {
-			database().prepare("update messages set parent_id = ? where id = ?").run(parentId, child.id)
+			database().prepare("update messages set parent_id = ? where id = ?").run(
+				parentId,
+				child.id,
+			)
 		}
 		// The vacated active slot goes to the first adopted child, which is the one
 		// that was being read through the deleted message.
@@ -1609,21 +1624,30 @@ export async function reconcileOrphanAssetFiles(
 ): Promise<number> {
 	if (!filesRoot) return 0
 	const known = new Set(
-		database().prepare("select path from assets").all<{ path: string }>().map((row) => row.path),
+		database().prepare("select path from assets").all<{ path: string }>().map((row) =>
+			row.path
+		),
 	)
-	const cutoff = Date.now() - Math.max(0, minAgeMs)
+	const minimumAge = Math.max(0, minAgeMs)
+	const cutoff = Date.now() - minimumAge
 	let removed = 0
 	for (const rel of await listAssetFiles(filesRoot)) {
 		if (known.has(rel)) continue
 		const full = `${filesRoot}/${rel}`
 		try {
-			const info = await Deno.stat(full)
-			// mtime is the signal that matters: it advances while bytes are still
-			// being written, which is exactly the in-flight upload we must not
-			// reclaim. Fall back to birthtime only when mtime is unavailable.
-			const stamp = info.mtime?.getTime() ?? info.birthtime?.getTime()
-			// Unknown timestamps are treated as too recent, never as ancient.
-			if (stamp === undefined || stamp > cutoff) continue
+			// A zero minimum age is an explicit administrative/test override that
+			// reclaims every DB-less file immediately. Avoid consulting filesystem
+			// timestamps in that mode because Windows can report a freshly written
+			// file a few milliseconds ahead of Date.now().
+			if (minimumAge > 0) {
+				const info = await Deno.stat(full)
+				// mtime is the signal that matters: it advances while bytes are still
+				// being written, which is exactly the in-flight upload we must not
+				// reclaim. Fall back to birthtime only when mtime is unavailable.
+				const stamp = info.mtime?.getTime() ?? info.birthtime?.getTime()
+				// Unknown timestamps are treated as too recent, never as ancient.
+				if (stamp === undefined || stamp > cutoff) continue
+			}
 			await Deno.remove(full)
 			removed++
 		} catch {
@@ -1746,7 +1770,9 @@ export function startChatTurn(input: {
 			if (!edited || edited.conversationId !== input.conversationId) {
 				throw new Error("message to edit not found")
 			}
-			if (edited.role !== "user") throw new Error("only a user message can be edited into a turn")
+			if (edited.role !== "user") {
+				throw new Error("only a user message can be edited into a turn")
+			}
 			// Explicitly the edited message's own parent, including `null` for the
 			// first message of the conversation, which branches at the root.
 			parentId = edited.parentId ?? null
@@ -1802,7 +1828,9 @@ export function startChatRegenerateTurn(input: {
 		if (!target || target.conversationId !== input.conversationId) {
 			throw new Error("message to regenerate not found")
 		}
-		if (target.role !== "assistant") throw new Error("only an assistant message can be regenerated")
+		if (target.role !== "assistant") {
+			throw new Error("only an assistant message can be regenerated")
+		}
 		const parentId = target.parentId ?? null
 		const runId = createChatRun(input.conversationId, input.runModel)
 		const assistant = addChatMessage({
@@ -1844,7 +1872,8 @@ export function startChatContinueTurn(input: {
 		if (
 			terminal?.type !== "error" ||
 			(terminal.code !== "rate_limit" && terminal.code !== "unavailable" &&
-				!isRateLimitErrorMessage(terminal.message) && !isTransientErrorMessage(terminal.message))
+				!isRateLimitErrorMessage(terminal.message) &&
+				!isTransientErrorMessage(terminal.message))
 		) {
 			throw new Error("only a transient failed reply can be continued")
 		}
@@ -1880,7 +1909,8 @@ export function startChatAskResponseTurn(input: {
 		const path = activePathIds(
 			input.conversationId,
 			database().prepare("select active_root_id from conversations where id = ?")
-				.get<{ active_root_id?: string | null }>(input.conversationId)?.active_root_id ?? null,
+				.get<{ active_root_id?: string | null }>(input.conversationId)?.active_root_id ??
+				null,
 		)
 		const pendingMessage = path.slice(-2).map((id) => getChatMessage(id)).filter((
 			message,
@@ -1891,9 +1921,12 @@ export function startChatAskResponseTurn(input: {
 				part.status === "pending"
 			)
 		)
-		if (!pendingMessage) throw new Error("ask-user request is missing, stale, or already answered")
+		if (!pendingMessage) {
+			throw new Error("ask-user request is missing, stale, or already answered")
+		}
 		const pendingPart = pendingMessage.content.find((part) =>
-			part.type === "ask_user" && part.requestId === input.requestId && part.status === "pending"
+			part.type === "ask_user" && part.requestId === input.requestId &&
+			part.status === "pending"
 		)
 		if (!pendingPart || pendingPart.type !== "ask_user") {
 			throw new Error("ask-user request is missing, stale, or already answered")
@@ -1914,7 +1947,8 @@ export function startChatAskResponseTurn(input: {
 			value: input.answers.find((answer) => answer.questionId === questionId)!.value.trim(),
 		}))
 		const content = pendingMessage.content.map((part) =>
-			part.type === "ask_user" && part.requestId === input.requestId && part.status === "pending"
+			part.type === "ask_user" && part.requestId === input.requestId &&
+				part.status === "pending"
 				? { ...part, status: "answered" as const, answers: orderedAnswers }
 				: part
 		)

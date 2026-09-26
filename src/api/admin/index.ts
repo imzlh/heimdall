@@ -6,9 +6,11 @@ import { createSettingsApp } from "./settings.ts"
 import { createPluginsApp } from "./plugins.ts"
 import { createLogsApp } from "./logs.ts"
 import { createMemoryApp } from "./memory.ts"
+import { createProxyPoolApp } from "./proxy-pool.ts"
 import { checkReadiness } from "../../services/readiness.ts"
 import { newId } from "../../util/id.ts"
 import { log, summarizeError } from "../../util/log.ts"
+import { listProtocolDefinitions } from "../../plugins/protocol/index.ts"
 
 /**
  * Composed admin API, mounted under `/admin`. A single auth gate (see auth.ts)
@@ -20,7 +22,7 @@ import { log, summarizeError } from "../../util/log.ts"
  *   /admin/channels       — CRUD + manual re-probe (probe-on-save enforced)
  *   /admin/stats          — read-only counters / time series
  *   /admin/settings       — global settings (secrets redacted)
- *   /admin/plugins        — list plugins; run balance / check-in for a channel
+ *   /admin/plugins        — list plugins/protocols; run balance / check-in for a channel
  *   /admin/logs           — recent requests + file log tail
  *
  * Every response — including failures — uses one envelope:
@@ -91,7 +93,21 @@ export function createAdminApp(opts: { adminToken?: string } = {}): Hono {
 	app.route("/channels", createChannelsApp())
 	app.route("/stats", createStatsApp())
 	app.route("/settings", createSettingsApp())
+	app.route("/proxy-pool", createProxyPoolApp())
 	app.route("/plugins", createPluginsApp())
+	app.get("/protocols", (c) =>
+		c.json({
+			protocols: listProtocolDefinitions().map((protocol) => ({
+				key: protocol.key,
+				id: protocol.id,
+				compatKey: protocol.compatKey ?? protocol.key,
+				ownerPluginId: protocol.ownerPluginId,
+				name: protocol.name,
+				protocol: protocol.protocol,
+				baseUrlLabel: protocol.baseUrlLabel ?? "Base URL",
+				baseUrlPlaceholder: protocol.baseUrlPlaceholder ?? "",
+			})),
+		}))
 	app.route("/logs", createLogsApp())
 	app.route("/memory", createMemoryApp())
 

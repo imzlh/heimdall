@@ -7,7 +7,14 @@ Deno.test("static UI revalidates stable asset names and keeps browser hardening 
 	assertEquals(response.headers.get("cache-control"), "no-cache")
 	assertEquals(response.headers.get("x-content-type-options"), "nosniff")
 	assertEquals(response.headers.get("referrer-policy"), "no-referrer")
-	assertStringIncludes(response.headers.get("content-security-policy") ?? "", "default-src 'self'")
+	assertStringIncludes(
+		response.headers.get("content-security-policy") ?? "",
+		"default-src 'self'",
+	)
+	assertStringIncludes(
+		response.headers.get("content-security-policy") ?? "",
+		"script-src 'self' blob:",
+	)
 })
 
 Deno.test("chat composer textarea stays borderless when focused", async () => {
@@ -43,11 +50,18 @@ Deno.test("admin channel layout keeps long fields full-width and mobile controls
 		styleResponse.text(),
 		componentsResponse.text(),
 	])
-	assertStringIncludes(html, "/ui/style.css?v=20260805-25")
-	assertStringIncludes(html, "/ui/refresh.css?v=20260804-8")
-	assertStringIncludes(html, "/ui/app.js?v=20260808-1")
-	assertEquals(html.match(/channel-connection-field/g)?.length, 3)
-	assertStringIncludes(style, ".channel-manual-panel > .channel-connection-field,")
+	assertStringIncludes(html, "/ui/style.css?v=20260919-3")
+	assertStringIncludes(html, "/ui/refresh.css?v=20260919-3")
+	assertStringIncludes(html, "/ui/app.js?v=20260919-6")
+	// Built-in fields plus any registry-provided protocol URL fields.
+	assertEquals((html.match(/channel-connection-field/g)?.length ?? 0) >= 3, true)
+	// The modal is tabbed by protocol: a source panel plus generated per-protocol
+	// panels, where a plugin protocol embeds its own page (iframe) or renders
+	// native dashboard fields (form mode).
+	assertStringIncludes(style, ".channel-source-panel > .channel-connection-field,")
+	assertStringIncludes(style, ".channel-protocol-panel > .protocol-ui-frame,")
+	assertStringIncludes(html, "protocol-ui-iframe")
+	assertStringIncludes(html, "protocol-form-fields")
 	assertStringIncludes(style, ".settings-switch {")
 	assertStringIncludes(style, "height: 40px")
 	assertStringIncludes(components, "justify-self: end")
@@ -208,7 +222,11 @@ Deno.test("chat UI renders a compact durable ask-user interaction", async () => 
 		const rule = cssNoComments.match(new RegExp(`\\.${selector}\\s*\\{([^}]*)\\}`))?.[1] ?? ""
 		assertEquals(Boolean(rule), true, `${selector} must have an explicit compact rule`)
 		for (const cardProperty of ["background:", "border:", "padding:", "box-shadow:"]) {
-			assertEquals(rule.includes(cardProperty), false, `${selector} must not render as a card`)
+			assertEquals(
+				rule.includes(cardProperty),
+				false,
+				`${selector} must not render as a card`,
+			)
 		}
 	}
 	assertStringIncludes(js, "openImagePreview(assetId")

@@ -294,7 +294,9 @@ function httpErrorText(status, detail = "", retryAfter = null) {
 	// Both statuses can carry a gateway refusal: a pool that is entirely rate
 	// limited answers 429, everything else answers 503.
 	const refusal = status === 503 || status === 429 ? upstreamRefusalText(detail) : ""
-	const waitHint = Number.isFinite(wait) && wait > 0 ? `，请等待约 ${Math.ceil(wait)} 秒后重试` : ""
+	const waitHint = Number.isFinite(wait) && wait > 0
+		? `，请等待约 ${Math.ceil(wait)} 秒后重试`
+		: ""
 	const base = status === 400
 		? "请求不合法：请检查输入内容后重试"
 		: status === 401
@@ -304,7 +306,9 @@ function httpErrorText(status, detail = "", retryAfter = null) {
 		: status === 404
 		? "目标不存在：对话或附件可能已被删除，请刷新页面"
 		: status === 413
-		? `内容过大：超出服务端上限（单文件最大 ${formatBytes(MAX_ASSET_BYTES)}），请压缩或拆分后重试`
+		? `内容过大：超出服务端上限（单文件最大 ${
+			formatBytes(MAX_ASSET_BYTES)
+		}），请压缩或拆分后重试`
 		: status === 429
 		// The gateway's own sentence says which upstreams were limited and whether
 		// there was anywhere to fail over to — the part that explains why a request
@@ -403,11 +407,15 @@ function clearDeltaTimer() {
 function validateChatFile(file, state) {
 	const mime = String(file.type || "").toLowerCase()
 	if (!ACCEPTED_ASSET_TYPES.includes(mime)) {
-		return `${file.name}：不支持的类型${mime ? `（${mime}）` : ""}，仅支持 ${ACCEPTED_ASSET_LABEL}`
+		return `${file.name}：不支持的类型${
+			mime ? `（${mime}）` : ""
+		}，仅支持 ${ACCEPTED_ASSET_LABEL}`
 	}
 	if (!file.size) return `${file.name}：文件为空`
 	if (file.size > MAX_ASSET_BYTES) {
-		return `${file.name}：${formatBytes(file.size)} 超过单文件上限 ${formatBytes(MAX_ASSET_BYTES)}`
+		return `${file.name}：${formatBytes(file.size)} 超过单文件上限 ${
+			formatBytes(MAX_ASSET_BYTES)
+		}`
 	}
 	if (state.count + 1 > MAX_ASSETS_PER_MESSAGE) {
 		return `${file.name}：单条消息最多 ${MAX_ASSETS_PER_MESSAGE} 个附件`
@@ -648,7 +656,8 @@ function chat() {
 					return
 				}
 				this.conversationsFailed = true
-				this.error = `加载对话列表失败：${err.message}（可点击错误提示旁的关闭后重试，或刷新页面）`
+				this.error =
+					`加载对话列表失败：${err.message}（可点击错误提示旁的关闭后重试，或刷新页面）`
 			}
 		},
 
@@ -780,7 +789,9 @@ function chat() {
 			// Deleting the conversation being generated: cancel the run first.
 			if (this.currentId === id && this.streaming) this.stopStream()
 			try {
-				await apiChat(`/api/chat/conversations/${encodeURIComponent(id)}`, { method: "DELETE" })
+				await apiChat(`/api/chat/conversations/${encodeURIComponent(id)}`, {
+					method: "DELETE",
+				})
 			} catch (err) {
 				if (!isAbortError(err)) this.error = `删除对话失败：${err.message}`
 				return
@@ -811,11 +822,14 @@ function chat() {
 				return
 			}
 			try {
-				const data = await apiChat(`/api/chat/conversations/${encodeURIComponent(conv.id)}`, {
-					method: "PUT",
-					headers: { "Content-Type": "application/json" },
-					body: JSON.stringify({ title: title.trim() }),
-				})
+				const data = await apiChat(
+					`/api/chat/conversations/${encodeURIComponent(conv.id)}`,
+					{
+						method: "PUT",
+						headers: { "Content-Type": "application/json" },
+						body: JSON.stringify({ title: title.trim() }),
+					},
+				)
 				this.upsertConversation(data.conversation)
 				// Renaming must not move the selection off the current conversation.
 				if (this.currentId === conv.id) {
@@ -831,7 +845,9 @@ function chat() {
 		},
 
 		scheduleSettingsSave(delayMs = 550) {
-			if (!this.currentConv || this.streaming || this.pendingComposer || this.pendingAskPart) return
+			if (
+				!this.currentConv || this.streaming || this.pendingComposer || this.pendingAskPart
+			) return
 			globalThis.clearTimeout(this.settingsSaveTimer)
 			globalThis.clearTimeout(this.settingsStatusTimer)
 			this.settingsRevision++
@@ -898,7 +914,9 @@ function chat() {
 		},
 
 		clearSystemPrompt() {
-			if (!this.systemPrompt || this.streaming || this.pendingComposer || this.pendingAskPart) {
+			if (
+				!this.systemPrompt || this.streaming || this.pendingComposer || this.pendingAskPart
+			) {
 				return
 			}
 			this.systemPrompt = ""
@@ -1086,7 +1104,8 @@ function chat() {
 			if (!positions?.size) return
 			this.$nextTick(() => {
 				for (
-					const element of this.$refs.convList?.querySelectorAll("[data-conversation-id]") || []
+					const element
+						of this.$refs.convList?.querySelectorAll("[data-conversation-id]") || []
 				) {
 					const previous = positions.get(element.dataset.conversationId)
 					if (!previous) continue
@@ -1135,7 +1154,8 @@ function chat() {
 			const terminal = message.content?.at(-1)
 			return terminal?.type === "error" &&
 				(terminal.code === "rate_limit" || terminal.code === "unavailable" ||
-					isRateLimitMessage(terminal.message) || isTransientErrorMessage(terminal.message))
+					isRateLimitMessage(terminal.message) ||
+					isTransientErrorMessage(terminal.message))
 		},
 
 		continuableMessage(index) {
@@ -1266,7 +1286,9 @@ function chat() {
 		get activeAskQuestion() {
 			const part = this.pendingAskPart
 			if (!part) return null
-			return (part.questions || []).find((question) => !this.askAnswer(part, question.id).trim()) ??
+			return (part.questions || []).find((question) =>
+				!this.askAnswer(part, question.id).trim()
+			) ??
 				null
 		},
 
@@ -1433,9 +1455,10 @@ function chat() {
 		 */
 		askSelected(part, question) {
 			if (!question?.multiSelect) return []
-			return this.askAnswer(part, question.id).split(/[,，]/).map((piece) => piece.trim()).filter(
-				Boolean,
-			)
+			return this.askAnswer(part, question.id).split(/[,，]/).map((piece) => piece.trim())
+				.filter(
+					Boolean,
+				)
 		},
 
 		askIsChosen(part, question, label) {
@@ -1445,7 +1468,9 @@ function chat() {
 		},
 
 		askCompletedCount(part) {
-			return (part?.questions || []).filter((question) => this.askAnswer(part, question.id).trim())
+			return (part?.questions || []).filter((question) =>
+				this.askAnswer(part, question.id).trim()
+			)
 				.length
 		},
 
@@ -1523,7 +1548,8 @@ function chat() {
 		},
 
 		referenceAssetCanEdit(asset, index) {
-			const outsideNewestFour = index < Math.max(0, this.selectedAssets.length - MAX_EDIT_SOURCES)
+			const outsideNewestFour =
+				index < Math.max(0, this.selectedAssets.length - MAX_EDIT_SOURCES)
 			return !outsideNewestFour && !(Number(asset?.size) > MAX_EDIT_SOURCE_BYTES)
 		},
 
@@ -1546,7 +1572,9 @@ function chat() {
 				}`
 			}
 			return size > MAX_EDIT_SOURCE_BYTES
-				? `图片超过 ${formatBytes(MAX_EDIT_SOURCE_BYTES)}，可供多模态模型查看，但不能作为图生图源图`
+				? `图片超过 ${
+					formatBytes(MAX_EDIT_SOURCE_BYTES)
+				}，可供多模态模型查看，但不能作为图生图源图`
 				: "随下一条消息发送，可供模型查看或作为图生图源图"
 		},
 
@@ -1584,7 +1612,9 @@ function chat() {
 		async chooseFiles(event) {
 			const files = Array.from(event.target.files || [])
 			event.target.value = ""
-			if (!files.length || this.uploadingAssets || this.streaming || this.pendingComposer) return
+			if (!files.length || this.uploadingAssets || this.streaming || this.pendingComposer) {
+				return
+			}
 			this.error = ""
 			const rejected = []
 			const accepted = []
@@ -1597,7 +1627,9 @@ function chat() {
 				if (reason) rejected.push(reason)
 				else accepted.push(file)
 			}
-			if (rejected.length) this.error = `已跳过 ${rejected.length} 个文件：${rejected.join("；")}`
+			if (rejected.length) {
+				this.error = `已跳过 ${rejected.length} 个文件：${rejected.join("；")}`
+			}
 			if (!accepted.length) return
 			await this.uploadFiles(accepted)
 		},
@@ -1616,7 +1648,10 @@ function chat() {
 					},
 					(asset) => {
 						const normalized = normalizeComposerAsset(asset)
-						if (!normalized || this.selectedAssets.some((item) => item.id === normalized.id)) return
+						if (
+							!normalized ||
+							this.selectedAssets.some((item) => item.id === normalized.id)
+						) return
 						this.selectedAssets.push(normalized)
 						this.saveDraft()
 					},
@@ -1632,7 +1667,9 @@ function chat() {
 			if (!failures.length) return
 			for (const { file, error } of failures) {
 				this.uploadFailures.push({
-					id: `${file.name}:${file.size}:${Date.now()}:${Math.random().toString(36).slice(2, 8)}`,
+					id: `${file.name}:${file.size}:${Date.now()}:${
+						Math.random().toString(36).slice(2, 8)
+					}`,
 					name: file.name,
 					file,
 					message: error instanceof Error ? error.message : String(error),
@@ -1670,7 +1707,10 @@ function chat() {
 		},
 
 		removeSelectedAsset(id, element = null) {
-			if (this.streaming || this.uploadingAssets || this.pendingComposer || this.pendingAskPart) {
+			if (
+				this.streaming || this.uploadingAssets || this.pendingComposer ||
+				this.pendingAskPart
+			) {
 				return
 			}
 			this.animateListRemoval(element, () => {
@@ -1847,7 +1887,8 @@ function chat() {
 		async send() {
 			const text = this.input.trim()
 			if (
-				this.streaming || this.pendingComposer || this.pendingAskPart || this.uploadingAssets ||
+				this.streaming || this.pendingComposer || this.pendingAskPart ||
+				this.uploadingAssets ||
 				(!text && this.selectedAssets.length === 0)
 			) {
 				return
@@ -1947,7 +1988,9 @@ function chat() {
 			if (this.currentId === conversationId) {
 				this.webSearch ||= webSearch
 				if (text && !this.input.trim()) this.input = text
-				else if (text && !this.input.includes(text)) this.input = `${text}\n${this.input}`.trim()
+				else if (text && !this.input.includes(text)) {
+					this.input = `${text}\n${this.input}`.trim()
+				}
 				this.selectedAssets = normalizeComposerAssets([
 					...restoredAssets,
 					...this.selectedAssets,
@@ -2091,7 +2134,9 @@ function chat() {
 
 		/** Resume one transiently failed assistant row without adding a user message or branch. */
 		async continueMessage(message) {
-			if (this.streaming || this.pendingComposer || !this.currentConv || !message?.id) return false
+			if (this.streaming || this.pendingComposer || !this.currentConv || !message?.id) {
+				return false
+			}
 			if (!this.isContinuableMessage(message)) return false
 			if (!this.model) {
 				this.error = "没有可用模型，请先配置并启用至少一个渠道"
@@ -2415,7 +2460,8 @@ function chat() {
 			const now = Date.now()
 			if (now - this.badFrameNotifiedAt < BAD_FRAME_NOTICE_MS) return
 			this.badFrameNotifiedAt = now
-			this.error = `已忽略 ${this.badFrames} 条无法解析的服务端消息；若回复显示不完整，请刷新页面`
+			this.error =
+				`已忽略 ${this.badFrames} 条无法解析的服务端消息；若回复显示不完整，请刷新页面`
 		},
 
 		handleServerEvent(event) {
@@ -2505,7 +2551,9 @@ function chat() {
 			if (!msg || !Array.isArray(msg.content)) return
 			// The terminal frame re-sends the whole content, so this must be
 			// idempotent or a resumed run would show the same image twice.
-			if (msg.content.some((part) => part.type === "asset" && part.assetId === asset.id)) return
+			if (msg.content.some((part) => part.type === "asset" && part.assetId === asset.id)) {
+				return
+			}
 			const placeholderAt = generationId
 				? msg.content.findIndex((part) =>
 					part.type === "image_generation" && part.generationId === generationId
@@ -2639,7 +2687,9 @@ function chat() {
 			}
 			try {
 				// conversationId lets the server identify the active run.
-				socket.send(JSON.stringify({ type: "stop", conversationId: this.currentId || undefined }))
+				socket.send(
+					JSON.stringify({ type: "stop", conversationId: this.currentId || undefined }),
+				)
 				if (this.pendingComposer) {
 					// A stop can win before the server emits its first message. In that
 					// case no terminal event exists. A reconnected socket likewise does not
@@ -2663,7 +2713,9 @@ function chat() {
 			const socket = this.ws
 			if (!socket || socket.readyState !== WebSocket.OPEN) return false
 			try {
-				socket.send(JSON.stringify({ type: "stop", conversationId: this.currentId || undefined }))
+				socket.send(
+					JSON.stringify({ type: "stop", conversationId: this.currentId || undefined }),
+				)
 				this.detachedStopRequested = false
 				this.connection = "online"
 				this.setNotice("正在停止生成…")
@@ -2728,7 +2780,13 @@ function chat() {
 			if (!source || this.streaming) return
 			clearTimeout(this.editorResetTimer)
 			this.editorResetTimer = null
-			this.editor = { open: true, idx, text: plainText(source), role: source.role, saving: false }
+			this.editor = {
+				open: true,
+				idx,
+				text: plainText(source),
+				role: source.role,
+				saving: false,
+			}
 			this.$nextTick(() => this.$refs.editorEl?.focus())
 		},
 
@@ -3008,7 +3066,9 @@ function chat() {
 					const y = item.rect.top - next.top
 					if (Math.abs(x) < 0.5 && Math.abs(y) < 0.5) continue
 					item.element.animate(
-						[{ transform: `translate(${x}px, ${y}px)` }, { transform: "translate(0, 0)" }],
+						[{ transform: `translate(${x}px, ${y}px)` }, {
+							transform: "translate(0, 0)",
+						}],
 						{ duration: 220, easing: "cubic-bezier(.22,1,.36,1)" },
 					)
 				}
@@ -3353,9 +3413,9 @@ function messageSignature(msg) {
 				part.message || ""
 			}:${part.editing ? "e" : ""}`
 		} else if (part.type === "tool_activity") {
-			sig += `|u${part.callId || ""}:${part.name || ""}:${part.status || ""}:${part.detail || ""}:${
-				part.message || ""
-			}`
+			sig += `|u${part.callId || ""}:${part.name || ""}:${part.status || ""}:${
+				part.detail || ""
+			}:${part.message || ""}`
 		} else if (part.type === "ask_user") {
 			// `questions` keys the cache because the card renders their labels,
 			// descriptions and multi-select state. A re-sent part whose requestId and
@@ -3473,7 +3533,9 @@ function messageContentSnapshot(element) {
 	snapshot.setAttribute("aria-hidden", "true")
 	snapshot.setAttribute("inert", "")
 	for (const child of [...element.childNodes]) {
-		if (child instanceof Element && child.classList.contains("message-content-outgoing")) continue
+		if (child instanceof Element && child.classList.contains("message-content-outgoing")) {
+			continue
+		}
 		snapshot.append(child.cloneNode(true))
 	}
 	return snapshot
@@ -3544,7 +3606,9 @@ function renderMessage(msg) {
 			// thinking for the duration of the whole reply.
 			const reasoningLive = msg.streaming &&
 				!content.slice(partIndex + 1).some((later) =>
-					(later.type === "text" || later.type === "reasoning") ? Boolean(later.text) : true
+					(later.type === "text" || later.type === "reasoning")
+						? Boolean(later.text)
+						: true
 				)
 			const label = reasoningLive
 				? (longReasoning ? "正在思考" : reasoningLiveSummary(reasoning))
@@ -3578,7 +3642,9 @@ function renderMessage(msg) {
 				html.push(
 					`<figure class="asset-figure"><button class="asset-preview-trigger" type="button" data-preview-asset-id="${
 						escAttr(part.assetId)
-					}" aria-label="放大预览：${escAttr(described)}"><img src="${escAttr(part.url)}" alt="${
+					}" aria-label="放大预览：${escAttr(described)}"><img src="${
+						escAttr(part.url)
+					}" alt="${
 						escAttr(described)
 					}" loading="lazy"><span class="asset-preview-hint" aria-hidden="true">放大</span></button>${caption}</figure>`,
 				)
@@ -3613,7 +3679,9 @@ function renderMessage(msg) {
 		} else if (part.type === "ask_user" && part.status === "answered") {
 			html.push(renderAnsweredAskUser(part))
 		} else if (part.type === "tool_activity") {
-			const status = ["running", "success", "error"].includes(part.status) ? part.status : "error"
+			const status = ["running", "success", "error"].includes(part.status)
+				? part.status
+				: "error"
 			const label = toolActivityLabel(part)
 			const diagnostic = status === "error" && part.message ? String(part.message) : ""
 			const title = diagnostic ? ` title="${escAttr(diagnostic)}"` : ""
@@ -3626,7 +3694,9 @@ function renderMessage(msg) {
 					escAttr(ariaLabel)
 				}"${title}><span class="tool-status-icon is-${
 					escAttr(icon)
-				}" aria-hidden="true"></span><span class="tool-status-label">${escHtml(label)}</span>${
+				}" aria-hidden="true"></span><span class="tool-status-label">${
+					escHtml(label)
+				}</span>${
 					detail
 						? `<span class="tool-status-separator" aria-hidden="true">·</span><span class="tool-status-detail" title="${
 							escAttr(detail)

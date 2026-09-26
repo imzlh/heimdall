@@ -283,7 +283,10 @@ Deno.test("proxy: a 200 wrapping an HTML error page is not relayed as success", 
 			// A WAF or captive portal answering 200 with HTML is common. Passing it
 			// through would hand the client a "successful" response containing markup
 			// instead of a completion.
-			assert(res.status >= 500, `expected a server error, got ${res.status}: ${body.slice(0, 120)}`)
+			assert(
+				res.status >= 500,
+				`expected a server error, got ${res.status}: ${body.slice(0, 120)}`,
+			)
 			assert(
 				!body.includes("no available upstream"),
 				"the upstream must actually have been contacted, not skipped",
@@ -354,7 +357,10 @@ Deno.test("proxy: the gateway rejects a bad proxy key and accepts the real one",
 
 			const right = await fetch(`${gw.url}/v1/models`, { headers: clientHeaders(key) })
 			await right.body?.cancel()
-			assert(right.status !== 401 && right.status !== 403, `real key rejected: ${right.status}`)
+			assert(
+				right.status !== 401 && right.status !== 403,
+				`real key rejected: ${right.status}`,
+			)
 
 			// The admin surface must not accept the proxy key, which is handed to
 			// every client: that would turn a client credential into an admin one.

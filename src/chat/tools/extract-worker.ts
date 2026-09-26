@@ -81,7 +81,9 @@ self.onmessage = (event: MessageEvent) => {
 		reply({
 			id,
 			ok: false,
-			note: error instanceof Error ? error.message.slice(0, 200) : String(error).slice(0, 200),
+			note: error instanceof Error
+				? error.message.slice(0, 200)
+				: String(error).slice(0, 200),
 		})
 	}
 } // Sent once the graph is evaluated. The host waits for this before its first

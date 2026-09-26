@@ -34,7 +34,10 @@ Deno.test({
 		const settleFailIdx = source.indexOf("const settleFail")
 		assert(settleFailIdx >= 0, "expected const settleFail in connectSocket")
 		const settleOpenHandlerIdx = source.indexOf("this.ws.onopen", settleFailIdx)
-		assert(settleOpenHandlerIdx > settleFailIdx, "expected settleFail before websocket handlers")
+		assert(
+			settleOpenHandlerIdx > settleFailIdx,
+			"expected settleFail before websocket handlers",
+		)
 		const body = source.slice(settleFailIdx, settleOpenHandlerIdx)
 		// A fresh send has detachedRun=false and therefore unlocks; a replacement
 		// connection for a known server run stays gated while the caller retries.

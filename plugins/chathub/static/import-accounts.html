@@ -1,0 +1,86 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+	<head>
+		<meta charset="utf-8">
+		<title>导入 ChatHub 账号</title>
+		<!-- This file is the markup source for the console's import dialog: the
+		     extension shell fetches it, injects <body> into a native <dialog>,
+		     and wires it up through import-accounts-page.js. The stylesheet links
+		     below only matter when previewing this file standalone. -->
+		<link rel="stylesheet" href="/ui/variables.css">
+		<link rel="stylesheet" href="/ui/components.css">
+		<link rel="stylesheet" href="./import-accounts.css">
+	</head>
+	<body>
+		<div class="hm-root">
+			<div class="hm-body">
+				<h3 id="chathub-import-title">导入 ChatHub 账号</h3>
+				<p class="hm-hint">
+					读取 M365-Copilot2API 的 <code>accounts.json</code>，每个账号会创建一个独立的 ChatHub
+					渠道；<code>enc:v1:</code> 加密 token 会自动解密（自定义 M365_MASTER_KEY 加密的除外）。工具调用与流式输出均按
+					OpenAI 接口透传。
+				</p>
+				<div class="form-row">
+					<div class="hm-tabs" role="tablist" aria-label="账号数据来源">
+						<button type="button" class="hm-tab" id="chathub-import-tab-paste"
+							role="tab"
+							aria-selected="true"
+							aria-controls="chathub-import-panel-paste">粘贴 JSON</button>
+						<button type="button" class="hm-tab" id="chathub-import-tab-file" role="tab"
+							aria-selected="false"
+							aria-controls="chathub-import-panel-file">选择文件</button>
+					</div>
+					<div class="hm-panel" id="chathub-import-panel-paste" role="tabpanel"
+						aria-labelledby="chathub-import-tab-paste">
+						<textarea id="chathub-import-raw" rows="10" spellcheck="false"
+							placeholder='{"accounts":[{"email":"a@x.com","accessToken":"…","refreshToken":"…","oid":"…","tid":"…","expiresAt":"2026-01-01T00:00:00Z"}]}'></textarea>
+					</div>
+					<div class="hm-panel" id="chathub-import-panel-file" role="tabpanel"
+						aria-labelledby="chathub-import-tab-file" hidden>
+						<input type="file" id="chathub-import-file" accept=".json,application/json">
+						<p
+							class="hm-file-hint">读取所选 accounts.json 的内容并解析，文件不会离开本机。</p>
+					</div>
+				</div>
+				<div class="form-row">
+					<label class="hm-label"
+						for="chathub-import-models">模型列表（应用到全部导入的渠道）</label>
+					<input type="text" id="chathub-import-models"
+						value="claude-sonnet-reasoning,gpt-5.6-reasoning,gpt-5.5-reasoning"
+						spellcheck="false"
+						autocomplete="off">
+				</div>
+				<div class="form-row">
+					<label class="hm-label" for="chathub-import-proxy">出站代理（可选）</label>
+					<input type="text" id="chathub-import-proxy"
+						placeholder="http://localhost:7897（留空直连）"
+						spellcheck="false" autocomplete="off">
+				</div>
+				<div class="form-row">
+					<label class="hm-check">
+						<input type="checkbox" id="chathub-import-allow-dup">
+						<span>允许创建同名渠道（默认跳过同名）</span>
+					</label>
+				</div>
+				<div class="hm-preview" id="chathub-import-preview" hidden>
+					<table class="hm-table">
+						<thead>
+							<tr>
+								<th>账号</th>
+								<th>判定</th>
+								<th>备注</th>
+							</tr>
+						</thead>
+						<tbody id="chathub-import-rows"></tbody>
+					</table>
+				</div>
+				<p class="hm-message" id="chathub-import-error" role="alert" hidden></p>
+				<p class="hm-message" id="chathub-import-result" hidden></p>
+			</div>
+			<div class="hm-actions">
+				<button type="button" class="btn outline" id="chathub-import-cancel">取消</button>
+				<button type="button" class="btn" id="chathub-import-run" disabled>导入</button>
+			</div>
+		</div>
+	</body>
+</html>

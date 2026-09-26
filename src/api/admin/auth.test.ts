@@ -132,7 +132,8 @@ Deno.test({
 			app.use("*", adminAuth("correct-token", () => "203.0.113.9", 3))
 			app.get("/health", (c) => c.json({ ok: true }))
 
-			const guess = () => app.request("/health", { headers: { authorization: "Bearer wrong" } })
+			const guess = () =>
+				app.request("/health", { headers: { authorization: "Bearer wrong" } })
 			for (let i = 0; i < 3; i++) assertEquals((await guess()).status, 401)
 			// An unmetered 401 costs a caller nothing, which leaves only token length
 			// between an exposed admin plane and every channel credential it holds.
@@ -155,7 +156,9 @@ Deno.test({
 			other.use("*", adminAuth("correct-token", () => "198.51.100.4", 3))
 			other.get("/health", (c) => c.json({ ok: true }))
 			assertEquals(
-				(await other.request("/health", { headers: { authorization: "Bearer correct-token" } }))
+				(await other.request("/health", {
+					headers: { authorization: "Bearer correct-token" },
+				}))
 					.status,
 				200,
 			)

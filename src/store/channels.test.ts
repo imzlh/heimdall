@@ -131,7 +131,10 @@ Deno.test("listHealth agrees with getHealth for every channel", async () => {
 		const map = await listHealth()
 		for (const id of ["x", "y"]) {
 			assertEquals(map.get(id)?.status, (await getHealth(id))?.status)
-			assertEquals(map.get(id)?.consecutiveFailures, (await getHealth(id))?.consecutiveFailures)
+			assertEquals(
+				map.get(id)?.consecutiveFailures,
+				(await getHealth(id))?.consecutiveFailures,
+			)
 		}
 	} finally {
 		kv.close()

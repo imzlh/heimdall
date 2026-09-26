@@ -336,7 +336,10 @@ async function submit(html: string, maxChars: number, url: string): Promise<Extr
 	}
 	// A worker disposed while we waited on `ready` leaves this request without one.
 	if (host !== current) {
-		throw new ExtractFailedError("extraction worker was replaced before the request ran", "worker")
+		throw new ExtractFailedError(
+			"extraction worker was replaced before the request ran",
+			"worker",
+		)
 	}
 	if (current.idleTimer !== undefined) {
 		clearTimeout(current.idleTimer)

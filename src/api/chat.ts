@@ -273,7 +273,9 @@ async function uploadAsset(req: Request) {
 	// ceiling) for no benefit. The annotation only restates what that helper
 	// already returns: `Uint8Array` is generic over its backing buffer while
 	// `BodyInit` admits only `ArrayBuffer`-backed views.
-	const body = await readRequestBody(req, MAX_CHAT_UPLOAD_REQUEST_BYTES) as Uint8Array<ArrayBuffer>
+	const body = await readRequestBody(req, MAX_CHAT_UPLOAD_REQUEST_BYTES) as Uint8Array<
+		ArrayBuffer
+	>
 	const bounded = new Request(req.url, {
 		method: req.method,
 		headers: req.headers,
@@ -397,7 +399,9 @@ export function createChatApi(): Hono {
 
 	app.delete("/conversations/:id", async (c) => {
 		const ok = await deleteChatConversation(c.req.param("id"))
-		if (!ok) return c.json({ error: { message: "conversation not found", type: "not_found" } }, 404)
+		if (!ok) {
+			return c.json({ error: { message: "conversation not found", type: "not_found" } }, 404)
+		}
 		return c.json({ ok: true })
 	})
 
@@ -426,7 +430,10 @@ export function createChatApi(): Hono {
 		// The message is real but has no neighbour that way. A 404 would suggest the
 		// message itself was gone and send the client resyncing for nothing.
 		if (result === "no_sibling") {
-			return c.json({ error: { message: "no branch in that direction", type: "conflict" } }, 409)
+			return c.json(
+				{ error: { message: "no branch in that direction", type: "conflict" } },
+				409,
+			)
 		}
 		return c.json({ conversation: result })
 	})
@@ -530,7 +537,10 @@ export function createChatApi(): Hono {
 			}, 426)
 		}
 		if (!sameOrigin(c.req.raw)) {
-			return c.json({ error: { message: "websocket origin rejected", type: "auth_error" } }, 403)
+			return c.json(
+				{ error: { message: "websocket origin rejected", type: "auth_error" } },
+				403,
+			)
 		}
 		const { socket, response } = Deno.upgradeWebSocket(c.req.raw)
 		// Per-socket session serializes send/stop so frames cannot interleave.

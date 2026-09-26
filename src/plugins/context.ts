@@ -1,7 +1,7 @@
-import type { Channel } from "../types/channel.ts"
-import type { Plugin, PluginContext } from "../types/plugin.ts"
-import { getKv, KV_KEYS } from "../store/kv.ts"
-import { log } from "../util/log.ts"
+import type { Channel } from "../../src/types/channel.ts"
+import type { Plugin, PluginContext } from "../../src/types/plugin.ts"
+import { readPluginStorage, writePluginStorage } from "./business/storage.ts"
+import { log } from "../../src/util/log.ts"
 
 /**
  * Builds the narrow execution context handed to plugin hooks. Plugins get a
@@ -19,23 +19,31 @@ export function resolvePluginBaseUrl(channel: Channel): string | undefined {
 export function buildPluginContext(
 	plugin: Plugin,
 	channel: Channel,
-	opts: { baseUrl?: string; signal?: AbortSignal } = {},
+	opts: { baseUrl?: string; signal?: AbortSignal; httpClient?: Deno.HttpClient } = {},
 ): PluginContext {
 	return {
 		channel,
 		apiKey: channel.apiKey,
 		baseUrl: opts.baseUrl ?? resolvePluginBaseUrl(channel),
+		httpClient: opts.httpClient,
 		extra: channel.pluginExtra ?? {},
 		signal: opts.signal,
-		log: (msg, meta) => log.info(`[plugin:${plugin.id}] ${msg}`, { channel: channel.id, ...meta }),
+		log: (msg, meta) =>
+			log.info(`[plugin:${plugin.id}] ${msg}`, { channel: channel.id, ...meta }),
 		kv: {
-			get: async <T>(key: string): Promise<T | null> => {
-				const res = await getKv().get<T>(KV_KEYS.plugin(plugin.id, channel.id, key))
-				return res.value
-			},
-			set: async (key: string, value: unknown): Promise<void> => {
-				await getKv().set(KV_KEYS.plugin(plugin.id, channel.id, key), value)
-			},
+			get: <T>(key: string) =>
+				readPluginStorage<T>(
+					{ pluginId: plugin.id, channelId: channel.id },
+					key,
+					opts.signal,
+				),
+			set: (key: string, value: unknown) =>
+				writePluginStorage(
+					{ pluginId: plugin.id, channelId: channel.id },
+					key,
+					value,
+					opts.signal,
+				),
 		},
 	}
 }

@@ -110,7 +110,9 @@ class ChatSocket {
 	): Promise<Extract<ChatServerEvent, { type: T }>> {
 		let found: Extract<ChatServerEvent, { type: T }> | undefined
 		await waitFor(() => {
-			found = this.events.find((e): e is Extract<ChatServerEvent, { type: T }> => e.type === type)
+			found = this.events.find((e): e is Extract<ChatServerEvent, { type: T }> =>
+				e.type === type
+			)
 			return found !== undefined
 		}, { timeoutMs, intervalMs: 25, what: `websocket ${type} event` })
 		return found!
@@ -263,27 +265,42 @@ Deno.test("chat ws: send streams deltas and finishes with done", async () => {
 					// Ordering the client depends on: the conversation, then the user and
 					// assistant rows, then deltas against the assistant message id.
 					const conversation = await socket.waitEvent("conversation")
-					await waitFor(() => socket.events.filter((e) => e.type === "message").length >= 2, {
-						timeoutMs: 15_000,
-						what: "user and assistant message events",
-					})
+					await waitFor(
+						() => socket.events.filter((e) => e.type === "message").length >= 2,
+						{
+							timeoutMs: 15_000,
+							what: "user and assistant message events",
+						},
+					)
 					// Wait for the right-hand side of the ordering assertion too. Immediately
 					// after the two rows arrive, `findIndex(delta)` is legitimately -1; treating
 					// that as "delta arrived first" makes a faster test runner fail the exact
 					// healthy ordering it is meant to prove.
 					await socket.waitEvent("delta")
 					const messages = socket.events.filter((e) => e.type === "message")
-					assertEquals(messages.length, 2, "exactly the user and assistant rows are announced")
+					assertEquals(
+						messages.length,
+						2,
+						"exactly the user and assistant rows are announced",
+					)
 					assert(
-						socket.events.indexOf(messages[1]) < socket.events.findIndex((e) => e.type === "delta"),
+						socket.events.indexOf(messages[1]) <
+							socket.events.findIndex((e) => e.type === "delta"),
 						"both message rows must be announced before any delta",
 					)
 
 					const terminal = await socket.waitTerminal()
-					assertEquals(terminal.type, "done", `unexpected terminal event: ${terminal.type}`)
+					assertEquals(
+						terminal.type,
+						"done",
+						`unexpected terminal event: ${terminal.type}`,
+					)
 					assert(terminal.type === "done")
 					assertEquals(terminal.message.status, "complete")
-					assertEquals(textOf(terminal.message as unknown as StoredMessage), STREAMED_TEXT)
+					assertEquals(
+						textOf(terminal.message as unknown as StoredMessage),
+						STREAMED_TEXT,
+					)
 					assert(terminal.runId.length > 0, "done must carry the run id")
 
 					const deltas = socket.events.filter((e) => e.type === "delta")
@@ -341,7 +358,9 @@ Deno.test("chat ws: the streamed reply is persisted and readable over HTTP", asy
 					assertEquals(summary.messageCount, 2)
 					assert(
 						summary.lastMessagePreview.includes("Hello"),
-						`preview should show the reply, got ${JSON.stringify(summary.lastMessagePreview)}`,
+						`preview should show the reply, got ${
+							JSON.stringify(summary.lastMessagePreview)
+						}`,
 					)
 				} finally {
 					await socket.close()
@@ -368,7 +387,12 @@ Deno.test("chat ws: stop aborts the run and cancels the upstream stream", async 
 					// ChatWsSession, which is how a reconnected client stops a run it
 					// did not start on this socket.
 					const conversationId = await createConversation(gw, "e2e-stream")
-					socket.send({ type: "send", model: "e2e-stream", text: "count slowly", conversationId })
+					socket.send({
+						type: "send",
+						model: "e2e-stream",
+						text: "count slowly",
+						conversationId,
+					})
 
 					// Stop only after generation is demonstrably in flight, otherwise the
 					// abort could land before there is anything to cancel.
@@ -471,7 +495,12 @@ Deno.test("chat ws: closing the socket mid-generation detaches instead of aborti
 				try {
 					await socket.waitOpen()
 					conversationId = await createConversation(gw, "e2e-stream")
-					socket.send({ type: "send", model: "e2e-stream", text: "keep going", conversationId })
+					socket.send({
+						type: "send",
+						model: "e2e-stream",
+						text: "keep going",
+						conversationId,
+					})
 					// Disconnect only once the run is genuinely underway.
 					await socket.waitEvent("delta")
 				} finally {
@@ -489,7 +518,11 @@ Deno.test("chat ws: closing the socket mid-generation detaches instead of aborti
 					what: "detached run to complete and persist",
 				})
 
-				assertEquals(upstream.cancels, 0, "a client disconnect must not cancel the upstream")
+				assertEquals(
+					upstream.cancels,
+					0,
+					"a client disconnect must not cancel the upstream",
+				)
 
 				const health = await fetch(`${gw.url}/health`)
 				await health.body?.cancel()
@@ -584,7 +617,11 @@ Deno.test("chat ws: an unroutable model reports an error and keeps the socket op
 					await socket.waitOpen()
 					socket.send({ type: "send", model: "model-no-channel-serves", text: "hi" })
 					const terminal = await socket.waitTerminal()
-					assertEquals(terminal.type, "error", `unexpected terminal event: ${terminal.type}`)
+					assertEquals(
+						terminal.type,
+						"error",
+						`unexpected terminal event: ${terminal.type}`,
+					)
 					assert(terminal.type === "error")
 					assert(terminal.message.length > 0, "the failure must be explained")
 					assert(socket.isOpen, "a failed run must leave the socket usable")

@@ -1,4 +1,4 @@
-import type { FieldDef } from "../types/plugin.ts"
+import type { FieldDef } from "../../src/types/plugin.ts"
 
 /**
  * Shared plugin helpers. Re-exports the plugin types so individual plugins can
@@ -13,7 +13,7 @@ export type {
 	Plugin,
 	PluginContext,
 	ProbeResult,
-} from "../types/plugin.ts"
+} from "../../src/types/plugin.ts"
 
 /** Read a string field from `extra`, trimmed, with an optional default. */
 export function getStr(extra: Record<string, unknown>, key: string, fallback = ""): string {
@@ -39,7 +39,7 @@ export function normalizeBase(url: string): string {
  * Resolve a plugin-configured URL against the channel base URL and enforce that
  * it stays on the same origin. Credential-bearing plugin requests (cookie,
  * token, API key, custom header) must never cross an origin boundary, mirroring
- * `custom-health-probe` and `custom-model-discovery`. Relative URLs resolve
+ * the bundled probes. Relative URLs resolve
  * against the base; embedded credentials, fragments, and non-http(s) schemes
  * are rejected. `label` names the offending field in error messages.
  */

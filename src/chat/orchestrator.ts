@@ -80,6 +80,7 @@ import { historyCharBudget } from "./context-window.ts"
 import { publicAssetUrl } from "../store/asset-links.ts"
 import type { ModelLimits } from "../types/capability.ts"
 import { listMemoryNotes, type MemoryNote } from "../store/memory.ts"
+import { invokeBusinessCapability, listBusinessCapabilities } from "../plugins/business/index.ts"
 
 export interface SendChatInput {
 	conversationId?: string
@@ -113,6 +114,8 @@ export type EmitChatEvent = (event: ChatServerEvent) => void | Promise<void>
 
 export interface ChatRunOptions {
 	signal?: AbortSignal
+	/** Absolute wall-clock deadline owned by the core runtime. */
+	deadline?: number
 }
 
 /**
@@ -413,6 +416,40 @@ export interface ChatOrchestratorOptions {
 	 * settings, an environment variable and a memory store to imply it.
 	 */
 	webTools?: () => Promise<WebToolAvailability>
+	/** Run-scoped tools supplied by Phase 8 business capability plugins. */
+	businessTools?: () => Promise<ChatTool[]>
+}
+
+async function configuredBusinessTools(): Promise<ChatTool[]> {
+	const tools: ChatTool[] = []
+	for (const capability of listBusinessCapabilities("tool")) {
+		try {
+			const resolved = await capability.invoke(undefined, {
+				deadline: Date.now() + WEB_TOOL_SETTINGS_TIMEOUT_MS,
+			})
+			if (
+				resolved &&
+				typeof resolved === "object" &&
+				typeof (resolved as Partial<ChatTool>).name === "string" &&
+				typeof (resolved as Partial<ChatTool>).schema === "function" &&
+				typeof (resolved as Partial<ChatTool>).execute === "function"
+			) {
+				tools.push(resolved as ChatTool)
+			} else {
+				log.warn("business tool capability returned an invalid tool", {
+					capability: capability.id,
+				})
+			}
+		} catch (err) {
+			// Optional tools must fail closed. A broken plugin must not prevent the
+			// core-owned chat run from reaching its normal terminal state.
+			log.warn("business tool capability failed during discovery", {
+				capability: capability.id,
+				error: err instanceof Error ? err.message : String(err),
+			})
+		}
+	}
+	return tools
 }
 
 export type ChatForwarder = (
@@ -752,7 +789,8 @@ async function toOpenAIContent(
 function rendersAsAssistantTurn(msg: ChatMessage): boolean {
 	return msg.role === "assistant" &&
 		msg.content.some((part) =>
-			part.type === "asset" || part.type === "image_generation" || part.type === "reasoning" ||
+			part.type === "asset" || part.type === "image_generation" ||
+			part.type === "reasoning" ||
 			part.type === "ask_user"
 		)
 }
@@ -801,7 +839,9 @@ function assistantTurnText(parts: ChatContentPart[]): string {
 			continue
 		}
 		if (part.type === "ask_user") {
-			chunks.push(part.status === "pending" ? "[你正在等待用户回答]" : "[用户已经回答了你的问题]")
+			chunks.push(
+				part.status === "pending" ? "[你正在等待用户回答]" : "[用户已经回答了你的问题]",
+			)
 			continue
 		}
 		if (part.type !== "asset") continue
@@ -1099,7 +1139,8 @@ async function buildOpenAIMessages(
 		const prompt = window.slice(0, index).findLast((candidate) =>
 			candidate.role === "assistant" &&
 			candidate.content.some((part) =>
-				part.type === "ask_user" && part.requestId === requestId && part.status === "answered"
+				part.type === "ask_user" && part.requestId === requestId &&
+				part.status === "answered"
 			)
 		)
 		if (prompt) pairedAskRequests.add(requestId)
@@ -1135,7 +1176,9 @@ async function buildOpenAIMessages(
 			? msg.content.find((part): part is ChatAskUserPart => part.type === "ask_user")
 			: undefined
 		if (askPart) {
-			const visible = assistantTurnText(msg.content.filter((part) => part.type !== "ask_user"))
+			const visible = assistantTurnText(
+				msg.content.filter((part) => part.type !== "ask_user"),
+			)
 			if (!pairedAskRequests.has(askPart.requestId)) {
 				messages.push({
 					role: "assistant",
@@ -1161,11 +1204,13 @@ async function buildOpenAIMessages(
 			const prior = window.slice(0, index).findLast((candidate) =>
 				candidate.role === "assistant" &&
 				candidate.content.some((part) =>
-					part.type === "ask_user" && part.requestId === requestId && part.status === "answered"
+					part.type === "ask_user" && part.requestId === requestId &&
+					part.status === "answered"
 				)
 			)
 			const answered = prior?.content.find((part): part is ChatAskUserPart =>
-				part.type === "ask_user" && part.requestId === requestId && part.status === "answered"
+				part.type === "ask_user" && part.requestId === requestId &&
+				part.status === "answered"
 			)
 			if (answered) {
 				messages.push({
@@ -1228,7 +1273,10 @@ async function buildOpenAIMessages(
 			const asset = getChatAsset(part.assetId)
 			if (!asset || asset.size > MAX_IMAGE_EDIT_SOURCE_BYTES) continue
 			seen.add(part.assetId)
-			candidates.push({ assetId: part.assetId, label: sourceLabel(part, j + 1, images.length) })
+			candidates.push({
+				assetId: part.assetId,
+				label: sourceLabel(part, j + 1, images.length),
+			})
 		}
 	}
 	const sources = await appendGeneratedSourceImages(
@@ -1278,6 +1326,13 @@ interface OpenAIStreamResult {
 	reasoning: string
 	toolCalls: AccumulatedToolCall[]
 	finishReason: string | null
+	/**
+	 * A conversation title the upstream suggested for this turn (our
+	 * `conversation_title` response field). A source that keeps server-side
+	 * conversation state — ChatHub — hands back the name it chose, letting the
+	 * built-in chat adopt it instead of spending a separate turn to generate one.
+	 */
+	suggestedTitle?: string
 }
 
 /** Fragment shape used by every OpenAI-compatible upstream for a streamed call. */
@@ -1368,6 +1423,7 @@ async function parseOpenAIStream(
 	const thinking = new ThinkTagStream()
 	const toolCalls = new Map<number, AccumulatedToolCall>()
 	let finishReason: string | null = null
+	let suggestedTitle: string | undefined
 	let terminal = false
 	let readerDone = false
 	const pushReasoning = async (delta: string): Promise<void> => {
@@ -1416,6 +1472,10 @@ async function parseOpenAIStream(
 			}
 			const finish = choice?.finish_reason
 			if (typeof finish === "string" && finish) finishReason = finish
+			// Response-level field (top of the chunk, not inside a choice); a source
+			// that names the conversation sends it on the final chunk.
+			const title = chunk.conversation_title
+			if (typeof title === "string" && title.trim()) suggestedTitle = title.trim()
 		} catch (err) {
 			// JSON validity was checked above; only unexpected payload access errors
 			// reach here and must fail the run rather than persist a false success.
@@ -1465,7 +1525,13 @@ async function parseOpenAIStream(
 		// Releases a held partial tag, and reclassifies an unterminated block as
 		// reasoning. Not reached on abort, where the round is discarded anyway.
 		await flushThinking()
-		return { text: full, reasoning, toolCalls: orderedToolCalls(toolCalls), finishReason }
+		return {
+			text: full,
+			reasoning,
+			toolCalls: orderedToolCalls(toolCalls),
+			finishReason,
+			suggestedTitle,
+		}
 	} finally {
 		signal?.removeEventListener("abort", abort)
 		if (!readerDone) await cancelReader(reader)
@@ -1702,15 +1768,22 @@ function askUserTool(): ToolSchema {
 						items: {
 							type: "object",
 							properties: {
-								header: { type: "string", description: "A very short topic label." },
-								question: { type: "string", description: "The question shown to the user." },
+								header: {
+									type: "string",
+									description: "A very short topic label.",
+								},
+								question: {
+									type: "string",
+									description: "The question shown to the user.",
+								},
 								options: {
 									type: "array",
 									// No minItems: an empty array is the open-question form. Requiring two
 									// made a model asked for a filename invent a pair of guesses and
 									// present them as the only answers.
 									maxItems: MAX_ASK_USER_OPTIONS,
-									description: "Likely answers. Omit or leave empty when the answer is open-ended.",
+									description:
+										"Likely answers. Omit or leave empty when the answer is open-ended.",
 									items: {
 										type: "object",
 										properties: {
@@ -1784,13 +1857,16 @@ function parseAskUserQuestions(raw: string): ChatAskUserQuestion[] | null {
 	}
 	const questions = (value as { questions?: unknown })?.questions
 	if (
-		!Array.isArray(questions) || questions.length < 1 || questions.length > MAX_ASK_USER_QUESTIONS
+		!Array.isArray(questions) || questions.length < 1 ||
+		questions.length > MAX_ASK_USER_QUESTIONS
 	) {
 		return null
 	}
 	const normalized: ChatAskUserQuestion[] = []
 	for (const [index, rawQuestion] of questions.entries()) {
-		if (!rawQuestion || typeof rawQuestion !== "object" || Array.isArray(rawQuestion)) return null
+		if (!rawQuestion || typeof rawQuestion !== "object" || Array.isArray(rawQuestion)) {
+			return null
+		}
 		const question = rawQuestion as Record<string, unknown>
 		const header = typeof question.header === "string" ? question.header.trim() : ""
 		const text = typeof question.question === "string" ? question.question.trim() : ""
@@ -1818,8 +1894,12 @@ function parseAskUserQuestions(raw: string): ChatAskUserQuestion[] | null {
 			// renders unselected right after being clicked and clicking it again appends
 			// a second copy. Single-select answers are one whole label and never split,
 			// so those are kept verbatim.
-			const label = multiSelect ? rawLabel.replace(/[,，]+/g, " ").replace(/\s+/g, " ") : rawLabel
-			const description = typeof option.description === "string" ? option.description.trim() : ""
+			const label = multiSelect
+				? rawLabel.replace(/[,，]+/g, " ").replace(/\s+/g, " ")
+				: rawLabel
+			const description = typeof option.description === "string"
+				? option.description.trim()
+				: ""
 			if (
 				!label || label.length > MAX_ASK_USER_LABEL_CHARS ||
 				description.length > MAX_ASK_USER_DESCRIPTION_CHARS
@@ -1901,7 +1981,8 @@ function imageToolFor(sources: ImageSource[], maxCount = 1): ToolSchema {
 		properties.count = {
 			type: "integer",
 			enum: Array.from({ length: maxCount }, (_, index) => index + 1),
-			description: `Optional. How many images to produce from this prompt, 1 to ${maxCount}. ` +
+			description:
+				`Optional. How many images to produce from this prompt, 1 to ${maxCount}. ` +
 				"Use more than one only when the user asked for several options, variants or " +
 				"a choice — each image is generated and billed separately, so do not ask for " +
 				"extras nobody requested. Every image comes from the SAME prompt: to produce " +
@@ -2073,6 +2154,15 @@ interface TextRunContext {
 	 * has, and the transcript would carry a call the run then refuses.
 	 */
 	webTools: WebToolAvailability
+	/** Plugin tools resolved once for this run, preserving run-owned budgets and cancellation. */
+	businessTools: ChatTool[]
+	/**
+	 * Called with an upstream-suggested conversation title when a round carries
+	 * one. The latest wins, so the final answer round's title takes precedence
+	 * over any earlier tool-routing round. Lets the run adopt the source's name
+	 * instead of generating one.
+	 */
+	onSuggestedTitle?: (title: string) => void
 }
 
 /** What the deployment has configured for the tools that reach outside it. */
@@ -2116,6 +2206,8 @@ interface CompletionRound {
 	 * retry, log, or accept the silence.
 	 */
 	finishReason: string | null
+	/** Upstream-suggested conversation title, when the source provided one. */
+	suggestedTitle?: string
 }
 
 /**
@@ -2162,6 +2254,12 @@ async function requestCompletionRound(
 				stream: true,
 				max_tokens: MAX_COMPLETION_TOKENS,
 				reasoning_effort: ctx.reasoningEffort,
+				// Our stable conversation id doubles as the upstream reuse key: a
+				// source that keeps server-side conversation state (e.g. ChatHub)
+				// can then reconnect to the same conversation across turns and take
+				// only the newly appended messages, instead of re-ingesting the full
+				// transcript every round. Sources without that concept ignore it.
+				conversation_id: ctx.conversationId,
 				...(withTools
 					? {
 						tools: toolSchemas,
@@ -2219,6 +2317,7 @@ async function requestCompletionRound(
 			reasoning: result.reasoning,
 			toolCalls: result.toolCalls,
 			finishReason: result.finishReason,
+			suggestedTitle: result.suggestedTitle,
 		}
 	}
 	const data = await res.json().catch(() => null)
@@ -2232,11 +2331,15 @@ async function requestCompletionRound(
 	const reasoning = boundReasoning(native + split.reasoning)
 	if (reasoning) await onReasoning(reasoning, reasoning)
 	if (text) await onDelta(text, text)
+	const suggested = (data as { conversation_title?: unknown })?.conversation_title
 	return {
 		text,
 		reasoning,
 		toolCalls: extractToolCalls(data),
 		finishReason: extractFinishReason(data),
+		suggestedTitle: typeof suggested === "string" && suggested.trim()
+			? suggested.trim()
+			: undefined,
 	}
 }
 
@@ -2324,7 +2427,9 @@ async function executeImageTool(
 	const asCount = typeof requestedCount === "string"
 		? Number(requestedCount.trim())
 		: requestedCount
-	const askedFor = typeof asCount === "number" && Number.isFinite(asCount) ? Math.floor(asCount) : 1
+	const askedFor = typeof asCount === "number" && Number.isFinite(asCount)
+		? Math.floor(asCount)
+		: 1
 	// Clamped rather than refused. An out-of-range count is a near miss on an
 	// optional field, and failing the call would cost the reader a picture over an
 	// argument the gateway can simply bound. The run budget is part of the bound, so
@@ -2333,14 +2438,23 @@ async function executeImageTool(
 		? 1
 		: Math.max(1, Math.min(askedFor, MAX_IMAGES_PER_IMAGE_CALL, remainingImages))
 	try {
-		const assets = await generateImageAsset(
-			prompt,
-			requestedModel,
-			ctx.options,
-			ctx.forwarder,
-			source,
-			(images) => onAttempt(Boolean(source), images),
-			count,
+		const assets = await invokeBusinessCapability(
+			source ? "operation.image.edit" : "operation.image.generate",
+			{ prompt, model: requestedModel, source, count },
+			{
+				signal: ctx.options.signal,
+				deadline: ctx.options.deadline ?? Date.now() + RUN_DEADLINE_MS,
+			},
+			(input) =>
+				generateImageAsset(
+					input.prompt,
+					input.model,
+					ctx.options,
+					ctx.forwarder,
+					input.source,
+					(images) => onAttempt(Boolean(input.source), images),
+					input.count,
+				),
 		)
 		// Deliberately nothing identifying the images goes back — not the bytes, not
 		// a URL, and not the asset id. The bytes would consume the context window
@@ -2509,7 +2623,11 @@ function toolActivityResult(result: string): Pick<ChatToolActivityPart, "status"
 function failPendingActivities(content: ChatContentPart[], message: string): ChatContentPart[] {
 	return content.map((part) =>
 		part.type === "tool_activity" && part.status === "running"
-			? { ...part, status: "error" as const, message: boundText(message, MAX_TOOL_ERROR_CHARS) }
+			? {
+				...part,
+				status: "error" as const,
+				message: boundText(message, MAX_TOOL_ERROR_CHARS),
+			}
 			: part
 	)
 }
@@ -2705,7 +2823,9 @@ async function runTextCompletion(ctx: TextRunContext): Promise<ChatMessage> {
 
 	const persist = (status: "streaming" | "complete"): ChatMessage | null => {
 		const parts = [...completed]
-		if (roundReasoning) parts.push({ type: "reasoning", text: roundReasoning } as ChatReasoningPart)
+		if (roundReasoning) {
+			parts.push({ type: "reasoning", text: roundReasoning } as ChatReasoningPart)
+		}
 		if (roundText) parts.push({ type: "text", text: roundText } as ChatTextPart)
 		return updateChatMessage(ctx.assistant.id, {
 			status,
@@ -2823,13 +2943,20 @@ async function runTextCompletion(ctx: TextRunContext): Promise<ChatMessage> {
 				for (const asset of assets) {
 					// Emitted per image so the page can show each one as it lands rather
 					// than waiting for the whole call to finish.
-					await ctx.emit({ type: "asset", asset, messageId: ctx.assistant.id, generationId })
+					await ctx.emit({
+						type: "asset",
+						asset,
+						messageId: ctx.assistant.id,
+						generationId,
+					})
 					if (asset.size <= MAX_IMAGE_EDIT_SOURCE_BYTES) {
 						produced.push({
 							assetId: asset.id,
 							label: asset.prompt
 								? `你刚刚生成的图片，提示词：${
-									sanitizeSourceLabel(boundText(asset.prompt, MAX_SOURCE_LABEL_CHARS))
+									sanitizeSourceLabel(
+										boundText(asset.prompt, MAX_SOURCE_LABEL_CHARS),
+									)
 								}`
 								: "你刚刚生成的图片",
 						})
@@ -2938,12 +3065,13 @@ async function runTextCompletion(ctx: TextRunContext): Promise<ChatMessage> {
 	 */
 	let retrieved = false
 
-	const tools: ChatTool[] = [askTool, imageTool]
+	const tools: ChatTool[] = [askTool, imageTool, ...ctx.businessTools]
 	if (ctx.webTools.search) {
 		tools.push(webSearchTool({
 			tavilyApiKey: ctx.webTools.tavilyApiKey,
 			searchCookie: ctx.webTools.searchCookie,
 			signal: ctx.options.signal,
+			deadline: ctx.options.deadline,
 			deps: ctx.webTools.transport ? { fetch: ctx.webTools.transport } : undefined,
 			onResults: (urls) => {
 				for (const url of urls) {
@@ -2962,6 +3090,7 @@ async function runTextCompletion(ctx: TextRunContext): Promise<ChatMessage> {
 	if (ctx.webTools.fetch) {
 		tools.push(fetchUrlTool({
 			signal: ctx.options.signal,
+			deadline: ctx.options.deadline,
 			deps: ctx.webTools.transport ? { fetch: ctx.webTools.transport } : undefined,
 			isKnownUrl: (url) => {
 				// Compared as a parser renders it, so a model that spells the address
@@ -3043,9 +3172,16 @@ async function runTextCompletion(ctx: TextRunContext): Promise<ChatMessage> {
 			async (delta, fullSoFar) => {
 				roundReasoning = fullSoFar
 				persist("streaming")
-				await ctx.emit({ type: "reasoning_delta", messageId: ctx.assistant.id, text: delta })
+				await ctx.emit({
+					type: "reasoning_delta",
+					messageId: ctx.assistant.id,
+					text: delta,
+				})
 			},
 		)
+		// Latest wins: a tool-routing round and the final answer round both come
+		// from the same source, and the answer round's title is the one to keep.
+		if (completion.suggestedTitle) ctx.onSuggestedTitle?.(completion.suggestedTitle)
 		if (
 			round === 0 && requiredWebTool &&
 			!completion.toolCalls.some((call) => call.name === requiredWebTool)
@@ -3376,7 +3512,9 @@ async function downloadGeneratedImage(
 		// on a mislabelled file. It also served the wrong content type to the reader
 		// under `nosniff`, so the picture simply failed to render.
 		const mime = sniffImageMime(bytes)
-		if (!mime) throw new Error("generated image is not a supported image (PNG, JPEG, WebP or GIF)")
+		if (!mime) {
+			throw new Error("generated image is not a supported image (PNG, JPEG, WebP or GIF)")
+		}
 		return { bytes, mime, name: generatedImageName(mime) }
 	}
 	if (typeof obj.url === "string") {
@@ -3590,7 +3728,10 @@ async function downloadGeneratedImageUrl(
 		// provider handing back a web page costs nothing to reject. Anything that
 		// might be an image — including the `application/octet-stream` that object
 		// stores serve real PNGs as — is decided on its bytes below.
-		if (declared && !SAFE_GENERATED_IMAGE_TYPES.has(declared) && !isAmbiguousBinaryType(declared)) {
+		if (
+			declared && !SAFE_GENERATED_IMAGE_TYPES.has(declared) &&
+			!isAmbiguousBinaryType(declared)
+		) {
 			await drain(res)
 			throw new Error(`generated image has unsupported content type: ${declared}`)
 		}
@@ -3839,7 +3980,8 @@ export async function sendChatMessage(
  * title, and returning "" lets the caller keep the provisional one.
  */
 function cleanTitle(raw: string): string {
-	const firstLine = raw.split("\n").map((line) => line.trim()).find((line) => line.length > 0) ?? ""
+	const firstLine = raw.split("\n").map((line) => line.trim()).find((line) => line.length > 0) ??
+		""
 	const withoutLabel = firstLine.replace(/^(?:title|标题)\s*[:：]\s*/i, "")
 	const unwrapped = withoutLabel
 		.replace(/^["'“”‘’「」『』]+/, "")
@@ -4101,8 +4243,12 @@ export class ChatOrchestrator {
 	 */
 	#toolRejecting = new ToolRejectingModels()
 	#webTools: () => Promise<WebToolAvailability>
+	#businessTools: () => Promise<ChatTool[]>
 
-	constructor(forwarder: ChatForwarder = forwardInference, options: ChatOrchestratorOptions = {}) {
+	constructor(
+		forwarder: ChatForwarder = forwardInference,
+		options: ChatOrchestratorOptions = {},
+	) {
 		this.#forwarder = forwarder
 		this.#runDeadlineMs = options.runDeadlineMs ?? RUN_DEADLINE_MS
 		this.#bookkeeping = options.bookkeeping ?? defaultBookkeeping
@@ -4111,10 +4257,13 @@ export class ChatOrchestrator {
 			? options.imageEditModels
 			: options.imageEditing
 			? async (_chatModel, generationModel) =>
-				generationModel && await options.imageEditing!(generationModel) ? [generationModel] : []
+				generationModel && await options.imageEditing!(generationModel)
+					? [generationModel]
+					: []
 			: getImageEditModels
 		this.#assetDataUrl = options.assetDataUrl ?? assetReference
 		this.#webTools = options.webTools ?? configuredWebTools
+		this.#businessTools = options.businessTools ?? configuredBusinessTools
 	}
 
 	/**
@@ -4176,6 +4325,7 @@ export class ChatOrchestrator {
 		answer: string,
 		emit: EmitChatEvent,
 		options: ChatRunOptions,
+		suggestedTitle = "",
 	): Promise<void> {
 		try {
 			// Re-read rather than trusting the copy taken before the run: a rename
@@ -4183,13 +4333,18 @@ export class ChatOrchestrator {
 			const current = getChatConversation(conversationId)
 			if (!current?.titleAuto) return
 			if (!question.trim() && !answer.trim()) return
-			const title = await generateConversationTitle(
-				model,
-				question,
-				answer,
-				this.#forwarder,
-				options.signal,
-			)
+			// A source that named the conversation (ChatHub's defaultChatName)
+			// wins outright: it is free and already tuned to the opening turn, so
+			// adopting it skips the extra title-generation request entirely.
+			const suggested = cleanTitle(suggestedTitle)
+			const title = suggested ||
+				await generateConversationTitle(
+					model,
+					question,
+					answer,
+					this.#forwarder,
+					options.signal,
+				)
 			if (!title) return
 			const latest = getChatConversation(conversationId)
 			if (!latest?.titleAuto) return
@@ -4228,6 +4383,7 @@ export class ChatOrchestrator {
 		options: ChatRunOptions = {},
 	): Promise<void> {
 		const deadline = new AbortController()
+		const deadlineAt = Date.now() + this.#runDeadlineMs
 		const timer = setTimeout(() => deadline.abort(), this.#runDeadlineMs)
 		const external = options.signal
 		const onExternalAbort = () => deadline.abort()
@@ -4258,7 +4414,7 @@ export class ChatOrchestrator {
 					continueMessageId: input.continueMessageId,
 				},
 				emit,
-				{ ...options, signal: deadline.signal },
+				{ ...options, signal: deadline.signal, deadline: deadlineAt },
 			)
 		} finally {
 			clearTimeout(timer)
@@ -4302,7 +4458,9 @@ export class ChatOrchestrator {
 			if (text || (input.assetIds?.length ?? 0) > 0 || askResponse || input.editMessageId) {
 				throw new Error("resume cannot include message text, attachments, or an edit")
 			}
-			if (regenerateMessageId && continueMessageId) throw new Error("resume action is ambiguous")
+			if (regenerateMessageId && continueMessageId) {
+				throw new Error("resume action is ambiguous")
+			}
 		} else if (!text && (!input.assetIds || input.assetIds.length === 0) && !askResponse) {
 			throw new Error("message is empty")
 		}
@@ -4315,11 +4473,13 @@ export class ChatOrchestrator {
 		if (
 			askResponse && (
 				!askResponse.requestId || askResponse.requestId.length > 200 ||
-				askResponse.answers.length < 1 || askResponse.answers.length > MAX_ASK_USER_QUESTIONS ||
+				askResponse.answers.length < 1 ||
+				askResponse.answers.length > MAX_ASK_USER_QUESTIONS ||
 				new Set(askResponse.answers.map((answer) => answer.questionId)).size !==
 					askResponse.answers.length ||
 				askResponse.answers.some((answer) =>
-					!answer.questionId || answer.questionId.length > MAX_ASK_USER_QUESTION_ID_CHARS ||
+					!answer.questionId ||
+					answer.questionId.length > MAX_ASK_USER_QUESTION_ID_CHARS ||
 					!answer.value.trim() ||
 					answer.value.length > MAX_ASK_USER_ANSWER_CHARS
 				)
@@ -4466,6 +4626,7 @@ export class ChatOrchestrator {
 			const toolImageModel = await this.#resolveToolImageModel(model)
 			const toolImageEditModel = await this.#resolveToolImageEditModel(model, toolImageModel)
 			const configuredTools = await this.#webTools()
+			const businessTools = await this.#businessTools()
 			if (
 				resumedWebSearch &&
 				!configuredTools.search &&
@@ -4478,10 +4639,16 @@ export class ChatOrchestrator {
 				search: resumedWebSearch && configuredTools.search,
 				fetch: resumedWebSearch && configuredTools.fetch,
 			}
+			// A title the source named for this turn, adopted in place of the
+			// generated one. Latest round wins (see onSuggestedTitle).
+			let suggestedTitle = ""
 			const done = await runTextCompletion({
 				conversationId: conversation.id,
 				assistant,
 				model,
+				onSuggestedTitle: (title) => {
+					suggestedTitle = title
+				},
 				// Resolved per run for the same reason the image models are: the catalogue
 				// is rebuilt as channels are probed, so a conversation started before a
 				// window was published picks it up on its next turn.
@@ -4501,6 +4668,7 @@ export class ChatOrchestrator {
 				resolveAssetDataUrl: this.#assetDataUrl,
 				visualDataUrlCache: new Map(),
 				webTools,
+				businessTools,
 			})
 			// The completion is durable from here. Claim the terminal before any
 			// bookkeeping so a failure while recording it cannot fall into the error
@@ -4513,7 +4681,9 @@ export class ChatOrchestrator {
 				runId,
 			)
 			await emit({ type: "done", runId, message: done })
-			if (!done.content.some((part) => part.type === "ask_user" && part.status === "pending")) {
+			if (
+				!done.content.some((part) => part.type === "ask_user" && part.status === "pending")
+			) {
 				await this.#retitle(
 					conversation.id,
 					model,
@@ -4521,6 +4691,7 @@ export class ChatOrchestrator {
 					assistantTurnText(done.content),
 					emit,
 					options,
+					suggestedTitle,
 				)
 			}
 		} catch (err) {
@@ -4574,7 +4745,10 @@ export class ChatOrchestrator {
 		if (!obj || typeof obj.model !== "string" || !Array.isArray(obj.messages)) {
 			return new Response(
 				JSON.stringify({
-					error: { message: "model and messages are required", type: "invalid_request_error" },
+					error: {
+						message: "model and messages are required",
+						type: "invalid_request_error",
+					},
 				}),
 				{
 					status: 400,
@@ -4586,7 +4760,10 @@ export class ChatOrchestrator {
 		if (!model) {
 			return new Response(
 				JSON.stringify({
-					error: { message: "model is too long or invalid", type: "invalid_request_error" },
+					error: {
+						message: "model is too long or invalid",
+						type: "invalid_request_error",
+					},
 				}),
 				{ status: 400, headers: { "content-type": "application/json" } },
 			)

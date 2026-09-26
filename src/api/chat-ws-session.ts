@@ -341,7 +341,9 @@ export class ChatWsSession {
 						detachedChatRuns--
 					}
 					for (const key of keys) {
-						if (activeConversationRuns.get(key) === entry) activeConversationRuns.delete(key)
+						if (activeConversationRuns.get(key) === entry) {
+							activeConversationRuns.delete(key)
+						}
 					}
 				}
 			},

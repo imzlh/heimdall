@@ -519,30 +519,40 @@ input[type="checkbox"] {
 }
 
 .modal-tabs {
-	display: inline-flex;
-	gap: 6px;
-	margin-bottom: 24px;
-	padding: 4px;
-	background: var(--bg);
-	border: 1px solid var(--border);
-	border-radius: 999px;
+	display: flex;
+	gap: 2px;
+	margin-bottom: 22px;
+	border-bottom: 1px solid var(--border);
 }
-.modal-tab,
-.import-format-tab {
+.modal-tab {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	gap: 7px;
 	border: none;
+	border-bottom: 2px solid transparent;
 	background: transparent;
 	color: var(--text-muted);
-	padding: 8px 18px;
-	border-radius: 999px;
+	/* Lift the label onto the strip's baseline border. */
+	padding: 9px 16px 11px;
+	margin-bottom: -1px;
 	cursor: pointer;
 	font-size: 13px;
 	font-weight: 600;
-	transition: all 0.2s ease;
+	font-family: inherit;
+	transition: color 0.15s ease, border-color 0.15s ease;
 }
-.modal-tab.active,
-.import-format-tab.active {
-	background: var(--accent);
-	color: #ffffff;
+.modal-tab:hover {
+	color: var(--text-secondary);
+}
+.modal-tab:focus-visible {
+	outline: 2px solid var(--accent);
+	outline-offset: -2px;
+	border-radius: 6px;
+}
+.modal-tab.active {
+	color: var(--text);
+	border-bottom-color: var(--accent);
 }
 
 .import-panel {

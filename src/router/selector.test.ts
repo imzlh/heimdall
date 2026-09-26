@@ -190,6 +190,38 @@ Deno.test({
 })
 
 Deno.test({
+	name: "legacy HTTP candidates carry source binding and operation metadata",
+	permissions: { env: true, read: true, write: true },
+	fn: async () => {
+		const kv = await Deno.openKv(":memory:")
+		setKvForTesting(kv)
+		const channel: Channel = {
+			id: "source-metadata",
+			name: "source metadata",
+			enabled: true,
+			priority: 1,
+			apiKey: "test-key",
+			compat: { openai: { baseUrl: "https://source.example", models: ["model"] } },
+			createdAt: "2026-01-01T00:00:00.000Z",
+			updatedAt: "2026-01-01T00:00:00.000Z",
+		}
+		try {
+			await upsertChannel(channel)
+			const candidates = await selectCandidates("openai.chat", "model")
+			assertEquals(candidates.length, 1)
+			assertEquals(candidates[0].route.source, {
+				pluginId: "http-openai-compatible",
+				role: "source",
+				config: {},
+			})
+			assertEquals(candidates[0].route.operation, "openai.chat")
+		} finally {
+			kv.close()
+		}
+	},
+})
+
+Deno.test({
 	name: "aggregate-only legacy health does not suppress both split-origin protocols",
 	permissions: { env: true, read: true, write: true },
 	fn: async () => {
@@ -260,6 +292,89 @@ Deno.test({
 			}
 			// …but the head rotates across successive selections.
 			assertEquals(firsts, ["a", "b", "c"])
+		} finally {
+			kv.close()
+		}
+	},
+})
+
+Deno.test({
+	name: "conversation affinity pins a remembered channel to the front without dropping siblings",
+	permissions: { env: true, read: true, write: true },
+	fn: async () => {
+		const kv = await Deno.openKv(":memory:")
+		setKvForTesting(kv)
+		const { rememberAffineChannel } = await import("./affinity.ts")
+		const mk = (id: string): Channel => ({
+			id,
+			name: id,
+			enabled: true,
+			priority: 5,
+			apiKey: "test-key",
+			compat: { openai: { baseUrl: `https://${id}.example`, models: ["model"] } },
+			createdAt: "2026-01-01T00:00:00.000Z",
+			updatedAt: "2026-01-01T00:00:00.000Z",
+		})
+		try {
+			resetRotationForTesting()
+			for (const id of ["a", "b", "c"]) await upsertChannel(mk(id))
+			// A prior turn of this conversation was served by channel "c".
+			await rememberAffineChannel("conv-1", "c")
+
+			for (let i = 0; i < 3; i++) {
+				const { candidates } = await selectCandidatesDetailed("openai.chat", "model", {
+					conversationId: "conv-1",
+				})
+				// The whole failover pool is still present…
+				assertEquals(
+					[...candidates.map((c) => c.route.channel.id)].sort(),
+					["a", "b", "c"],
+				)
+				// …but "c" leads every time, defeating the round-robin rotation, so
+				// the conversation stays on the account that holds its context.
+				assertEquals(candidates[0].route.channel.id, "c")
+			}
+
+			// A request without the conversation id still rotates freely.
+			resetRotationForTesting()
+			const plain = await selectCandidates("openai.chat", "model")
+			assertEquals(plain[0].route.channel.id, "a")
+		} finally {
+			kv.close()
+		}
+	},
+})
+
+Deno.test({
+	name: "conversation affinity is ignored when the remembered channel is unavailable",
+	permissions: { env: true, read: true, write: true },
+	fn: async () => {
+		const kv = await Deno.openKv(":memory:")
+		setKvForTesting(kv)
+		const { rememberAffineChannel } = await import("./affinity.ts")
+		const mk = (id: string): Channel => ({
+			id,
+			name: id,
+			enabled: true,
+			priority: 5,
+			apiKey: "test-key",
+			compat: { openai: { baseUrl: `https://${id}.example`, models: ["model"] } },
+			createdAt: "2026-01-01T00:00:00.000Z",
+			updatedAt: "2026-01-01T00:00:00.000Z",
+		})
+		try {
+			resetRotationForTesting()
+			for (const id of ["a", "b"]) await upsertChannel(mk(id))
+			// Remembered channel is not in the pool (disabled/removed/unhealthy).
+			await rememberAffineChannel("conv-x", "gone")
+			const { candidates } = await selectCandidatesDetailed("openai.chat", "model", {
+				conversationId: "conv-x",
+			})
+			// Falls back to the normal balanced order; nothing is dropped.
+			assertEquals(
+				[...candidates.map((c) => c.route.channel.id)].sort(),
+				["a", "b"],
+			)
 		} finally {
 			kv.close()
 		}

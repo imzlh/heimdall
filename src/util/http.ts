@@ -66,7 +66,9 @@ export async function readStreamWithLimit(
 	contentLength: string | null = null,
 	options: StreamReadOptions = {},
 ): Promise<Uint8Array> {
-	if (!Number.isSafeInteger(limit) || limit < 0) throw new RangeError("limit must be non-negative")
+	if (!Number.isSafeInteger(limit) || limit < 0) {
+		throw new RangeError("limit must be non-negative")
+	}
 	const declared = declaredLength(contentLength)
 	if (declared !== undefined && declared > limit) {
 		if (stream) await cancelWithDeadline(() => stream.cancel())
@@ -199,6 +201,8 @@ export interface FetchWithTimeoutOptions {
 	 * not be able to silently downgrade the fail-closed default.
 	 */
 	redirect?: RedirectPolicy
+	/** Native client used for a channel-bound outbound proxy. */
+	client?: Deno.HttpClient
 }
 
 /** fetch() with an abort-based timeout. Always clears its timer. */
@@ -241,6 +245,7 @@ export async function fetchWithTimeout(
 				...init,
 				redirect: options.redirect ?? "error",
 				signal: controller.signal,
+				...(options.client ? { client: options.client } : {}),
 			}),
 		)
 		const response = await Promise.race([request, aborted])

@@ -46,7 +46,9 @@ async function addConcurrently(count: number): Promise<Record<AddOutcome, number
 		Array.from({ length: count }, (_, i) =>
 			addMemoryNote(`concurrent note ${i}`)
 				.then((): AddOutcome => "accepted")
-				.catch((err): AddOutcome => err instanceof MemoryFullError ? "refused" : "contended")),
+				.catch((err): AddOutcome =>
+					err instanceof MemoryFullError ? "refused" : "contended"
+				)),
 	)
 	for (const outcome of outcomes) tally[outcome]++
 	return tally
@@ -451,7 +453,10 @@ Deno.test("addMemoryNote: an index disagreeing with the rows does not stop write
 		await getKv().set(KV_KEYS.memoryPrefix(), { writes: 9_999_999 })
 
 		const second = await addMemoryNote("works in Berlin")
-		assertEquals((await listMemoryNotes()).map((n) => n.id).sort(), [first.id, second.id].sort())
+		assertEquals(
+			(await listMemoryNotes()).map((n) => n.id).sort(),
+			[first.id, second.id].sort(),
+		)
 
 		// Including when the index is not even the right shape.
 		await getKv().set(KV_KEYS.memoryPrefix(), "garbage")

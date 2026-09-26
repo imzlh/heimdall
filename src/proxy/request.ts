@@ -3,6 +3,7 @@ import type { EndpointKind } from "../types/protocol.ts"
 import { mapRequestedModel } from "../core/compat.ts"
 import { extractModel } from "./model.ts"
 import { normalizeModelId } from "../core/models/normalize.ts"
+import { parseProtocolEndpoint } from "../plugins/protocol/index.ts"
 
 /**
  * Inbound request parsing. Turns a raw gateway request into a normalized
@@ -35,6 +36,13 @@ export interface InboundRequest {
 	attachment?: { field: string; name: string; mime: string; bytes: Uint8Array }
 	/** Client-supplied multipart fields/files for the public OpenAI image-edit API. */
 	multipart?: MultipartBody
+	/**
+	 * Stable conversation id the caller supplied (`conversation_id`, or
+	 * `previous_response_id`). Lets routing keep a multi-turn conversation on the
+	 * channel that served its earlier turns — essential for an upstream that holds
+	 * server-side conversation state (ChatHub), and harmless for stateless ones.
+	 */
+	conversationId?: string
 }
 
 export interface MultipartBody {
@@ -77,37 +85,6 @@ export async function decodeMultipartBody(
 	return { fields, files }
 }
 
-/** Match a gateway path suffix to a logical endpoint. Order matters. */
-const SUFFIX_ROUTES: ReadonlyArray<[RegExp, EndpointKind]> = [
-	[/chat\/completions\/?(\?|$)/, "openai.chat"],
-	[/completions\/?(\?|$)/, "openai.completions"],
-	[/responses\/?(\?|$)/, "openai.responses"],
-	[/embeddings\/?(\?|$)/, "openai.embeddings"],
-	[/images\/edits\/?(\?|$)/, "openai.images"],
-	[/images\/generations\/?(\?|$)/, "openai.images"],
-	[/messages\/?(\?|$)/, "anthropic.messages"],
-	[/models(\/.*)?(\?|$)/, "openai.models"],
-]
-
-/**
- * Whether the caller speaks the Anthropic protocol.
- *
- * Both protocols publish their catalog at `GET /v1/models`, and the gateway
- * exposes a single set of paths for both, so the path cannot distinguish them.
- * `anthropic-version` is the discriminator: the Anthropic SDKs send it on every
- * request (it is required by their API), and OpenAI clients have no equivalent
- * and never send it.
- *
- * `x-api-key` is not used for this even though Anthropic clients send it too,
- * because the gateway accepts it as an alternative way to present the proxy key
- * (see the auth check in `api/proxy-routes`), so an OpenAI client may legitimately
- * authenticate with it — treating it as a protocol signal would hand those callers
- * a body their SDK cannot parse.
- */
-function speaksAnthropic(headers: Headers | undefined): boolean {
-	return headers?.has("anthropic-version") ?? false
-}
-
 /**
  * Resolve which endpoint a gateway path targets, or null if unrecognized.
  *
@@ -116,16 +93,22 @@ function speaksAnthropic(headers: Headers | undefined): boolean {
  * alone and defaults to OpenAI without them.
  */
 export function parseEndpoint(path: string, headers?: Headers): EndpointKind | null {
-	for (const [re, kind] of SUFFIX_ROUTES) {
-		if (!re.test(path)) continue
-		if (kind === "openai.models" && speaksAnthropic(headers)) return "anthropic.models"
-		return kind
-	}
-	return null
+	return parseProtocolEndpoint(path, headers)
 }
 
 function detectStream(body: Record<string, unknown> | undefined): boolean {
 	return body?.stream === true
+}
+
+/**
+ * The caller's stable conversation id, if any. `conversation_id` is the
+ * gateway's own field (the built-in chat sends it); `previous_response_id` is
+ * the OpenAI Responses-style spelling an external client may use. Either lets
+ * routing pin the conversation to one channel.
+ */
+function conversationIdOf(body: Record<string, unknown> | undefined): string | undefined {
+	const raw = body?.conversation_id ?? body?.previous_response_id
+	return typeof raw === "string" && raw.trim() ? raw.trim() : undefined
 }
 
 export interface RawRequest {
@@ -170,6 +153,7 @@ export function parseInbound(raw: RawRequest): InboundRequest | null {
 			? normalizeModelId(raw.multipart.fields.find((part) => part.name === "model")?.value)
 			: extractModel(raw.bodyBytes),
 		stream: detectStream(parsed),
+		...(conversationIdOf(parsed) ? { conversationId: conversationIdOf(parsed) } : {}),
 		...(raw.multipart ? { multipart: raw.multipart } : {}),
 		...(endpoint === "openai.images"
 			? {

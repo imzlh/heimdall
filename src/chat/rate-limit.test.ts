@@ -2,7 +2,10 @@ import { assertEquals } from "@std/assert"
 import { isRateLimitErrorMessage, isTransientErrorMessage } from "./rate-limit.ts"
 
 Deno.test("transient upstream availability errors are resumable", () => {
-	assertEquals(isTransientErrorMessage("upstream stream error: Upstream service temporarily unavailable"), true)
+	assertEquals(
+		isTransientErrorMessage("upstream stream error: Upstream service temporarily unavailable"),
+		true,
+	)
 	assertEquals(isTransientErrorMessage("upstream returned HTTP 503"), true)
 	assertEquals(isTransientErrorMessage("invalid upstream stream event"), false)
 })

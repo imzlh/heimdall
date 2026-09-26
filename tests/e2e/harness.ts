@@ -104,7 +104,12 @@ export function startFakeUpstream(
 		}
 		if (req.method === "POST" && !probeBody.model) {
 			return Response.json(
-				{ error: { message: "you must provide a model parameter", type: "invalid_request_error" } },
+				{
+					error: {
+						message: "you must provide a model parameter",
+						type: "invalid_request_error",
+					},
+				},
 				{ status: 400 },
 			)
 		}
@@ -142,7 +147,9 @@ export function startFakeUpstream(
 						for (const piece of ["Hello", " from", " a", " real", " socket"]) {
 							if (cancelled) return
 							send(sseFrame({ content: piece }))
-							await new Promise((r) => setTimeout(r, mode === "stream-slow" ? 120 : 15))
+							await new Promise((r) =>
+								setTimeout(r, mode === "stream-slow" ? 120 : 15)
+							)
 						}
 						if (mode === "stream-abrupt-close") {
 							// Die mid-stream, before [DONE]: the common real failure.

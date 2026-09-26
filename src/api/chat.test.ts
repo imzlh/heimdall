@@ -74,7 +74,11 @@ async function modelsRouteBody(): Promise<{
 		await upsertChannel(channel("text", "https://text.example"))
 		await setCapabilities("text", {
 			probedAt: 0,
-			openai: { reachable: true, endpoints: { models: true, chat: true }, models: ["gpt-4o"] },
+			openai: {
+				reachable: true,
+				endpoints: { models: true, chat: true },
+				models: ["gpt-4o"],
+			},
 		})
 		await upsertChannel(channel("broken", "https://broken.example"))
 		await setCapabilities("broken", {
@@ -245,7 +249,11 @@ Deno.test({
 			})
 			await setCapabilities("text", {
 				probedAt: 0,
-				openai: { reachable: true, endpoints: { models: true, chat: true }, models: ["gpt-4o"] },
+				openai: {
+					reachable: true,
+					endpoints: { models: true, chat: true },
+					models: ["gpt-4o"],
+				},
 			})
 			invalidateModelCatalog()
 			const body = await (await createChatApi().request("/models")).json()
@@ -263,7 +271,10 @@ Deno.test({
 	permissions: { env: true, ffi: true, read: true, write: true },
 	fn: () =>
 		withChatStore(async (app) => {
-			assertEquals((await app.request("/conversations", { method: "POST", body: "{" })).status, 400)
+			assertEquals(
+				(await app.request("/conversations", { method: "POST", body: "{" })).status,
+				400,
+			)
 			assertEquals(
 				(await app.request("/conversations", {
 					method: "POST",
@@ -349,12 +360,14 @@ Deno.test({
 			const conversation = createChatConversation({ model: "m" })
 			const runId = createChatRun(conversation.id, "m")
 			assertEquals(
-				(await app.request(`/conversations/${conversation.id}`, { method: "DELETE" })).status,
+				(await app.request(`/conversations/${conversation.id}`, { method: "DELETE" }))
+					.status,
 				409,
 			)
 			finishChatRun(runId, "complete")
 			assertEquals(
-				(await app.request(`/conversations/${conversation.id}`, { method: "DELETE" })).status,
+				(await app.request(`/conversations/${conversation.id}`, { method: "DELETE" }))
+					.status,
 				200,
 			)
 		}),
@@ -371,7 +384,10 @@ Deno.test({
 				mime: "image/png",
 				name: "unused.png",
 			})
-			assertEquals((await app.request(`/assets/${asset.id}`, { method: "DELETE" })).status, 200)
+			assertEquals(
+				(await app.request(`/assets/${asset.id}`, { method: "DELETE" })).status,
+				200,
+			)
 			assertEquals((await app.request(`/assets/${asset.id}`)).status, 404)
 		}),
 })
@@ -399,7 +415,10 @@ Deno.test({
 			const url = new URL(await signedAssetPath(asset.id), "http://x")
 			const exp = url.searchParams.get("exp")
 			const sig = url.searchParams.get("sig")
-			assertEquals((await app.request(`/assets/${asset.id}?exp=${exp}&sig=${sig}`)).status, 200)
+			assertEquals(
+				(await app.request(`/assets/${asset.id}?exp=${exp}&sig=${sig}`)).status,
+				200,
+			)
 
 			// A present-but-wrong signature is refused rather than falling through to the
 			// unsigned path. Otherwise the expiry would be decoration: anyone could drop

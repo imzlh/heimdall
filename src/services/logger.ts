@@ -1,4 +1,5 @@
 import { LOG_FLUSH_DELAY_MS, LOG_MAX_BYTES } from "../config/constants.ts"
+import { dispatchRequestAudit } from "../plugins/business/audit.ts"
 import { type LogSinkRecord, setLogSink } from "../util/log.ts"
 
 /**
@@ -307,6 +308,7 @@ export function recordRequest(entry: RequestLogEntry): void {
 	recent.unshift(sanitized)
 	if (recent.length > MAX_RECENT) recent.length = MAX_RECENT
 	fileLog({ kind: "request", ...sanitized })
+	dispatchRequestAudit(sanitized)
 }
 
 /** Runtime observability for tests and diagnostics; counts are cumulative. */

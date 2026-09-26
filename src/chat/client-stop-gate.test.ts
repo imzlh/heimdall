@@ -80,7 +80,10 @@ Deno.test({
 		assertStringIncludes(source, "const conversationModel = this.currentConv?.model")
 		assertStringIncludes(source, "next !== conversationModel")
 		assertStringIncludes(source, "if (modelChanged && this.model) this.scheduleSettingsSave(0)")
-		assertStringIncludes(source, "const savesTitle = this.conversationTitleDirty && Boolean(title)")
+		assertStringIncludes(
+			source,
+			"const savesTitle = this.conversationTitleDirty && Boolean(title)",
+		)
 		assertStringIncludes(source, "对话设置保存失败，请重试后再生成")
 		assertStringIncludes(source, "reasoningEffort: this.reasoningEffort")
 		assertStringIncludes(source, 'event.type === "reasoning_delta"')

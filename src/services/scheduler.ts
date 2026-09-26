@@ -5,6 +5,7 @@ import { getKv, KV_KEYS } from "../store/kv.ts"
 import { getSettings, type Settings } from "../store/settings.ts"
 import { collectChannelSecrets, getPlugin, runChannelCheckin } from "../plugins/registry.ts"
 import { notifyCheckin } from "./notify.ts"
+import { invokeBusinessCapability } from "../plugins/business/index.ts"
 import { log } from "../util/log.ts"
 import { pruneOldStats } from "../store/stats.ts"
 import {
@@ -239,7 +240,13 @@ function dispatchNotification(
 ): void {
 	try {
 		const secrets = collectChannelSecrets(getPlugin(channel.pluginId), channel)
-		void Promise.resolve(notify(channel.name, success, message, secrets)).catch((err) => {
+		void invokeBusinessCapability(
+			"notification.checkin",
+			{ channelName: channel.name, success, message, secrets },
+			{ deadline: Date.now() + CHECKIN_SWEEP_TIMEOUT_MS },
+			({ channelName, success, message, secrets }) =>
+				notify(channelName, success, message, secrets),
+		).catch((err) => {
 			log.warn("checkin notification failed", { channel: channel.name, error: String(err) })
 		})
 	} catch (err) {
@@ -343,7 +350,8 @@ export async function runDueCheckins(
 	const eligible = channels.filter(isEligible)
 	result.eligible = eligible.length
 	if (eligible.length === 0) return result
-	const runCheckin = options.runCheckin ?? ((channelId: string) => runCheckinForChannel(channelId))
+	const runCheckin = options.runCheckin ??
+		((channelId: string) => runCheckinForChannel(channelId))
 	let next = 0
 	const worker = async (): Promise<void> => {
 		while (true) {
@@ -597,7 +605,8 @@ export function startScheduler(): () => void {
 		void runMaintenance()
 			.then((r) => {
 				if (
-					r.prunedDaily || r.prunedModelDaily || r.finalizedStreams || r.removedOrphanFiles ||
+					r.prunedDaily || r.prunedModelDaily || r.finalizedStreams ||
+					r.removedOrphanFiles ||
 					r.prunedRuns || r.prunedEvents
 				) {
 					log.info("maintenance sweep complete", { ...r })

@@ -2,6 +2,7 @@ import type { Channel, ProtocolTransport, UpstreamAuth } from "../types/channel.
 import type { WireProtocol } from "../types/protocol.ts"
 import type { StreamFraming } from "../streaming/sse.ts"
 import { normalizeModelIds } from "./models/normalize.ts"
+import { getSourceContributionForChannel } from "../plugins/source/registry.ts"
 
 const TRANSPORT_KEYS = new Set([
 	"style",
@@ -35,7 +36,9 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 function safeBasePath(value: string): boolean {
-	if (!value.startsWith("/") || value.length > 256 || value.includes("?") || value.includes("#")) {
+	if (
+		!value.startsWith("/") || value.length > 256 || value.includes("?") || value.includes("#")
+	) {
 		return false
 	}
 	const segments = value.split("/").filter(Boolean)
@@ -155,6 +158,9 @@ export function channelTransportConfigError(channel: Channel): string | null {
 
 /** Whether any servable protocol on this channel needs the channel credential. */
 export function channelRequiresApiKey(channel: Channel): boolean {
+	// A source plugin that carries its own credentials (declared via its
+	// manifest fields) can serve a channel with an empty `apiKey`.
+	if (getSourceContributionForChannel(channel)?.requiresChannelCredential === false) return false
 	for (const protocol of ["openai", "anthropic"] as const) {
 		const compat = channel.compat[protocol]
 		if (!compat || compat.level === "none" || !compat.baseUrl?.trim()) continue
@@ -195,7 +201,10 @@ export function applyUpstreamAuth(
 			break
 		case "custom":
 			if (!auth.headerName) throw new Error("custom upstream auth requires headerName")
-			result.set(auth.headerName, auth.scheme ? `${auth.scheme} ${channel.apiKey}` : channel.apiKey)
+			result.set(
+				auth.headerName,
+				auth.scheme ? `${auth.scheme} ${channel.apiKey}` : channel.apiKey,
+			)
 			break
 		case "none":
 			break

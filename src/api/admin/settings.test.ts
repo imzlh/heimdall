@@ -39,7 +39,9 @@ Deno.test({
 			assertEquals(stored.rateLimitPerMin, 321)
 			assertEquals(stored.logMaxMb, 64)
 
-			const regeneratedResponse = await app.request("/proxy-key/regenerate", { method: "POST" })
+			const regeneratedResponse = await app.request("/proxy-key/regenerate", {
+				method: "POST",
+			})
 			assertEquals(regeneratedResponse.status, 200)
 			const regenerated = await regeneratedResponse.json()
 			assert(typeof regenerated.proxyApiKey === "string")
@@ -264,7 +266,10 @@ Deno.test({
 
 			// The masked view stays masked.
 			const listed = await (await app.request("/")).json()
-			assertEquals(listed.settings.proxyApiKey, "\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022")
+			assertEquals(
+				listed.settings.proxyApiKey,
+				"\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022",
+			)
 
 			// The reveal route returns the real key, and leaves it in place. Before
 			// this route existed the only endpoint returning a real key was
@@ -595,9 +600,18 @@ Deno.test({
 				["//gw.example.com", "scheme-relative resolves against the upstream itself"],
 				["/api", "path-only resolves against the upstream itself"],
 				["ftp://gw.example.com", "non-http scheme"],
-				["https://user:pw@gw.example.com", "embedded credentials would travel with the link"],
-				["https://gw.example.com/?a=1", "a query would land mid-URL once the path is appended"],
-				["https://gw.example.com/#f", "a fragment would land mid-URL once the path is appended"],
+				[
+					"https://user:pw@gw.example.com",
+					"embedded credentials would travel with the link",
+				],
+				[
+					"https://gw.example.com/?a=1",
+					"a query would land mid-URL once the path is appended",
+				],
+				[
+					"https://gw.example.com/#f",
+					"a fragment would land mid-URL once the path is appended",
+				],
 			]
 			for (const [value, why] of rejected) {
 				const res = await app.request("/", {

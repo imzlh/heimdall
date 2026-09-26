@@ -564,13 +564,19 @@ export async function fetchPage(rawUrl: string, deps: FetchPageDeps = {}): Promi
 				)
 			}
 			if (redirects >= MAX_REDIRECTS) {
-				throw new PageFetchError(`${rawUrl} redirected more than ${MAX_REDIRECTS} times`, "blocked")
+				throw new PageFetchError(
+					`${rawUrl} redirected more than ${MAX_REDIRECTS} times`,
+					"blocked",
+				)
 			}
 			const next = resolveRedirect(location, current, allowLoopback)
 			if (visited.has(next)) {
 				// The URL is named because it is the one thing a reader may recognise:
 				// a link that loops is usually a site's own misconfiguration.
-				throw new PageFetchError(`redirect from ${current} loops back to ${next}`, "blocked")
+				throw new PageFetchError(
+					`redirect from ${current} loops back to ${next}`,
+					"blocked",
+				)
 			}
 			current = next
 			continue
@@ -578,7 +584,10 @@ export async function fetchPage(rawUrl: string, deps: FetchPageDeps = {}): Promi
 
 		if (!res.ok) {
 			await drain(res)
-			throw new PageFetchError(`${current} returned HTTP ${res.status}`, statusKind(res.status))
+			throw new PageFetchError(
+				`${current} returned HTTP ${res.status}`,
+				statusKind(res.status),
+			)
 		}
 
 		const header = res.headers.get("content-type")
@@ -611,7 +620,9 @@ export async function fetchPage(rawUrl: string, deps: FetchPageDeps = {}): Promi
 				throw new PageFetchError(`reading ${current} timed out`, "timeout")
 			}
 			throw new PageFetchError(
-				`could not read ${current}: ${error instanceof Error ? error.message : String(error)}`,
+				`could not read ${current}: ${
+					error instanceof Error ? error.message : String(error)
+				}`,
 				"network",
 			)
 		}

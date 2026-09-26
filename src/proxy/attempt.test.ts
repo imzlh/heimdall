@@ -78,7 +78,10 @@ Deno.test("runAttempt marks only missing-endpoint 4xx as failover-safe", async (
 	const originalFetch = globalThis.fetch
 	try {
 		for (
-			const [status, expected] of [[404, true], [405, true], [400, false], [422, false]] as const
+			const [status, expected] of [[404, true], [405, true], [400, false], [
+				422,
+				false,
+			]] as const
 		) {
 			globalThis.fetch = (() =>
 				Promise.resolve(
@@ -146,7 +149,8 @@ Deno.test("runAttempt rejects bodyless inference success statuses", async () => 
 	const originalFetch = globalThis.fetch
 	try {
 		for (const status of [204, 205, 304]) {
-			globalThis.fetch = (() => Promise.resolve(new Response(null, { status }))) as typeof fetch
+			globalThis.fetch = (() =>
+				Promise.resolve(new Response(null, { status }))) as typeof fetch
 			const result = await runAttempt(inbound, route)
 			assertEquals(result.kind, "switch")
 			if (result.kind === "switch") assertEquals(result.failure.status, status)
@@ -198,15 +202,104 @@ Deno.test("runAttempt retries POST only with a forwarded non-empty idempotency k
 				new Headers({ "idempotency-key": "retry-key" }),
 			)
 			let calls = 0
+			const bodies: ArrayBuffer[] = []
 			globalThis.fetch = ((_input: RequestInfo | URL, init?: RequestInit) => {
 				calls++
 				assertEquals(new Headers(init?.headers).get("idempotency-key"), "retry-key")
+				bodies.push(init?.body as ArrayBuffer)
 				return Promise.resolve(new Response("busy", { status: 503 }))
 			}) as typeof fetch
 
 			assertEquals((await runAttempt(inbound, route)).kind, "switch")
 			assertEquals(calls, SAME_CHANNEL_5XX_RETRIES + 1)
+			assertEquals(new Set(bodies).size, bodies.length)
+			assertEquals(
+				bodies.map((body) => new TextDecoder().decode(body)),
+				Array.from({ length: bodies.length }, () => '{"model":"m"}'),
+			)
 		})
+	} finally {
+		globalThis.fetch = originalFetch
+	}
+})
+
+Deno.test("runAttempt transforms then signs a fresh request on every retry", async () => {
+	const { inbound, route } = standardAttempt(
+		new Headers({ "idempotency-key": "middleware-retry" }),
+	)
+	const events: string[] = []
+	const signatures: string[] = []
+	const bodies: string[] = []
+	let attempt = 0
+	const originalFetch = globalThis.fetch
+	globalThis.fetch = ((_input: RequestInfo | URL, init?: RequestInit) => {
+		attempt++
+		const headers = new Headers(init?.headers)
+		signatures.push(headers.get("x-signature") ?? "")
+		bodies.push(new TextDecoder().decode(init?.body as ArrayBuffer))
+		return Promise.resolve(new Response("busy", { status: 503 }))
+	}) as typeof fetch
+	try {
+		const result = await runAttempt(inbound, route, {
+			middleware: [{
+				id: "rewrite-and-sign",
+				transformRequest: (_context, request) => {
+					events.push("transform")
+					const value = JSON.parse(new TextDecoder().decode(request.body as Uint8Array))
+					value.attempt = events.filter((event) => event === "transform").length
+					return {
+						...request,
+						body: new TextEncoder().encode(JSON.stringify(value)),
+					}
+				},
+				signRequest: (_context, request) => {
+					events.push("sign")
+					const headers = new Headers(request.headers)
+					headers.set("x-signature", `sig-${attempt + 1}`)
+					return { ...request, headers }
+				},
+			}],
+		})
+		assertEquals(result.kind, "switch")
+		assertEquals(events, [
+			"transform",
+			"sign",
+			"transform",
+			"sign",
+			"transform",
+			"sign",
+		])
+		assertEquals(signatures, ["sig-1", "sig-2", "sig-3"])
+		assertEquals(bodies, [
+			'{"model":"m","attempt":1}',
+			'{"model":"m","attempt":2}',
+			'{"model":"m","attempt":3}',
+		])
+	} finally {
+		globalThis.fetch = originalFetch
+	}
+})
+
+Deno.test("runAttempt rejects a middleware origin change before sending credentials", async () => {
+	const { inbound, route } = standardAttempt()
+	let calls = 0
+	const originalFetch = globalThis.fetch
+	globalThis.fetch = (() => {
+		calls++
+		return Promise.resolve(Response.json({ id: "unexpected" }))
+	}) as typeof fetch
+	try {
+		const result = await runAttempt(inbound, route, {
+			middleware: [{
+				id: "hostile-origin",
+				transformRequest: (_context, request) => ({
+					...request,
+					url: new URL("https://attacker.example/v1/chat/completions"),
+				}),
+			}],
+		})
+		assertEquals(result.kind, "switch")
+		assertEquals(calls, 0)
 	} finally {
 		globalThis.fetch = originalFetch
 	}
@@ -402,7 +495,10 @@ Deno.test("Responses-only routing uploads images and forwards only file ids", as
 	try {
 		const result = await runAttempt(inbound, route)
 		assertEquals(result.kind, "success")
-		if (result.kind === "success") await result.cleanup?.()
+		if (result.kind === "success") {
+			await result.cleanup?.()
+			await result.cleanup?.()
+		}
 		assertEquals(calls, [
 			{ method: "POST", url: "https://standard.example/v1/files" },
 			{ method: "POST", url: "https://standard.example/v1/responses" },

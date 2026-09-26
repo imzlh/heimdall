@@ -1,0 +1,52 @@
+{
+	"id": "generic-checkin",
+	"name": "Generic Check-in",
+	"version": "2.0.0",
+	"apiVersion": "1",
+	"roles": [
+		"account"
+	],
+	"config": {
+		"fields": [
+			{
+				"key": "checkin_url",
+				"label": "签到 URL",
+				"type": "text",
+				"required": true,
+				"hint": "POST/GET 地址；必须与渠道 base URL 同源"
+			},
+			{
+				"key": "checkin_method",
+				"label": "HTTP Method",
+				"type": "select",
+				"options": [
+					{ "value": "POST", "label": "POST" },
+					{ "value": "GET", "label": "GET" }
+				],
+				"placeholder": "POST"
+			},
+			{ "key": "cookie", "label": "Cookie", "type": "password", "required": true },
+			{
+				"key": "success_keyword",
+				"label": "成功关键词",
+				"type": "text",
+				"placeholder": "success",
+				"hint": "响应包含即视为成功"
+			},
+			{
+				"key": "balance_url",
+				"label": "余额 URL（可选）",
+				"type": "text",
+				"hint": "留空则不查询；填写时必须与渠道 base URL 同源"
+			},
+			{
+				"key": "balance_path",
+				"label": "余额 JSON 路径",
+				"type": "text",
+				"hint": "如 data.balance"
+			}
+		]
+	},
+	"trust": "in-process",
+	"entry": "./mod.ts"
+}

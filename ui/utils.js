@@ -432,7 +432,9 @@ window.hydrateModelMapRows = function (modelMap) {
 	if (!modelMap || typeof modelMap !== "object") return []
 	return Object.entries(modelMap)
 		.filter(([source, target]) => String(source ?? "").trim() && String(target ?? "").trim())
-		.map(([source, target]) => window.newMappingRow(String(source).trim(), String(target).trim()))
+		.map(([source, target]) =>
+			window.newMappingRow(String(source).trim(), String(target).trim())
+		)
 }
 
 window.mappingRowsToObject = function (rows) {
@@ -494,18 +496,7 @@ window.copyText = function (text) {
 	})
 }
 
-// ── Quick Import Helpers ────────────────────────────────────────────────────
-
-window.normalizeImportUrl = function (value) {
-	const normalized = String(value ?? "").trim().replace(/\/+$/, "")
-	if (!normalized) throw new Error("缺少 url")
-	try {
-		new URL(normalized)
-	} catch {
-		throw new Error("url 格式不合法")
-	}
-	return normalized
-}
+// ── Form Validation Helpers ─────────────────────────────────────────────────
 
 /**
  * Validate a user-entered endpoint. Returns "" when acceptable, otherwise a
@@ -525,70 +516,4 @@ window.checkHttpUrl = function (value) {
 	}
 	if (!url.hostname) return "缺少主机名"
 	return ""
-}
-
-window.buildImportedChannelName = function (url, type) {
-	try {
-		const host = new URL(url).host
-		const suffix = type === "openai" ? "OpenAI" : type === "claude" ? "Claude" : "Dual"
-		return `${host} ${suffix}`
-	} catch {
-		return ""
-	}
-}
-
-window.parseNewApiImport = function (raw, importType) {
-	let parsed
-	try {
-		parsed = JSON.parse(raw)
-	} catch {
-		throw new Error("导入内容不是合法 JSON")
-	}
-	if (!parsed || typeof parsed !== "object") {
-		throw new Error("导入内容格式不正确")
-	}
-	if (parsed._type !== "newapi_channel_conn") {
-		throw new Error("暂只支持 _type = newapi_channel_conn")
-	}
-	if (typeof parsed.key !== "string" || !parsed.key.trim()) {
-		throw new Error("缺少 key")
-	}
-	const rootUrl = window.normalizeImportUrl(parsed.url)
-	const openaiUrl = `${rootUrl}/v1`
-	const name = window.buildImportedChannelName(rootUrl, importType)
-
-	if (importType === "openai") {
-		return {
-			name,
-			type: "openai",
-			baseUrl: openaiUrl,
-			baseUrlClaude: "",
-			apiKey: parsed.key.trim(),
-		}
-	}
-	if (importType === "claude") {
-		return {
-			name,
-			type: "claude",
-			baseUrl: rootUrl,
-			baseUrlClaude: "",
-			apiKey: parsed.key.trim(),
-		}
-	}
-	return {
-		name,
-		type: "openai+claude",
-		baseUrl: openaiUrl,
-		baseUrlClaude: rootUrl,
-		apiKey: parsed.key.trim(),
-	}
-}
-
-window.parseQuickImport = function (format, raw, importType) {
-	const trimmed = String(raw ?? "").trim()
-	if (!trimmed) throw new Error("请先粘贴配置内容")
-	if (format === "newapi") {
-		return window.parseNewApiImport(trimmed, importType)
-	}
-	throw new Error("暂不支持该导入格式")
 }

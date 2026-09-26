@@ -210,7 +210,9 @@ function cleanBalanceInfo(info: BalanceInfo): Pick<
 	return {
 		remaining: Number.isFinite(info.remaining) ? info.remaining : undefined,
 		total: Number.isFinite(info.total) ? info.total : undefined,
-		unit: typeof info.unit === "string" ? info.unit.trim().slice(0, 32) || undefined : undefined,
+		unit: typeof info.unit === "string"
+			? info.unit.trim().slice(0, 32) || undefined
+			: undefined,
 		summary: typeof info.summary === "string"
 			? info.summary.trim().slice(0, 512) || undefined
 			: undefined,

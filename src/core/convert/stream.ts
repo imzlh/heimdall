@@ -175,14 +175,20 @@ class OpenAIToAnthropic implements StreamConverter {
 		}
 		if (this.textOpen && this.textIndex !== null) {
 			out.push(
-				encodeSseEvent("content_block_stop", { type: "content_block_stop", index: this.textIndex }),
+				encodeSseEvent("content_block_stop", {
+					type: "content_block_stop",
+					index: this.textIndex,
+				}),
 			)
 			this.textOpen = false
 		}
 		for (const entry of this.tools.values()) {
 			if (entry.open) {
 				out.push(
-					encodeSseEvent("content_block_stop", { type: "content_block_stop", index: entry.index }),
+					encodeSseEvent("content_block_stop", {
+						type: "content_block_stop",
+						index: entry.index,
+					}),
 				)
 				entry.open = false
 			}
@@ -417,7 +423,10 @@ class AnthropicToOpenAI implements StreamConverter {
 				if (delta?.type === "input_json_delta") {
 					const toolIndex = this.toolMap.get(index) ?? 0
 					return [this.chunk({
-						tool_calls: [{ index: toolIndex, function: { arguments: delta.partial_json } }],
+						tool_calls: [{
+							index: toolIndex,
+							function: { arguments: delta.partial_json },
+						}],
 					})]
 				}
 				return []
@@ -484,6 +493,8 @@ export function getStreamConverter(
 	if (inbound === target) return null
 	if (inbound === "anthropic.messages" && target === "openai.chat") return new AnthropicToOpenAI()
 	if (inbound === "openai.chat" && target === "anthropic.messages") return new OpenAIToAnthropic()
-	if (inbound === "openai.responses" && target === "openai.chat") return new ResponsesToChatStream()
+	if (inbound === "openai.responses" && target === "openai.chat") {
+		return new ResponsesToChatStream()
+	}
 	return null
 }

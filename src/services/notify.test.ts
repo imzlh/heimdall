@@ -273,7 +273,9 @@ Deno.test("exact-value masking survives the per-fragment cap", async () => {
 	// redact-after-truncate would leave its tail in the mail.
 	const secret = "a1b2c3d4e5f6g7h8"
 	const padded = `${"x".repeat(MAX_NOTIFICATION_DETAIL_CHARS - 8)}${secret} trailing`
-	const { subject, text } = formatCheckinNotification("渠道 G", true, padded, new Date(), [secret])
+	const { subject, text } = formatCheckinNotification("渠道 G", true, padded, new Date(), [
+		secret,
+	])
 	await sendEmail(subject, text, {
 		timeoutMs: 1_000,
 		loadSettings: enabledSettings,

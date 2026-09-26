@@ -1,30 +1,52 @@
-import type { BalanceInfo, CheckinResult, FieldDef, Plugin, ProbeResult } from "../types/plugin.ts"
-import type { Channel } from "../types/channel.ts"
+import type {
+	BalanceInfo,
+	CheckinResult,
+	FieldDef,
+	Plugin,
+	ProbeResult,
+} from "../../src/types/plugin.ts"
+import type { Channel } from "../../src/types/channel.ts"
+import type { PluginRole } from "./api/roles.ts"
 import { buildPluginContext } from "./context.ts"
 import {
 	PLUGIN_ACCOUNT_OPERATION_TIMEOUT_MS,
 	PLUGIN_DISCOVERY_TIMEOUT_MS,
 	PLUGIN_HEALTH_PROBE_TIMEOUT_MS,
-} from "../config/constants.ts"
-import { openaiBalance } from "./builtin/openai-balance.ts"
-import { newapiBalance } from "./builtin/newapi-balance.ts"
-import { genericCheckin } from "./builtin/generic-checkin.ts"
-import { customModelDiscovery } from "./builtin/custom-model-discovery.ts"
-import { customHealthProbe } from "./builtin/custom-health-probe.ts"
-import { log, redactValues } from "../util/log.ts"
-import { normalizeModelIds } from "../core/models/normalize.ts"
+} from "../../src/config/constants.ts"
+import { log, redactValues } from "../../src/util/log.ts"
+import { normalizeModelIds } from "../../src/core/models/normalize.ts"
+import { discoverPlugins } from "./discovery.ts"
+import type { PluginRegistration } from "./runtime/index.ts"
+import { PluginRegistry, PluginRuntime } from "./runtime/index.ts"
+import { getChannelHttpClient } from "../../src/core/outbound-proxy.ts"
+
+const pluginRegistry = new PluginRegistry<Plugin>()
+for (const registration of await discoverPlugins()) {
+	pluginRegistry.register(registration)
+}
+
+const pluginRuntime = new PluginRuntime(pluginRegistry)
+
+/** Register a validated dynamic plugin without disturbing existing registrations. */
+export function registerDynamicPlugin(registration: PluginRegistration<Plugin>): void {
+	pluginRegistry.register(registration)
+}
 
 /**
- * Static plugin registry. Plugins are plain singletons (stateless except for
- * scoped KV), so there's no async import/instantiation dance — just a map keyed
- * by id. Add new built-ins here; channels reference them via `channel.pluginId`.
+ * Evict all instances before removing a dynamic registration. Disposal errors
+ * are reported to the caller and cannot corrupt another plugin's registration.
  */
-const REGISTRY: Record<string, Plugin> = {
-	[openaiBalance.id]: openaiBalance,
-	[newapiBalance.id]: newapiBalance,
-	[genericCheckin.id]: genericCheckin,
-	[customModelDiscovery.id]: customModelDiscovery,
-	[customHealthProbe.id]: customHealthProbe,
+export async function unregisterDynamicPlugin(
+	id: string,
+): Promise<PluginRegistration<Plugin> | undefined> {
+	if (!pluginRegistry.get(id)) return undefined
+	await pluginRuntime.evict(id)
+	return pluginRegistry.remove(id)
+}
+
+/** Dispose every live plugin instance during application shutdown. */
+export function disposePluginRuntime(): Promise<void> {
+	return pluginRuntime.dispose()
 }
 
 const MAX_PLUGIN_PROBE_MESSAGE_CHARS = 512
@@ -32,6 +54,8 @@ const MAX_PLUGIN_PROBE_MESSAGE_CHARS = 512
 export interface PluginOperationOptions {
 	signal?: AbortSignal
 	timeoutMs?: number
+	/** Reuse the client already resolved by a surrounding channel probe. */
+	httpClient?: Deno.HttpClient
 }
 
 const MAX_ACTIVE_PLUGIN_HOOKS = 64
@@ -88,7 +112,8 @@ function linkedAbortController(parent?: AbortSignal): {
 	dispose: () => void
 } {
 	const controller = new AbortController()
-	const relay = () => controller.abort(parent?.reason ?? new DOMException("Aborted", "AbortError"))
+	const relay = () =>
+		controller.abort(parent?.reason ?? new DOMException("Aborted", "AbortError"))
 	if (parent?.aborted) relay()
 	else parent?.addEventListener("abort", relay, { once: true })
 	return {
@@ -127,11 +152,20 @@ export interface PluginInfo {
 		discoverModels: boolean
 		healthProbe: boolean
 	}
+	/** Declared manifest roles (account, source, protocol, ui, tool, …). */
+	roles?: PluginRole[]
+	/** Isolation mode the package runs under. */
+	trust?: "in-process" | "isolated-process"
+	/** Protocol key this plugin contributes, when it declares one. */
+	protocolKey?: string
 }
 
 export function getPlugin(id: string | undefined | null): Plugin | undefined {
 	if (!id) return undefined
-	return REGISTRY[id]
+	const registration = pluginRegistry.get(id)
+	return registration
+		? pluginRuntime.instance({ pluginId: id, config: {} }, "registry")
+		: undefined
 }
 
 function describe(p: Plugin): PluginInfo {
@@ -150,13 +184,34 @@ function describe(p: Plugin): PluginInfo {
 	}
 }
 
-/** All registered plugins, for the admin UI plugin picker. */
+/**
+ * All registered plugins, for the admin UI plugin picker and the plugin page.
+ *
+ * The runtime instance only knows the hooks a plugin implements; roles, trust
+ * mode, and any contributed protocol live on the manifest, and an operator
+ * deciding whether a package is safe to enable needs to see them.
+ */
 export function listPlugins(): PluginInfo[] {
-	return Object.values(REGISTRY).map(describe)
+	return pluginRegistry.list().map((registration) => {
+		const info = describe(
+			pluginRuntime.instance(
+				{ pluginId: registration.manifest.id, config: {} },
+				"registry",
+			),
+		)
+		return {
+			...info,
+			roles: [...registration.manifest.roles],
+			trust: registration.manifest.trust,
+			...(registration.manifest.protocol?.key
+				? { protocolKey: registration.manifest.protocol.key }
+				: {}),
+		}
+	})
 }
 
 export function getPluginInfo(id: string): PluginInfo | undefined {
-	const p = REGISTRY[id]
+	const p = getPlugin(id)
 	return p ? describe(p) : undefined
 }
 
@@ -219,7 +274,11 @@ async function runPluginAccountHook<T>(
 		timer = setTimeout(() => {
 			controller.abort(new Error(`plugin ${kind} timed out after ${timeoutMs}ms`))
 		}, timeoutMs)
-		const ctx = buildPluginContext(plugin, channel, { signal: controller.signal })
+		const httpClient = options.httpClient ?? await getChannelHttpClient(channel)
+		const ctx = buildPluginContext(plugin, channel, {
+			signal: controller.signal,
+			httpClient,
+		})
 		const raw = startTrackedPluginHook(kind, plugin, channel, () => hook(ctx))
 		return await Promise.race([raw, aborted.promise])
 	} finally {
@@ -244,13 +303,17 @@ export async function discoverChannelModels(
 		throw new RangeError("plugin discovery timeout must be positive")
 	}
 	const { controller, dispose } = linkedAbortController(options.signal)
-	const ctx = buildPluginContext(plugin, channel, { signal: controller.signal })
 	const aborted = rejectOnAbort(controller.signal)
 	let timer: ReturnType<typeof setTimeout> | undefined
 	try {
 		timer = setTimeout(() => {
 			controller.abort(new Error(`plugin discovery timed out after ${timeoutMs}ms`))
 		}, timeoutMs)
+		const httpClient = options.httpClient ?? await getChannelHttpClient(channel)
+		const ctx = buildPluginContext(plugin, channel, {
+			signal: controller.signal,
+			httpClient,
+		})
 		const hook = startTrackedPluginHook(
 			"discovery",
 			plugin,
@@ -314,7 +377,8 @@ function normalizeProbeResult(
 	channel: Channel,
 ): ProbeResult | null {
 	if (
-		!raw || typeof raw !== "object" || typeof (raw as { healthy?: unknown }).healthy !== "boolean"
+		!raw || typeof raw !== "object" ||
+		typeof (raw as { healthy?: unknown }).healthy !== "boolean"
 	) {
 		return null
 	}
@@ -339,6 +403,7 @@ export async function runPluginHealthProbe(
 	channel: Channel,
 	timeoutMs = PLUGIN_HEALTH_PROBE_TIMEOUT_MS,
 	signal?: AbortSignal,
+	httpClient?: Deno.HttpClient,
 ): Promise<ProbeResult | null> {
 	if (!plugin.healthProbe) return null
 	if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
@@ -346,7 +411,6 @@ export async function runPluginHealthProbe(
 	}
 
 	const { controller, dispose } = linkedAbortController(signal)
-	const ctx = buildPluginContext(plugin, channel, { signal: controller.signal })
 	const aborted = rejectOnAbort(controller.signal)
 	const started = performance.now()
 	let timer: ReturnType<typeof setTimeout> | undefined
@@ -354,6 +418,11 @@ export async function runPluginHealthProbe(
 		timer = setTimeout(() => {
 			controller.abort(new Error(`plugin health probe timed out after ${timeoutMs}ms`))
 		}, timeoutMs)
+		const resolvedClient = httpClient ?? await getChannelHttpClient(channel)
+		const ctx = buildPluginContext(plugin, channel, {
+			signal: controller.signal,
+			httpClient: resolvedClient,
+		})
 		const hook = startTrackedPluginHook(
 			"health",
 			plugin,
@@ -368,7 +437,9 @@ export async function runPluginHealthProbe(
 			channel,
 		)
 		if (!result) {
-			log.warn(`plugin ${plugin.id} returned an invalid health result`, { channel: channel.id })
+			log.warn(`plugin ${plugin.id} returned an invalid health result`, {
+				channel: channel.id,
+			})
 		}
 		return result
 	} catch (err) {
@@ -396,5 +467,6 @@ export function probeChannelHealth(
 		channel,
 		options.timeoutMs ?? PLUGIN_HEALTH_PROBE_TIMEOUT_MS,
 		options.signal,
+		options.httpClient,
 	)
 }

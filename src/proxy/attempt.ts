@@ -13,6 +13,9 @@ import type { RateLimitSnapshot } from "../types/stats.ts"
 import { mapModel } from "./request.ts"
 import { buildUpstreamTarget, configuredStreamFraming } from "../core/upstream-transport.ts"
 import { inspectProviderRateLimit } from "./rate-limit.ts"
+import type { AttemptMiddleware } from "../plugins/middleware/index.ts"
+import { prepareMiddlewareRequest } from "../plugins/middleware/index.ts"
+import { getChannelHttpClient } from "../core/outbound-proxy.ts"
 
 export { parseRetryAfter } from "./rate-limit.ts"
 
@@ -152,7 +155,9 @@ export function responseStreamFraming(
 	if (mediaType === "text/event-stream") return configured ?? "sse"
 	if (!requestedStream) return undefined
 	if (mediaType === "application/x-ndjson" || mediaType === "application/ndjson") return "ndjson"
-	if (mediaType === "" || mediaType === "text/plain" || mediaType === "application/octet-stream") {
+	if (
+		mediaType === "" || mediaType === "text/plain" || mediaType === "application/octet-stream"
+	) {
 		return configured ?? "sse"
 	}
 	return undefined
@@ -160,8 +165,14 @@ export function responseStreamFraming(
 
 /** Build the upstream body: convert protocol if needed, map model, force usage. */
 interface PreparedBody {
-	body: Uint8Array | FormData | null
+	bodyFactory: () => Promise<Uint8Array | FormData | null>
 	cleanup?: () => Promise<void>
+}
+
+function copyBodyBytes(bytes: Uint8Array): Uint8Array {
+	const copy = new Uint8Array(bytes.byteLength)
+	copy.set(bytes)
+	return copy
 }
 
 const MAX_FILE_API_RESPONSE_BYTES = 64 * 1024
@@ -178,6 +189,7 @@ async function deleteUpstreamFile(
 	route: ResolvedRoute,
 	inbound: InboundRequest,
 	fileId: string,
+	client?: Deno.HttpClient,
 ): Promise<void> {
 	if (!SAFE_UPSTREAM_FILE_ID.test(fileId)) return
 	try {
@@ -190,6 +202,7 @@ async function deleteUpstreamFile(
 			target.url,
 			{ method: "DELETE", headers: target.headers },
 			NONSTREAM_RESPONSE_TIMEOUT_MS,
+			{ client },
 		)
 		await drain(response)
 	} catch {
@@ -203,6 +216,7 @@ async function uploadResponseImage(
 	inbound: InboundRequest,
 	part: { mime: string; bytes: Uint8Array; name: string },
 	signal?: AbortSignal,
+	client?: Deno.HttpClient,
 ): Promise<string> {
 	const target = buildUpstreamTarget(route.channel, "openai", {
 		baseUrl: route.baseUrl,
@@ -211,13 +225,18 @@ async function uploadResponseImage(
 	})
 	const form = new FormData()
 	form.set("purpose", "vision")
-	form.set("file", new File([toArrayBuffer(part.bytes)], part.name, { type: part.mime }), part.name)
+	form.set(
+		"file",
+		new File([toArrayBuffer(part.bytes)], part.name, { type: part.mime }),
+		part.name,
+	)
 	let response: Response
 	try {
 		response = await fetchWithTimeout(
 			target.url,
 			{ method: "POST", headers: target.headers, body: form, signal },
 			NONSTREAM_RESPONSE_TIMEOUT_MS,
+			{ client },
 		)
 	} catch (err) {
 		if (signal?.aborted) throw err
@@ -258,51 +277,65 @@ async function prepareBody(
 	route: ResolvedRoute,
 	target: EndpointKind,
 	signal?: AbortSignal,
+	client?: Deno.HttpClient,
 ): Promise<PreparedBody> {
 	if (inbound.multipart) {
 		if (route.requiresConversion || target !== "openai.images") {
-			throw new Error("multipart image edits require a native OpenAI-compatible image endpoint")
-		}
-		const form = new FormData()
-		for (const part of inbound.multipart.fields) {
-			if (part.name === "model") continue
-			form.append(part.name, part.value)
-		}
-		const requestedModel = inbound.model
-		if (requestedModel) form.set("model", mapModel(route.channel, requestedModel))
-		for (const part of inbound.multipart.files) {
-			form.append(
-				part.field,
-				new File([toArrayBuffer(part.bytes)], part.name, { type: part.mime }),
-				part.name,
+			throw new Error(
+				"multipart image edits require a native OpenAI-compatible image endpoint",
 			)
 		}
-		return { body: form }
+		return {
+			bodyFactory: () => {
+				const form = new FormData()
+				for (const part of inbound.multipart!.fields) {
+					if (part.name === "model") continue
+					form.append(part.name, part.value)
+				}
+				const requestedModel = inbound.model
+				if (requestedModel) form.set("model", mapModel(route.channel, requestedModel))
+				for (const part of inbound.multipart!.files) {
+					form.append(
+						part.field,
+						new File([toArrayBuffer(part.bytes)], part.name, { type: part.mime }),
+						part.name,
+					)
+				}
+				return Promise.resolve(form)
+			},
+		}
 	}
 	if (!inbound.bodyBytes || inbound.bodyBytes.byteLength === 0) {
-		return { body: inbound.bodyBytes }
+		const body = inbound.bodyBytes
+		return { bodyFactory: () => Promise.resolve(body ? copyBodyBytes(body) : null) }
 	}
 	let obj: Record<string, unknown>
 	try {
 		obj = JSON.parse(new TextDecoder().decode(inbound.bodyBytes)) as Record<string, unknown>
 	} catch {
-		return { body: inbound.bodyBytes } // non-JSON: forward unchanged
+		const body = copyBodyBytes(inbound.bodyBytes)
+		return { bodyFactory: () => Promise.resolve(copyBodyBytes(body)) } // non-JSON: forward unchanged
 	}
 
 	const uploaded: string[] = []
+	let cleaned = false
 	const cleanup = async () => {
-		await Promise.all(uploaded.map((id) => deleteUpstreamFile(route, inbound, id)))
+		if (cleaned) return
+		cleaned = true
+		await Promise.all(uploaded.map((id) => deleteUpstreamFile(route, inbound, id, client)))
 	}
 	let body: Record<string, unknown>
 	try {
 		if (inbound.endpoint === "openai.chat" && target === "openai.responses") {
 			body = await chatRequestToResponses(obj as unknown as OAIChatRequest, async (part) => {
-				const id = await uploadResponseImage(route, inbound, part, signal)
+				const id = await uploadResponseImage(route, inbound, part, signal, client)
 				uploaded.push(id)
 				return id
 			})
 		} else {
-			const converter = route.requiresConversion ? getConverter(inbound.endpoint, target) : null
+			const converter = route.requiresConversion
+				? getConverter(inbound.endpoint, target)
+				: null
 			body = (converter ? converter.convertRequest(obj) : obj) as Record<string, unknown>
 		}
 	} catch (err) {
@@ -329,24 +362,32 @@ async function prepareBody(
 		if (route.requiresConversion || target !== "openai.images") {
 			throw new Error("binary image edits require a native OpenAI-compatible image endpoint")
 		}
-		const form = new FormData()
-		for (const [key, value] of Object.entries(body)) {
-			if (value === undefined || value === null) continue
-			if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") {
-				form.set(key, String(value))
-			}
+		return {
+			bodyFactory: () => {
+				const form = new FormData()
+				for (const [key, value] of Object.entries(body)) {
+					if (value === undefined || value === null) continue
+					if (
+						typeof value === "string" || typeof value === "number" ||
+						typeof value === "boolean"
+					) {
+						form.set(key, String(value))
+					}
+				}
+				const part = inbound.attachment!
+				form.set(
+					part.field,
+					new File([toArrayBuffer(part.bytes)], part.name, { type: part.mime }),
+					part.name,
+				)
+				return Promise.resolve(form)
+			},
 		}
-		const part = inbound.attachment
-		form.set(
-			part.field,
-			new File([toArrayBuffer(part.bytes)], part.name, { type: part.mime }),
-			part.name,
-		)
-		return { body: form }
 	}
 
+	const encoded = new TextEncoder().encode(JSON.stringify(body))
 	return {
-		body: new TextEncoder().encode(JSON.stringify(body)),
+		bodyFactory: () => Promise.resolve(copyBodyBytes(encoded)),
 		...(uploaded.length > 0 ? { cleanup } : {}),
 	}
 }
@@ -397,7 +438,7 @@ export function isMissingEndpointStatus(status: number): boolean {
 export async function runAttempt(
 	inbound: InboundRequest,
 	route: ResolvedRoute,
-	options: { signal?: AbortSignal } = {},
+	options: { signal?: AbortSignal; middleware?: readonly AttemptMiddleware[] } = {},
 ): Promise<AttemptOutcome> {
 	const target = upstreamEndpoint(inbound.endpoint, route)
 	let url: string
@@ -415,9 +456,15 @@ export async function runAttempt(
 	} catch (err) {
 		return { kind: "switch", failure: { error: `invalid upstream transport: ${String(err)}` } }
 	}
+	let client: Deno.HttpClient | undefined
+	try {
+		client = await getChannelHttpClient(route.channel)
+	} catch (err) {
+		return { kind: "switch", failure: { error: `outbound proxy unavailable: ${String(err)}` } }
+	}
 	let prepared: PreparedBody
 	try {
-		prepared = await prepareBody(inbound, route, target, options.signal)
+		prepared = await prepareBody(inbound, route, target, options.signal, client)
 	} catch (err) {
 		if (options.signal?.aborted) throw err
 		if (err instanceof UpstreamFileUploadError) {
@@ -431,8 +478,7 @@ export async function runAttempt(
 			message: `request body is incompatible with the selected protocol: ${String(err)}`,
 		}
 	}
-	const { body, cleanup } = prepared
-	const bodyInit = body instanceof Uint8Array ? toArrayBuffer(body) : body
+	const { bodyFactory, cleanup } = prepared
 	const billableImageRequest = inbound.endpoint === "openai.images"
 	// OpenAI-compatible image relays do not uniformly implement idempotency keys.
 	// Never replay a paid image operation even on the same channel.
@@ -441,10 +487,33 @@ export async function runAttempt(
 	for (let i = 0; i <= retries; i++) {
 		let res: Response
 		try {
+			const body = await bodyFactory()
+			const request = await prepareMiddlewareRequest(
+				{ inbound, route, signal: options.signal },
+				{
+					url: new URL(url),
+					method: inbound.method,
+					headers: new Headers(headers),
+					body,
+				},
+				options.middleware ?? [],
+			)
+			if (request.url.origin !== new URL(url).origin) {
+				throw new Error("middleware cannot change the upstream origin")
+			}
+			const bodyInit = request.body instanceof Uint8Array
+				? toArrayBuffer(request.body)
+				: request.body
 			res = await fetchWithTimeout(
-				url,
-				{ method: inbound.method, headers, body: bodyInit, signal: options.signal },
+				request.url.href,
+				{
+					method: request.method,
+					headers: request.headers,
+					body: bodyInit,
+					signal: options.signal,
+				},
 				NONSTREAM_RESPONSE_TIMEOUT_MS,
+				{ client },
 			)
 		} catch (err) {
 			if (cleanup) await cleanup()
@@ -539,7 +608,10 @@ export async function runAttempt(
 			if (cleanup) await cleanup()
 			return {
 				kind: "switch",
-				failure: { status: res.status, error: "upstream returned an empty success response" },
+				failure: {
+					status: res.status,
+					error: "upstream returned an empty success response",
+				},
 				mayHaveGenerated: billableImageRequest,
 			}
 		}

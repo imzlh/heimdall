@@ -24,6 +24,7 @@ import {
 	recordInferenceStart,
 } from "../proxy/stats-hooks.ts"
 import { createBoundedFlight } from "../util/bounded-flight.ts"
+import { invokeBusinessCapability } from "../plugins/business/index.ts"
 
 /**
  * Public gateway routes (OpenAI- and Anthropic-shaped). This layer is thin on
@@ -70,7 +71,10 @@ export async function withProxyControlPlaneDeadline<T>(
 	try {
 		const blockers: Promise<never>[] = [
 			new Promise((_, reject) => {
-				timer = setTimeout(() => reject(new ProxyControlPlaneTimeoutError(timeoutMs)), timeoutMs)
+				timer = setTimeout(
+					() => reject(new ProxyControlPlaneTimeoutError(timeoutMs)),
+					timeoutMs,
+				)
 			}),
 		]
 		if (signal?.aborted) {
@@ -158,18 +162,35 @@ export function createProxyApp(options: ProxyRoutesOptions = {}): Hono {
 		const proxyKey = settings.proxyApiKey
 		const limit = fixedLimit ?? effectiveLimit(settings.rateLimitPerMin)
 		const scope = peerScope(peerAddress(c))
+		const capabilityContext = {
+			signal: req.signal,
+			deadline: Date.now() + PROXY_CONTROL_PLANE_TIMEOUT_MS,
+		}
 		const rateLimited = () =>
 			c.json({ error: { message: "rate limit exceeded", type: "rate_limit_error" } }, 429)
 
 		if (proxyKey) {
 			const presented = extractClientKey(req.headers)
-			if (!presented || !timingSafeEqual(presented, proxyKey)) {
+			const authenticated = await invokeBusinessCapability(
+				"authentication.proxy",
+				{ presented, expected: proxyKey },
+				capabilityContext,
+				({ presented, expected }) =>
+					typeof presented === "string" && timingSafeEqual(presented, expected),
+			)
+			if (!authenticated) {
 				// Meter the rejection. A 401 that costs nothing lets a caller test
 				// candidate keys at the server's full request rate, so the only thing
 				// standing between an exposed gateway and its credential is the
 				// keyspace. Guessing draws from a bucket of its own, so it cannot be
 				// used to deny service to a valid caller sharing the address.
-				if (!checkRateLimit(authFailureKey(scope), limit)) return rateLimited()
+				const allowed = await invokeBusinessCapability(
+					"rate-limit.proxy",
+					{ key: authFailureKey(scope), limit, category: "authentication" as const },
+					capabilityContext,
+					({ key, limit }) => checkRateLimit(key, limit),
+				)
+				if (!allowed) return rateLimited()
 				return c.json({ error: { message: "invalid api key", type: "auth_error" } }, 401)
 			}
 		}
@@ -178,7 +199,13 @@ export function createProxyApp(options: ProxyRoutesOptions = {}): Hono {
 		// before this point is unmetered and therefore free to call in a loop —
 		// which is how the model catalog (a cached-but-not-free read) and the
 		// unknown-endpoint 404 (a free endpoint scan) escaped the limit.
-		if (!checkRateLimit(servedKey(scope), limit)) return rateLimited()
+		const allowed = await invokeBusinessCapability(
+			"rate-limit.proxy",
+			{ key: servedKey(scope), limit, category: "request" as const },
+			capabilityContext,
+			({ key, limit }) => checkRateLimit(key, limit),
+		)
+		if (!allowed) return rateLimited()
 
 		if (url.pathname.replace(/\/+$/, "") === "/v1/chat/message") {
 			let body: unknown = null
@@ -190,7 +217,10 @@ export function createProxyApp(options: ProxyRoutesOptions = {}): Hono {
 				body = JSON.parse(new TextDecoder().decode(bytes))
 			} catch (err) {
 				if (err instanceof BodyTooLargeError) {
-					return c.json({ error: { message: err.message, type: "request_too_large" } }, 413)
+					return c.json(
+						{ error: { message: err.message, type: "request_too_large" } },
+						413,
+					)
 				}
 				if (req.signal.aborted) {
 					return cancelledResponse()
@@ -206,7 +236,10 @@ export function createProxyApp(options: ProxyRoutesOptions = {}): Hono {
 
 		const endpoint = parseEndpoint(url.pathname, req.headers)
 		if (!endpoint) {
-			return c.json({ error: { message: "unknown endpoint", type: "invalid_request_error" } }, 404)
+			return c.json(
+				{ error: { message: "unknown endpoint", type: "invalid_request_error" } },
+				404,
+			)
 		}
 
 		// Model catalog: served from the cached discovery layer, no upstream call.
@@ -217,7 +250,13 @@ export function createProxyApp(options: ProxyRoutesOptions = {}): Hono {
 		if (isModelListing(endpoint)) {
 			try {
 				const models = await withProxyControlPlaneDeadline(
-					getPublicModels,
+					() =>
+						invokeBusinessCapability(
+							"catalog.public",
+							{ endpoint },
+							capabilityContext,
+							() => getPublicModels(),
+						),
 					PROXY_CONTROL_PLANE_TIMEOUT_MS,
 					req.signal,
 				)
@@ -231,7 +270,12 @@ export function createProxyApp(options: ProxyRoutesOptions = {}): Hono {
 					return cancelledResponse()
 				}
 				return c.json(
-					{ error: { message: "model catalog unavailable", type: "service_unavailable" } },
+					{
+						error: {
+							message: "model catalog unavailable",
+							type: "service_unavailable",
+						},
+					},
 					503,
 				)
 			}
@@ -246,7 +290,10 @@ export function createProxyApp(options: ProxyRoutesOptions = {}): Hono {
 				})
 			} catch (err) {
 				if (err instanceof BodyTooLargeError) {
-					return c.json({ error: { message: err.message, type: "request_too_large" } }, 413)
+					return c.json(
+						{ error: { message: err.message, type: "request_too_large" } },
+						413,
+					)
 				}
 				if (req.signal.aborted) {
 					return cancelledResponse()
@@ -299,7 +346,8 @@ export function createProxyApp(options: ProxyRoutesOptions = {}): Hono {
 				return c.json(
 					{
 						error: {
-							message: "multipart image edit requires a non-empty prompt and image file",
+							message:
+								"multipart image edit requires a non-empty prompt and image file",
 							type: "invalid_request_error",
 						},
 					},
@@ -336,7 +384,22 @@ export function createProxyApp(options: ProxyRoutesOptions = {}): Hono {
 		})
 
 		void recordInferenceStart(model).catch(() => {})
-		const res = await forwardInference(inbound, hooks, { signal: req.signal })
+		const operationId = inbound.endpoint === "openai.images"
+			? (/\/images\/edits\/?$/.test(url.pathname)
+				? "operation.image.edit"
+				: "operation.image.generate")
+			: inbound.endpoint === "openai.embeddings"
+			? "operation.embedding"
+			: "operation.inference"
+		const res = await invokeBusinessCapability(
+			operationId,
+			{ inbound, hooks, options: { signal: req.signal } },
+			{
+				signal: req.signal,
+				deadline: Date.now() + PROXY_CONTROL_PLANE_TIMEOUT_MS,
+			},
+			({ inbound, hooks, options }) => forwardInference(inbound, hooks, options),
+		)
 		if (res.status >= 400) {
 			void recordInferenceGatewayFailure(model, {
 				started,

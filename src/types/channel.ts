@@ -1,4 +1,5 @@
 import type { CompatLevel, WireProtocol } from "./protocol.ts"
+import type { PluginBinding } from "../plugins/api/index.ts"
 
 export type UpstreamAuthMode = "bearer" | "api-key" | "x-api-key" | "none" | "custom"
 
@@ -69,6 +70,15 @@ export interface ChannelCompat {
 	anthropic?: ProtocolCompat
 }
 
+/** Role-separated plugin wiring. Legacy fields remain readable during migration. */
+export interface ChannelBindings {
+	source?: PluginBinding
+	middleware?: PluginBinding[]
+	discovery?: PluginBinding[]
+	health?: PluginBinding[]
+	account?: PluginBinding[]
+}
+
 /**
  * A channel is one upstream provider account. Its capabilities are described
  * by `compat` (where to reach it) plus auto-probed capabilities, not by a
@@ -85,6 +95,8 @@ export interface Channel {
 
 	/** Upstream credential. NEVER serialized to admin clients in full. */
 	apiKey: string
+	/** Optional outbound proxy binding. Missing/disabled bindings fail closed. */
+	proxyId?: string
 
 	/** Per-protocol compatibility declarations (URL + advanced overrides). */
 	compat: ChannelCompat
@@ -98,6 +110,7 @@ export interface Channel {
 	treat401AsCooldown?: boolean
 
 	/** Plugin wiring (balance query, check-in, custom discovery, etc.). */
+	bindings?: ChannelBindings
 	pluginId?: string
 	pluginExtra?: Record<string, unknown>
 	checkinEnabled?: boolean
@@ -109,6 +122,10 @@ export interface Channel {
 /** A channel paired with which protocol/level it would serve for a request. */
 export interface ResolvedRoute {
 	channel: Channel
+	/** Stable source binding selected by the capability-driven router. */
+	source?: PluginBinding
+	/** Operation handler declared by the selected source. */
+	operation?: string
 	/** The upstream protocol we will actually speak. */
 	upstreamProtocol: WireProtocol
 	level: CompatLevel

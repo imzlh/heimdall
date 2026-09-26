@@ -135,6 +135,8 @@ export function inspectProviderRateLimit(
 ): { rateLimit?: RateLimitSnapshot; retryAfterMs?: number } {
 	const rateLimit = parseProviderRateLimit(headers, provider, now)
 	const retryAfterMs = parseRetryAfter(headers.get("retry-after"), now) ??
-		(options.deriveRetryFromReset === false ? undefined : retryAfterFromRateLimit(rateLimit, now))
+		(options.deriveRetryFromReset === false
+			? undefined
+			: retryAfterFromRateLimit(rateLimit, now))
 	return { rateLimit, retryAfterMs }
 }

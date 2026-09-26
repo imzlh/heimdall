@@ -181,7 +181,10 @@ export function openAIResponseToAnthropic(resp: OAIChatResponse): AntResponse {
 		role: "assistant",
 		model: resp.model,
 		content: blocks,
-		stop_reason: openAIFinishToAnthropic(choice?.finish_reason, (msg?.tool_calls?.length ?? 0) > 0),
+		stop_reason: openAIFinishToAnthropic(
+			choice?.finish_reason,
+			(msg?.tool_calls?.length ?? 0) > 0,
+		),
 		stop_sequence: null,
 		usage: anthropicUsageFromOpenAI(resp.usage),
 	}

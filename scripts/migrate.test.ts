@@ -78,6 +78,11 @@ Deno.test("mapChannel: plugin id + cooldownMinutes + timestamps", () => {
 	)
 	assertEquals(ch.notes, "migrated note")
 	assertEquals(ch.pluginId, "newapi-balance")
+	assertEquals(ch.bindings?.account, [{
+		pluginId: "newapi-balance",
+		role: "account",
+		config: {},
+	}])
 	assertEquals(ch.cooldownMs, 300_000)
 	assertEquals(ch.checkinEnabled, true)
 	assertEquals(ch.createdAt, new Date(1_700_000_000_000).toISOString())

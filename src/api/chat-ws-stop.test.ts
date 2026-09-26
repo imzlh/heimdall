@@ -58,7 +58,9 @@ Deno.test({
 				start(controller) {
 					controller.enqueue(
 						new TextEncoder().encode(
-							`data: ${JSON.stringify({ choices: [{ delta: { content: "half" } }] })}\n\n`,
+							`data: ${
+								JSON.stringify({ choices: [{ delta: { content: "half" } }] })
+							}\n\n`,
 						),
 					)
 					// Leave stream open so the next read stays pending.
@@ -87,9 +89,9 @@ Deno.test({
 			assertEquals(stopped[0].message?.content, [{ type: "text", text: "half" }])
 			assertEquals(events.filter((e) => e.type === "done").length, 0)
 
-			const convEvent = events.find((e): e is Extract<ChatServerEvent, { type: "conversation" }> =>
-				e.type === "conversation"
-			)
+			const convEvent = events.find((
+				e,
+			): e is Extract<ChatServerEvent, { type: "conversation" }> => e.type === "conversation")
 			assert(convEvent?.conversation?.id)
 			const detail = getChatConversationDetail(convEvent.conversation.id)
 			const assistant = detail?.messages.find((m) => m.role === "assistant")

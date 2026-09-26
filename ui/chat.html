@@ -20,7 +20,8 @@
 		<script src="https://cdn.jsdelivr.net/npm/marked@12/lib/marked.umd.min.js"></script>
 		<script
 			src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.11.1/build/highlight.min.js"></script>
-		<script defer src="https://cdn.jsdelivr.net/npm/lucide@0.468.0/dist/umd/lucide.min.js"></script>
+		<script defer
+			src="https://cdn.jsdelivr.net/npm/lucide@0.468.0/dist/umd/lucide.min.js"></script>
 		<script
 			defer
 			src="https://cdn.jsdelivr.net/npm/alpinejs@3/dist/cdn.min.js"
@@ -143,7 +144,8 @@
 							stroke-width="2"
 							aria-hidden="true"
 						>
-							<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
+							<path
+								d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
 						</svg>
 						<button
 							class="conv-title"
@@ -220,8 +222,10 @@
 
 			<div class="sidebar-footer">
 				<div class="theme-switch chat-theme-switch" role="group" aria-label="外观主题">
-					<button class="theme-option" type="button" :class="{ active: theme === 'light' }"
-						:aria-pressed="theme === 'light'" @click="setTheme('light')" title="亮色主题">
+					<button class="theme-option" type="button"
+						:class="{ active: theme === 'light' }"
+						:aria-pressed="theme === 'light'" @click="setTheme('light')"
+						title="亮色主题">
 						<i data-lucide="sun" aria-hidden="true"></i>
 						<span>亮色</span>
 					</button>
@@ -344,12 +348,14 @@
 							<svg width="14" height="14" viewBox="0 0 24 24" fill="none"
 								stroke="currentColor" stroke-width="2" aria-hidden="true">
 								<circle cx="12" cy="12" r="3" />
-								<path d="M12 1v2m0 18v2M4.22 4.22l1.42 1.42m12.72 12.72l1.42 1.42M1 12h2m18 0h2M4.22 19.78l1.42-1.42M18.36 5.64l1.42-1.42" />
+								<path
+									d="M12 1v2m0 18v2M4.22 4.22l1.42 1.42m12.72 12.72l1.42 1.42M1 12h2m18 0h2M4.22 19.78l1.42-1.42M18.36 5.64l1.42-1.42" />
 							</svg>
 							<span>对话设置</span>
 						</button>
 						<section class="conversation-settings" id="conversation-settings"
-							x-cloak x-show="showSettings" aria-labelledby="conversation-settings-title"
+							x-cloak x-show="showSettings"
+							aria-labelledby="conversation-settings-title"
 							x-transition:enter="settings-popover-enter"
 							x-transition:enter-start="settings-popover-enter-start"
 							x-transition:enter-end="settings-popover-enter-end"
@@ -358,18 +364,24 @@
 							x-transition:leave-end="settings-popover-leave-end">
 							<div class="settings-panel-head">
 								<div>
-									<h2 class="settings-panel-title" id="conversation-settings-title">对话设置</h2>
-									<p class="settings-panel-note">仅应用于当前对话，修改后自动保存。</p>
+									<h2 class="settings-panel-title"
+										id="conversation-settings-title">对话设置</h2>
+									<p
+										class="settings-panel-note">仅应用于当前对话，修改后自动保存。</p>
 								</div>
-								<button class="settings-retry" type="button" x-show="settingsStatus === 'error'"
-									@click="saveSettings()" :disabled="settingsStatus === 'saving'">重试保存</button>
+								<button class="settings-retry" type="button"
+									x-show="settingsStatus === 'error'"
+									@click="saveSettings()"
+									:disabled="settingsStatus === 'saving'">重试保存</button>
 							</div>
 							<label class="settings-field">
 								<span class="settings-field-head">
 									<span class="settings-label">对话名称</span>
-									<span class="settings-help" x-text="`${conversationTitle.length}/200`"></span>
+									<span class="settings-help"
+										x-text="`${conversationTitle.length}/200`"></span>
 								</span>
-								<input class="settings-input" type="text" x-model="conversationTitle"
+								<input class="settings-input" type="text"
+									x-model="conversationTitle"
 									@input="conversationTitleDirty = true; scheduleSettingsSave()"
 									@blur="normalizeConversationTitle()"
 									maxlength="200" placeholder="为当前对话命名"
@@ -378,11 +390,14 @@
 							<label class="settings-field">
 								<span class="settings-field-head">
 									<span class="settings-label">模型</span>
-									<button class="settings-inline-action" type="button" @click.prevent="reloadModels()"
+									<button class="settings-inline-action" type="button"
+										@click.prevent="reloadModels()"
 										:disabled="loading || streaming || pendingComposer">刷新列表</button>
 								</span>
-								<select class="settings-select" x-model="model" @change="scheduleSettingsSave(0)"
-									:disabled="streaming || pendingComposer || pendingAskPart" aria-label="对话模型">
+								<select class="settings-select" x-model="model"
+									@change="scheduleSettingsSave(0)"
+									:disabled="streaming || pendingComposer || pendingAskPart"
+									aria-label="对话模型">
 									<option value="" disabled
 										x-text="modelsFailed ? '模型加载失败' : (modelList.length === 0 ? '暂无可用模型' : '选择模型')"></option>
 									<template x-for="m in modelList" :key="m.id">
@@ -392,19 +407,26 @@
 							</label>
 							<fieldset class="settings-field">
 								<legend class="settings-label">思考等级</legend>
-								<div class="reasoning-options" role="radiogroup" aria-label="思考等级">
-									<button type="button" role="radio" :aria-checked="reasoningEffort === 'low'"
-										:class="{ selected: reasoningEffort === 'low' }" @click="setReasoningEffort('low')"
+								<div class="reasoning-options" role="radiogroup"
+									aria-label="思考等级">
+									<button type="button" role="radio"
+										:aria-checked="reasoningEffort === 'low'"
+										:class="{ selected: reasoningEffort === 'low' }"
+										@click="setReasoningEffort('low')"
 										:disabled="streaming || pendingComposer || pendingAskPart">
 										<strong>快速</strong><small>更快响应</small>
 									</button>
-									<button type="button" role="radio" :aria-checked="reasoningEffort === 'medium'"
-										:class="{ selected: reasoningEffort === 'medium' }" @click="setReasoningEffort('medium')"
+									<button type="button" role="radio"
+										:aria-checked="reasoningEffort === 'medium'"
+										:class="{ selected: reasoningEffort === 'medium' }"
+										@click="setReasoningEffort('medium')"
 										:disabled="streaming || pendingComposer || pendingAskPart">
 										<strong>默认</strong><small>平衡速度与质量</small>
 									</button>
-									<button type="button" role="radio" :aria-checked="reasoningEffort === 'high'"
-										:class="{ selected: reasoningEffort === 'high' }" @click="setReasoningEffort('high')"
+									<button type="button" role="radio"
+										:aria-checked="reasoningEffort === 'high'"
+										:class="{ selected: reasoningEffort === 'high' }"
+										@click="setReasoningEffort('high')"
 										:disabled="streaming || pendingComposer || pendingAskPart">
 										<strong>深入</strong><small>复杂任务优先</small>
 									</button>
@@ -413,7 +435,8 @@
 							<label class="settings-field">
 								<span class="settings-field-head">
 									<span class="settings-label">系统提示词</span>
-									<button class="settings-inline-action" type="button" @click.prevent="clearSystemPrompt()"
+									<button class="settings-inline-action" type="button"
+										@click.prevent="clearSystemPrompt()"
 										:disabled="!systemPrompt || streaming || pendingComposer || pendingAskPart">清空</button>
 								</span>
 								<textarea x-model="systemPrompt" @input="scheduleSettingsSave()"
@@ -466,15 +489,19 @@
 					<h1>Heimdall Chat</h1>
 					<div class="empty-sub-slot">
 						<p class="empty-sub" x-show="modelList.length > 0"
-							x-transition:enter="ui-fade-enter" x-transition:enter-start="ui-fade-enter-start"
-							x-transition:enter-end="ui-fade-enter-end" x-transition:leave="ui-fade-leave"
+							x-transition:enter="ui-fade-enter"
+							x-transition:enter-start="ui-fade-enter-start"
+							x-transition:enter-end="ui-fade-enter-end"
+							x-transition:leave="ui-fade-leave"
 							x-transition:leave-start="ui-fade-leave-start"
 							x-transition:leave-end="ui-fade-leave-end">
                             选择模型，然后开始一段新对话
                         </p>
 						<p class="empty-sub" x-show="modelList.length === 0 && !modelsFailed"
-							x-transition:enter="ui-fade-enter" x-transition:enter-start="ui-fade-enter-start"
-							x-transition:enter-end="ui-fade-enter-end" x-transition:leave="ui-fade-leave"
+							x-transition:enter="ui-fade-enter"
+							x-transition:enter-start="ui-fade-enter-start"
+							x-transition:enter-end="ui-fade-enter-end"
+							x-transition:leave="ui-fade-leave"
 							x-transition:leave-start="ui-fade-leave-start"
 							x-transition:leave-end="ui-fade-leave-end">
                             暂无可用模型：请先到管理面板配置并启用至少一个渠道，再回到这里对话
@@ -494,30 +521,37 @@
 								class="starter-icon idea"><i data-lucide="sparkles" aria-hidden="true"></i></span>
 							<span
 								class="starter-copy"><strong>梳理想法</strong><small>形成清晰的执行计划</small></span>
-							<i data-lucide="arrow-up-right" class="starter-arrow" aria-hidden="true"></i>
+							<i data-lucide="arrow-up-right" class="starter-arrow"
+								aria-hidden="true"></i>
 						</button>
 						<button class="starter-prompt" type="button"
 							@click="input = '请帮我分析并改进下面这段代码：'; saveDraft(); $nextTick(() => $refs.inputEl.focus())">
-							<span class="starter-icon code"><i data-lucide="code-2" aria-hidden="true"></i></span>
+							<span
+								class="starter-icon code"><i data-lucide="code-2" aria-hidden="true"></i></span>
 							<span
 								class="starter-copy"><strong>分析代码</strong><small>定位问题并给出改进</small></span>
-							<i data-lucide="arrow-up-right" class="starter-arrow" aria-hidden="true"></i>
+							<i data-lucide="arrow-up-right" class="starter-arrow"
+								aria-hidden="true"></i>
 						</button>
 						<button class="starter-prompt" type="button"
 							@click="input = '请理解我的需求并调用图片生成工具：'; saveDraft(); $nextTick(() => $refs.inputEl.focus())">
-							<span class="starter-icon image"><i data-lucide="image" aria-hidden="true"></i></span>
+							<span
+								class="starter-icon image"><i data-lucide="image" aria-hidden="true"></i></span>
 							<span
 								class="starter-copy"><strong>生成图片</strong><small>用文字描述视觉画面</small></span>
-							<i data-lucide="arrow-up-right" class="starter-arrow" aria-hidden="true"></i>
+							<i data-lucide="arrow-up-right" class="starter-arrow"
+								aria-hidden="true"></i>
 						</button>
-						<button class="starter-prompt" type="button" @click="$refs.fileInput.click()"
+						<button class="starter-prompt" type="button"
+							@click="$refs.fileInput.click()"
 							:disabled="uploadingAssets || streaming || pendingComposer || pendingAskPart"
 							:aria-disabled="uploadingAssets || streaming || pendingComposer || pendingAskPart ? 'true' : 'false'">
 							<span
 								class="starter-icon image"><i data-lucide="images" aria-hidden="true"></i></span>
 							<span
 								class="starter-copy"><strong>参考图修改</strong><small>上传图片并描述修改要求</small></span>
-							<i data-lucide="arrow-up-right" class="starter-arrow" aria-hidden="true"></i>
+							<i data-lucide="arrow-up-right" class="starter-arrow"
+								aria-hidden="true"></i>
 						</button>
 					</div>
 					<div class="empty-shortcuts">
@@ -584,8 +618,10 @@
 								<span
 									class="msg-channel"
 									x-show="msg.channelName"
-									x-transition:enter="ui-fade-enter" x-transition:enter-start="ui-fade-enter-start"
-									x-transition:enter-end="ui-fade-enter-end" x-transition:leave="ui-fade-leave"
+									x-transition:enter="ui-fade-enter"
+									x-transition:enter-start="ui-fade-enter-start"
+									x-transition:enter-end="ui-fade-enter-end"
+									x-transition:leave="ui-fade-leave"
 									x-transition:leave-start="ui-fade-leave-start"
 									x-transition:leave-end="ui-fade-leave-end"
 									x-text="'via ' + msg.channelName"
@@ -604,7 +640,8 @@
 									:disabled="streaming || pendingComposer || pendingAskPart"
 									:aria-disabled="streaming || pendingComposer || pendingAskPart ? 'true' : 'false'"
 								>
-									<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+									<svg viewBox="0 0 24 24" fill="none" stroke="currentColor"
+										stroke-width="2"
 										aria-hidden="true">
 										<path d="m9 18 6-6-6-6" />
 									</svg>
@@ -684,7 +721,8 @@
 										:aria-disabled="streaming || uploadingAssets || pendingComposer || pendingAskPart ? 'true' : 'false'"
 									>
 										<svg width="14" height="14" viewBox="0 0 24 24" fill="none"
-											stroke="currentColor" stroke-width="2" aria-hidden="true">
+											stroke="currentColor" stroke-width="2"
+											aria-hidden="true">
 											<rect x="3" y="4" width="18" height="16" rx="2" />
 											<circle cx="8.5" cy="9" r="1.5" />
 											<path d="m4 16 4-4 3 3 2-2 4 4" />
@@ -697,8 +735,10 @@
 									@click="retryLastMessage()"
 									:disabled="streaming || pendingComposer || pendingAskPart"
 									x-show="msg.role === 'assistant' && isPresentationLatest(i)"
-									x-transition:enter="ui-fade-enter" x-transition:enter-start="ui-fade-enter-start"
-									x-transition:enter-end="ui-fade-enter-end" x-transition:leave="ui-fade-leave"
+									x-transition:enter="ui-fade-enter"
+									x-transition:enter-start="ui-fade-enter-start"
+									x-transition:enter-end="ui-fade-enter-end"
+									x-transition:leave="ui-fade-leave"
 									x-transition:leave-start="ui-fade-leave-start"
 									x-transition:leave-end="ui-fade-leave-end"
 									title="重试最后一条消息"
@@ -764,7 +804,8 @@
 											rx="2"
 											ry="2"
 										/>
-										<path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+										<path
+											d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
 									</svg>
 								</button>
 								<button
@@ -813,13 +854,15 @@
 									</svg>
 								</button>
 							</div>
-							<span x-show="presentationMessage(msg, i).status === 'streaming'" class="cursor"
+							<span x-show="presentationMessage(msg, i).status === 'streaming'"
+								class="cursor"
 								x-transition:enter="ui-fade-enter"
 								x-transition:enter-start="ui-fade-enter-start"
 								x-transition:enter-end="ui-fade-enter-end"
 								x-transition:leave="ui-fade-leave"
 								x-transition:leave-start="ui-fade-leave-start"
-								x-transition:leave-end="ui-fade-leave-end" aria-hidden="true"></span>
+								x-transition:leave-end="ui-fade-leave-end"
+								aria-hidden="true"></span>
 						</div>
 					</div>
 				</template>
@@ -840,10 +883,11 @@
 				title="回到最新消息"
 				aria-label="回到最新消息"
 			>
-				<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+				<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+					aria-hidden="true">
 					<path d="M12 5v14m-6-6 6 6 6-6" />
 				</svg>
-            </button>
+			</button>
 
 			<!-- Error -->
 			<div class="error-banner" x-cloak x-show="error"
@@ -853,12 +897,15 @@
 				x-transition:leave="toast-motion-leave"
 				x-transition:leave-start="toast-motion-leave-start"
 				x-transition:leave-end="toast-motion-leave-end" role="alert">
-				<span x-effect="renderTransitionText($el, error)" style="flex: 1; min-width: 0"></span>
+				<span x-effect="renderTransitionText($el, error)"
+					style="flex: 1; min-width: 0"></span>
 				<button
 					x-show="connection === 'failed'"
-					x-transition:enter="ui-fade-enter" x-transition:enter-start="ui-fade-enter-start"
+					x-transition:enter="ui-fade-enter"
+					x-transition:enter-start="ui-fade-enter-start"
 					x-transition:enter-end="ui-fade-enter-end" x-transition:leave="ui-fade-leave"
-					x-transition:leave-start="ui-fade-leave-start" x-transition:leave-end="ui-fade-leave-end"
+					x-transition:leave-start="ui-fade-leave-start"
+					x-transition:leave-end="ui-fade-leave-end"
 					type="button"
 					@click="retryConnection()"
 					title="重新连接"
@@ -905,58 +952,79 @@
 							<div class="ask-user-dock" role="region" aria-label="等待回答的问题">
 								<section class="ask-user-card" aria-label="需要你的回答">
 									<header class="ask-user-heading">
-										<span class="ask-user-heading-mark" aria-hidden="true">?</span>
+										<span class="ask-user-heading-mark"
+											aria-hidden="true">?</span>
 										<h3>需要你的回答</h3>
 										<span class="ask-user-count"
 											x-text="askCompletedCount(askPresentationPart) + '/' + askPresentationPart.questions.length"></span>
 									</header>
-									<template x-for="question in askPresentationPart.questions" :key="question.id">
+									<template x-for="question in askPresentationPart.questions"
+										:key="question.id">
 										<div class="ask-user-step"
 											:class="'is-' + askQuestionState(askPresentationPart, question)">
-											<template x-if="askQuestionState(askPresentationPart, question) === 'done'">
+											<template
+												x-if="askQuestionState(askPresentationPart, question) === 'done'">
 												<button type="button" class="ask-user-recap"
 													@click="reopenAskQuestion(askPresentationPart, question)"
-													:disabled="streaming" :aria-label="'修改回答：' + question.header">
-													<span class="ask-user-recap-mark" aria-hidden="true">
-														<svg viewBox="0 0 16 16" fill="none" stroke="currentColor"
+													:disabled="streaming"
+													:aria-label="'修改回答：' + question.header">
+													<span class="ask-user-recap-mark"
+														aria-hidden="true">
+														<svg viewBox="0 0 16 16" fill="none"
+															stroke="currentColor"
 															stroke-width="2">
 															<path d="m3.5 8 3 3 6-6" />
 														</svg>
 													</span>
 													<small x-text="question.header"></small>
-													<strong x-text="askAnswer(askPresentationPart, question.id)"></strong>
+													<strong
+														x-text="askAnswer(askPresentationPart, question.id)"></strong>
 													<em>修改</em>
 												</button>
 											</template>
-											<template x-if="askQuestionState(askPresentationPart, question) === 'active'">
+											<template
+												x-if="askQuestionState(askPresentationPart, question) === 'active'">
 												<fieldset class="ask-user-question" tabindex="-1">
 													<legend class="ask-user-question-meta">
 														<span x-text="question.header"></span>
-														<em x-show="question.multiSelect" class="ask-user-hint">可多选</em>
+														<em x-show="question.multiSelect"
+															class="ask-user-hint">可多选</em>
 													</legend>
-													<p class="ask-user-prompt" x-text="question.question"></p>
-													<template x-if="(question.options || []).length">
+													<p class="ask-user-prompt"
+														x-text="question.question"></p>
+													<template
+														x-if="(question.options || []).length">
 														<div class="ask-user-options">
-															<template x-for="(option, optionIndex) in (question.options || [])"
+															<template
+																x-for="(option, optionIndex) in (question.options || [])"
 																:key="option.label">
-																<button type="button" class="ask-user-option"
+																<button type="button"
+																	class="ask-user-option"
 																	:style="{ '--option-index': optionIndex }"
 																	:class="{ selected: askIsChosen(askPresentationPart, question, option.label) }"
 																	:aria-pressed="askIsChosen(askPresentationPart, question, option.label) ? 'true' : 'false'"
 																	@click="toggleAskOption(askPresentationPart, question, option.label)"
 																	:disabled="streaming">
-																	<span class="ask-user-option-marker"
+																	<span
+																		class="ask-user-option-marker"
 																		:class="{ 'is-multi': question.multiSelect }"
 																		aria-hidden="true">
-																		<svg x-show="question.multiSelect" viewBox="0 0 16 16"
+																		<svg
+																			x-show="question.multiSelect"
+																			viewBox="0 0 16 16"
 																			fill="none">
-																			<path d="m3.5 8 3 3 6-6" />
+																			<path
+																				d="m3.5 8 3 3 6-6" />
 																		</svg>
 																	</span>
-																	<span class="ask-user-option-copy">
-																		<strong x-text="option.label"></strong>
-																		<template x-if="option.description">
-																			<small x-text="option.description"></small>
+																	<span
+																		class="ask-user-option-copy">
+																		<strong
+																			x-text="option.label"></strong>
+																		<template
+																			x-if="option.description">
+																			<small
+																				x-text="option.description"></small>
 																		</template>
 																	</span>
 																</button>
@@ -987,44 +1055,83 @@
 							@change="chooseFiles($event)"
 							aria-label="选择要上传的图片：支持 PNG、JPEG、WebP、GIF，单个文件不超过 25 MB"
 						>
-						<button class="attach-btn composer-tool-btn" type="button" @click="$refs.fileInput.click()"
+						<button class="attach-btn composer-tool-btn" type="button"
+							@click="$refs.fileInput.click()"
 							:disabled="uploadingAssets || streaming || pendingComposer || pendingAskPart"
-							:title="uploadingAssets ? '正在上传图片' : '上传图片'" aria-label="上传图片">
+							:title="uploadingAssets ? '正在上传图片' : '上传图片'"
+							aria-label="上传图片">
 							<span class="attach-icon-slot" aria-hidden="true">
-								<svg x-show="!uploadingAssets" class="attach-state-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-									<path d="M21.44 11.05 12 20.49a6 6 0 0 1-8.49-8.49l9.9-9.9a4 4 0 0 1 5.66 5.66l-9.9 9.9a2 2 0 1 1-2.83-2.83l9.19-9.19" />
+								<svg x-show="!uploadingAssets" class="attach-state-icon"
+									viewBox="0 0 24 24" fill="none" stroke="currentColor"
+									stroke-width="2">
+									<path
+										d="M21.44 11.05 12 20.49a6 6 0 0 1-8.49-8.49l9.9-9.9a4 4 0 0 1 5.66 5.66l-9.9 9.9a2 2 0 1 1-2.83-2.83l9.19-9.19" />
 								</svg>
-								<svg x-cloak x-show="uploadingAssets" class="attach-state-icon attach-upload-spinner" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
-									<circle cx="12" cy="12" r="8" opacity="0.28" /><path d="M12 4a8 8 0 0 1 8 8" stroke-linecap="round" />
+								<svg x-cloak x-show="uploadingAssets"
+									class="attach-state-icon attach-upload-spinner"
+									viewBox="0 0 24 24" fill="none" stroke="currentColor"
+									stroke-width="2.5">
+									<circle cx="12" cy="12" r="8" opacity="0.28" />
+									<path d="M12 4a8 8 0 0 1 8 8" stroke-linecap="round" />
 								</svg>
 							</span>
 						</button>
-						<div class="composer-assets-control" x-show="selectedAssets.length || uploadFailures.length"
+						<div class="composer-assets-control"
+							x-show="selectedAssets.length || uploadFailures.length"
 							@click.outside="showMoreMenu = false">
-							<button x-ref="moreButton" class="composer-assets-btn composer-tool-btn" type="button"
+							<button x-ref="moreButton" class="composer-assets-btn composer-tool-btn"
+								type="button"
 								:class="{ active: showMoreMenu, error: uploadFailures.length }"
 								@click="showMoreMenu = !showMoreMenu"
-								:aria-expanded="showMoreMenu ? 'true' : 'false'" aria-controls="composer-assets-popover"
+								:aria-expanded="showMoreMenu ? 'true' : 'false'"
+								aria-controls="composer-assets-popover"
 								:aria-label="uploadFailures.length ? '附件上传失败' : `已选择 ${selectedAssets.length} 张图片`">
-								<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="8.5" cy="9" r="1.5"/><path d="m4 16 4-4 3 3 2-2 4 4"/></svg>
-								<span class="composer-tool-badge" x-text="uploadFailures.length || selectedAssets.length"></span>
+								<svg viewBox="0 0 24 24" fill="none" stroke="currentColor"
+									stroke-width="2" aria-hidden="true">
+									<rect x="3" y="4" width="18" height="16" rx="2" />
+									<circle cx="8.5" cy="9" r="1.5" />
+									<path d="m4 16 4-4 3 3 2-2 4 4" />
+								</svg>
+								<span class="composer-tool-badge"
+									x-text="uploadFailures.length || selectedAssets.length"></span>
 							</button>
-							<div id="composer-assets-popover" class="composer-assets-popover" x-cloak x-show="showMoreMenu"
-								x-transition:enter="composer-popover-enter" x-transition:enter-start="composer-popover-enter-start"
-								x-transition:enter-end="composer-popover-enter-end" x-transition:leave="composer-popover-leave"
-								x-transition:leave-start="composer-popover-leave-start" x-transition:leave-end="composer-popover-leave-end">
-								<div class="asset-strip" x-ref="uploadFailureStrip" x-show="uploadFailures.length" aria-live="polite">
-									<template x-for="failure in uploadFailures" :key="failure.id"><div class="asset-chip is-error"><span x-text="failure.name"></span><button type="button" @click="retryUpload(failure.id, $el.closest('.asset-chip'))">重试</button><button type="button" @click="dismissUploadFailure(failure.id, $el.closest('.asset-chip'))">×</button></div></template>
+							<div id="composer-assets-popover" class="composer-assets-popover"
+								x-cloak x-show="showMoreMenu"
+								x-transition:enter="composer-popover-enter"
+								x-transition:enter-start="composer-popover-enter-start"
+								x-transition:enter-end="composer-popover-enter-end"
+								x-transition:leave="composer-popover-leave"
+								x-transition:leave-start="composer-popover-leave-start"
+								x-transition:leave-end="composer-popover-leave-end">
+								<div class="asset-strip" x-ref="uploadFailureStrip"
+									x-show="uploadFailures.length" aria-live="polite">
+									<template x-for="failure in uploadFailures" :key="failure.id">
+										<div
+											class="asset-chip is-error"><span x-text="failure.name"></span><button type="button" @click="retryUpload(failure.id, $el.closest('.asset-chip'))">重试</button><button type="button" @click="dismissUploadFailure(failure.id, $el.closest('.asset-chip'))">×</button></div>
+									</template>
 								</div>
-								<div class="asset-strip reference-assets" role="list" aria-label="待发送的参考图片">
-									<template x-for="(asset, index) in selectedAssets" :key="asset.id"><div class="asset-chip reference-asset-chip" role="listitem" :title="referenceAssetHint(asset, index)"><img :src="asset.url" :alt="asset.name || '参考图片'"><span class="reference-asset-name" x-text="asset.name || asset.mime"></span><button type="button" @click="removeSelectedAsset(asset.id, $el.closest('.asset-chip'))" aria-label="移除附件">×</button></div></template>
+								<div class="asset-strip reference-assets" role="list"
+									aria-label="待发送的参考图片">
+									<template x-for="(asset, index) in selectedAssets"
+										:key="asset.id">
+										<div class="asset-chip reference-asset-chip" role="listitem"
+											:title="referenceAssetHint(asset, index)"><img :src="asset.url" :alt="asset.name || '参考图片'"><span class="reference-asset-name" x-text="asset.name || asset.mime"></span><button type="button" @click="removeSelectedAsset(asset.id, $el.closest('.asset-chip'))" aria-label="移除附件">×</button></div>
+									</template>
 								</div>
 							</div>
 						</div>
-						<button class="web-search-btn composer-tool-btn" type="button" :class="{ active: webSearch }"
-							@click="toggleWebSearch()" :disabled="streaming || pendingComposer || uploadingAssets"
-							:aria-pressed="webSearch ? 'true' : 'false'" :title="webSearch ? '联网搜索已开启' : '联网搜索已关闭'" aria-label="联网搜索">
-							<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a15 15 0 0 1 0 18M12 3a15 15 0 0 0 0 18"/></svg>
+						<button class="web-search-btn composer-tool-btn" type="button"
+							:class="{ active: webSearch }"
+							@click="toggleWebSearch()"
+							:disabled="streaming || pendingComposer || uploadingAssets"
+							:aria-pressed="webSearch ? 'true' : 'false'"
+							:title="webSearch ? '联网搜索已开启' : '联网搜索已关闭'"
+							aria-label="联网搜索">
+							<svg viewBox="0 0 24 24" fill="none" stroke="currentColor"
+								stroke-width="1.8" aria-hidden="true">
+								<circle cx="12" cy="12" r="9" />
+								<path d="M3 12h18M12 3a15 15 0 0 1 0 18M12 3a15 15 0 0 0 0 18" />
+							</svg>
 						</button>
 						<textarea
 							x-ref="inputEl"
@@ -1131,13 +1238,16 @@
 				<button x-ref="imagePreviewClose" type="button" @click="closeImagePreview()"
 					aria-label="关闭图片预览">×</button>
 			</div>
-			<button class="image-preview-nav is-prev" type="button" x-show="imagePreview.items.length > 1"
+			<button class="image-preview-nav is-prev" type="button"
+				x-show="imagePreview.items.length > 1"
 				@click="stepImagePreview(-1)" aria-label="上一张图片">‹</button>
 			<figure class="image-preview-stage" x-show="activePreviewImage">
-				<img :src="activePreviewImage?.url || ''" :alt="activePreviewImage?.alt || '图片预览'">
+				<img :src="activePreviewImage?.url || ''"
+					:alt="activePreviewImage?.alt || '图片预览'">
 				<figcaption x-text="activePreviewImage?.alt || ''"></figcaption>
 			</figure>
-			<button class="image-preview-nav is-next" type="button" x-show="imagePreview.items.length > 1"
+			<button class="image-preview-nav is-next" type="button"
+				x-show="imagePreview.items.length > 1"
 				@click="stepImagePreview(1)" aria-label="下一张图片">›</button>
 		</div>
 
@@ -1222,13 +1332,17 @@
 						:aria-busy="editor.saving ? 'true' : 'false'"
 					>
 						<span class="editor-primary-label" x-show="!editor.saving"
-							x-transition:enter="ui-fade-enter" x-transition:enter-start="ui-fade-enter-start"
-							x-transition:enter-end="ui-fade-enter-end" x-transition:leave="ui-fade-leave"
+							x-transition:enter="ui-fade-enter"
+							x-transition:enter-start="ui-fade-enter-start"
+							x-transition:enter-end="ui-fade-enter-end"
+							x-transition:leave="ui-fade-leave"
 							x-transition:leave-start="ui-fade-leave-start"
 							x-transition:leave-end="ui-fade-leave-end">保存为新分支</span>
 						<span class="editor-primary-label" x-show="editor.saving"
-							x-transition:enter="ui-fade-enter" x-transition:enter-start="ui-fade-enter-start"
-							x-transition:enter-end="ui-fade-enter-end" x-transition:leave="ui-fade-leave"
+							x-transition:enter="ui-fade-enter"
+							x-transition:enter-start="ui-fade-enter-start"
+							x-transition:enter-end="ui-fade-enter-end"
+							x-transition:leave="ui-fade-leave"
 							x-transition:leave-start="ui-fade-leave-start"
 							x-transition:leave-end="ui-fade-leave-end">处理中…</span>
 					</button>

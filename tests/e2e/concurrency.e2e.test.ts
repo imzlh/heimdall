@@ -121,7 +121,9 @@ async function settledStats(gw: Gateway, expectRequests: number): Promise<Counte
 	} catch {
 		const dropped = gw.output().split("\n").filter((l) => l.includes("dropped increment"))
 		throw new Error(
-			`stats never settled at ${expectRequests} requests; last read ${JSON.stringify(latest)}` +
+			`stats never settled at ${expectRequests} requests; last read ${
+				JSON.stringify(latest)
+			}` +
 				`; gateway reported ${dropped.length} dropped increment(s)` +
 				(dropped.length > 0 ? `:\n${dropped.slice(0, 5).join("\n")}` : ""),
 		)
@@ -237,13 +239,21 @@ Deno.test({
 				assertEquals(stats.requests, n, "every request must be counted exactly once")
 				assertEquals(stats.successes, n, "every success must be counted exactly once")
 				assertEquals(stats.failures, 0, "no request failed, so no failure may be recorded")
-				assertEquals(stats.promptTokens, n * NONSTREAM_USAGE.prompt, "prompt tokens must be exact")
+				assertEquals(
+					stats.promptTokens,
+					n * NONSTREAM_USAGE.prompt,
+					"prompt tokens must be exact",
+				)
 				assertEquals(
 					stats.completionTokens,
 					n * NONSTREAM_USAGE.completion,
 					"completion tokens must be exact",
 				)
-				assertEquals(stats.totalTokens, n * NONSTREAM_USAGE.total, "total tokens must be exact")
+				assertEquals(
+					stats.totalTokens,
+					n * NONSTREAM_USAGE.total,
+					"total tokens must be exact",
+				)
 			})
 		} finally {
 			await gw.stop()
@@ -287,7 +297,11 @@ Deno.test("concurrency: 25 simultaneous streams each arrive complete and uncorru
 			const streams = await Promise.all(responses.map((r) => readSse(r)))
 
 			for (const [i, stream] of streams.entries()) {
-				assertEquals(stream.error, undefined, `stream ${i} broke mid-flight: ${stream.error}`)
+				assertEquals(
+					stream.error,
+					undefined,
+					`stream ${i} broke mid-flight: ${stream.error}`,
+				)
 				assert(
 					stream.text.trimEnd().endsWith("data: [DONE]"),
 					`stream ${i} was truncated; tail: ${JSON.stringify(stream.text.slice(-120))}`,
@@ -300,7 +314,9 @@ Deno.test("concurrency: 25 simultaneous streams each arrive complete and uncorru
 					.map((payload) => JSON.parse(payload))
 					.flatMap((frame) => frame.choices ?? [])
 					.map((choice: { delta?: { content?: string } }) => choice.delta?.content)
-					.filter((content: string | undefined) => content !== undefined && content !== "")
+					.filter((content: string | undefined) =>
+						content !== undefined && content !== ""
+					)
 				assertEquals(
 					contents,
 					STREAM_PIECES,
@@ -424,7 +440,11 @@ Deno.test("concurrency: load spreads across equal-priority channels under load",
 			)
 			const bodies = await Promise.all(responses.map((r) => r.json()))
 			for (let i = 0; i < n; i++) {
-				assertEquals(responses[i].status, 200, `request ${i} failed: ${JSON.stringify(bodies[i])}`)
+				assertEquals(
+					responses[i].status,
+					200,
+					`request ${i} failed: ${JSON.stringify(bodies[i])}`,
+				)
 			}
 
 			const spread = upstreams.map((upstream, i) => inferenceHits(upstream) - probeHits[i])
@@ -436,7 +456,10 @@ Deno.test("concurrency: load spreads across equal-priority channels under load",
 			// collapsed onto one or two upstreams.
 			const fairShare = n / upstreams.length
 			for (const [i, hits] of spread.entries()) {
-				assert(hits > 0, `channel ${i} received no traffic at all; distribution was ${spread}`)
+				assert(
+					hits > 0,
+					`channel ${i} received no traffic at all; distribution was ${spread}`,
+				)
 				assert(
 					hits >= fairShare * 0.5 && hits <= fairShare * 1.5,
 					`channel ${i} served ${hits} of ${n} requests, outside a fair share of ` +
@@ -473,7 +496,11 @@ Deno.test("concurrency: clients keep succeeding while one channel is failing", a
 		await withDeadline(120_000, "concurrent failover", async () => {
 			await configureChannel(gw, { name: "failing", baseUrl: bad.baseUrl, priority: 5 })
 			for (const [i, upstream] of good.entries()) {
-				await configureChannel(gw, { name: `healthy-${i}`, baseUrl: upstream.baseUrl, priority: 5 })
+				await configureChannel(gw, {
+					name: `healthy-${i}`,
+					baseUrl: upstream.baseUrl,
+					priority: 5,
+				})
 			}
 			bad.setMode("500")
 			const key = await getProxyKey(gw)
@@ -511,7 +538,11 @@ Deno.test("concurrency: clients keep succeeding while one channel is failing", a
 			const servedByHealthy = good
 				.map((upstream, i) => inferenceHits(upstream) - goodProbeHits[i])
 				.reduce((a, b) => a + b, 0)
-			assertEquals(servedByHealthy, n, "every client response must come from a healthy upstream")
+			assertEquals(
+				servedByHealthy,
+				n,
+				"every client response must come from a healthy upstream",
+			)
 
 			// The process must not be wedged by the failure burst.
 			const health = await fetch(`${gw.url}/health`)
@@ -566,7 +597,9 @@ Deno.test("concurrency: a burst is limited to exactly the configured budget", as
 			// The proxy reads settings through a short-lived single-flight cache, so
 			// wait until the new limit is the value being served.
 			await waitFor(async () => {
-				const res = await fetch(`${gw.url}/api/admin/settings`, { headers: gw.adminHeaders })
+				const res = await fetch(`${gw.url}/api/admin/settings`, {
+					headers: gw.adminHeaders,
+				})
 				const settings = (await res.json()).settings
 				return settings.rateLimitPerMin === limit
 			}, { timeoutMs: 10_000, what: "the rate limit to be persisted" })
@@ -591,7 +624,11 @@ Deno.test("concurrency: a burst is limited to exactly the configured budget", as
 					JSON.stringify(responses.map((r) => r.status))
 				}`,
 			)
-			assertEquals(allowed, limit, `the limiter must admit exactly ${limit} of ${burst} requests`)
+			assertEquals(
+				allowed,
+				limit,
+				`the limiter must admit exactly ${limit} of ${burst} requests`,
+			)
 			assertEquals(limited, burst - limit, "the remainder of the burst must be rejected")
 			// A rejection must be the gateway's own, not an upstream 429 forwarded on.
 			for (const [i, res] of responses.entries()) {
@@ -659,12 +696,15 @@ Deno.test("concurrency: a mixed stream/completion/admin workload stays healthy",
 						body: chatBody("e2e-model"),
 					}),
 			)
-			const streams = Array.from({ length: each }, () =>
-				fetch(`${gw.url}/v1/chat/completions`, {
-					method: "POST",
-					headers: clientHeaders(key),
-					body: chatBody("e2e-stream", true),
-				}))
+			const streams = Array.from(
+				{ length: each },
+				() =>
+					fetch(`${gw.url}/v1/chat/completions`, {
+						method: "POST",
+						headers: clientHeaders(key),
+						body: chatBody("e2e-stream", true),
+					}),
+			)
 			const admin = Array.from(
 				{ length: each },
 				(_, i) =>

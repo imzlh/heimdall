@@ -1,0 +1,36 @@
+{
+	"id": "newapi-balance",
+	"name": "New API Balance",
+	"version": "2.0.0",
+	"apiVersion": "1",
+	"roles": [
+		"account"
+	],
+	"config": {
+		"fields": [
+			{
+				"key": "access_token",
+				"label": "Access Token",
+				"type": "password",
+				"required": true,
+				"hint": "用于 /api/user/self"
+			},
+			{
+				"key": "user_id",
+				"label": "User ID",
+				"type": "text",
+				"required": true,
+				"hint": "请求头 New-Api-User"
+			},
+			{
+				"key": "quota_divisor",
+				"label": "Quota Divisor",
+				"type": "number",
+				"placeholder": "500000",
+				"hint": "默认 500000"
+			}
+		]
+	},
+	"trust": "in-process",
+	"entry": "./mod.ts"
+}

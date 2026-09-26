@@ -541,9 +541,7 @@ fieldset {
 /* Controls */
 .btn,
 .btn-sm,
-.icon-btn,
-.modal-tab,
-.import-format-tab {
+.icon-btn {
 	border-radius: 999px;
 	box-shadow: none;
 }
@@ -707,25 +705,8 @@ legend {
 	background: var(--surface);
 }
 
-.modal-tabs {
-	display: flex;
-	width: fit-content;
-	padding: 3px;
-	border-radius: 999px;
-	background: var(--bg);
-}
-
-.modal-tab,
-.import-format-tab {
-	border-radius: 999px;
-}
-
-.modal-tab.active,
-.import-format-tab.active {
-	background: var(--surface-2);
-	color: var(--text);
-	box-shadow: inset 0 0 0 1px var(--border-strong);
-}
+/* Modal tab strip lives in components.css only — the pill override that used
+   to sit here flattened the active state into a low-contrast grey blob. */
 
 .toast {
 	border-radius: 999px;
@@ -1699,7 +1680,8 @@ body[x-data="chat()"] {
 	height: 32px;
 	flex: 0 0 32px;
 	box-shadow: 0 4px 12px color-mix(in srgb, var(--accent) 16%, transparent);
-	transition: background 180ms ease, color 180ms ease, box-shadow 180ms ease, transform 180ms ease;
+	transition: background 180ms ease, color 180ms ease, box-shadow 180ms ease, transform 180ms
+		ease;
 }
 
 .input-area .composer-island .composer-action-enter,
@@ -1859,11 +1841,21 @@ body[x-data="chat()"] {
 	height: 16px;
 }
 
-.input-area .composer-island .attach-btn { order: 1; }
-.input-area .composer-island .composer-assets-control { order: 2; }
-.input-area .composer-island .web-search-btn { order: 3; }
-.input-area .composer-island .input-box > textarea { order: 4; }
-.input-area .composer-island .composer-action-slot { order: 5; }
+.input-area .composer-island .attach-btn {
+	order: 1;
+}
+.input-area .composer-island .composer-assets-control {
+	order: 2;
+}
+.input-area .composer-island .web-search-btn {
+	order: 3;
+}
+.input-area .composer-island .input-box > textarea {
+	order: 4;
+}
+.input-area .composer-island .composer-action-slot {
+	order: 5;
+}
 
 @media (max-width: 560px) {
 	.input-area .composer-island .composer-tool-btn {

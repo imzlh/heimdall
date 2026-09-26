@@ -253,7 +253,8 @@ Deno.test({
 			assertEquals(cleared?.pluginId, undefined)
 			assertEquals(cleared?.pluginExtra, undefined)
 
-			globalThis.fetch = (() => Promise.reject(new Error("upstream unavailable"))) as typeof fetch
+			globalThis.fetch = (() =>
+				Promise.reject(new Error("upstream unavailable"))) as typeof fetch
 			const disabledResponse = await app.request(`/${created.id}`, {
 				method: "PUT",
 				headers: { "content-type": "application/json" },
@@ -431,7 +432,11 @@ Deno.test({
 			assertEquals(headers.get("authorization"), null)
 			assertEquals(headers.get("api-key"), null)
 			assertEquals(headers.get("x-api-key"), null)
-			const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url
+			const url = typeof input === "string"
+				? input
+				: input instanceof URL
+				? input.href
+				: input.url
 			return Promise.resolve(
 				url.endsWith("/v1/models")
 					? Response.json({ data: [{ id: "public-model" }] })
@@ -480,7 +485,10 @@ Deno.test({
 							baseUrl: "https://provider.example",
 							transport: { auth: { mode: "none" } },
 						},
-						anthropic: { baseUrl: "https://anthropic.example", models: ["public-model"] },
+						anthropic: {
+							baseUrl: "https://anthropic.example",
+							models: ["public-model"],
+						},
 					},
 				}),
 			})
@@ -764,7 +772,11 @@ Deno.test({
 				] as const
 			) {
 				const response = await app.request(path, { method })
-				assertEquals(response.status, 400, `${method} ${method === "GET" ? "read" : "write"}`)
+				assertEquals(
+					response.status,
+					400,
+					`${method} ${method === "GET" ? "read" : "write"}`,
+				)
 				assertEquals((await response.json()).error.type, "invalid_request_error")
 			}
 		} finally {
@@ -961,7 +973,10 @@ Deno.test({
 			)
 			assertEquals(stale.status, 409)
 			assertEquals((await stale.json()).error.type, "conflict_error")
-			assertEquals((await getChannel("stale-route-delete"))?.name, "reconfigured by someone else")
+			assertEquals(
+				(await getChannel("stale-route-delete"))?.name,
+				"reconfigured by someone else",
+			)
 
 			const missingVersion = await app.request("/stale-route-delete", { method: "DELETE" })
 			assertEquals(missingVersion.status, 400)
@@ -1025,7 +1040,11 @@ Deno.test({
 		const slowStarted = new Promise<void>((resolve) => markSlowStarted = resolve)
 		let marked = false
 		globalThis.fetch = (async (input: RequestInfo | URL) => {
-			const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url
+			const url = typeof input === "string"
+				? input
+				: input instanceof URL
+				? input.href
+				: input.url
 			if (new URL(url).hostname === "slow.example") {
 				if (!marked) {
 					marked = true

@@ -131,6 +131,7 @@ export function createBestEffortStatsSink(
 }
 
 let reportedDrops = 0
+let pendingStatsPreparations = 0
 const statsSink = createBestEffortStatsSink(recordStat, {
 	onDrop: (state) => {
 		reportedDrops++
@@ -139,6 +140,15 @@ const statsSink = createBestEffortStatsSink(recordStat, {
 		}
 	},
 })
+
+function enqueueStatForModel(model: string, delta: StatDelta): Promise<void> {
+	pendingStatsPreparations++
+	return statsBucket(model)
+		.then((bucket) => statsSink.enqueue(bucket, delta))
+		.finally(() => {
+			pendingStatsPreparations--
+		})
+}
 
 /**
  * Test-only: wait until the shared stats sink has no queued or in-flight writes.
@@ -157,11 +167,15 @@ export async function drainStatsSinkForTesting(timeoutMs = 5_000): Promise<void>
 	const deadline = Date.now() + timeoutMs
 	while (Date.now() < deadline) {
 		const { active, queued } = statsSink.snapshot()
-		if (active === 0 && queued === 0) {
+		if (pendingStatsPreparations === 0 && active === 0 && queued === 0) {
 			await drainPendingStats()
 			// A late enqueue may have landed while the buffer was flushing.
 			const after = statsSink.snapshot()
-			if (after.active === 0 && after.queued === 0) return
+			if (
+				pendingStatsPreparations === 0 &&
+				after.active === 0 &&
+				after.queued === 0
+			) return
 			continue
 		}
 		await new Promise((r) => setTimeout(r, 5))
@@ -257,7 +271,7 @@ export function resultStatDelta(outcome: ForwardOutcome): StatDelta {
 
 /** Increment the daily/per-model `requests` counter (call once per attempt). */
 export async function recordInferenceStart(model: string): Promise<void> {
-	await statsSink.enqueue(await statsBucket(model), { requests: 1 })
+	await enqueueStatForModel(model, { requests: 1 })
 }
 
 /**
@@ -278,8 +292,7 @@ export async function recordInferenceGatewayFailure(
 	},
 ): Promise<void> {
 	if (ctx.skip) return
-	const pendingStat = statsBucket(model)
-		.then((bucket) => statsSink.enqueue(bucket, { failures: 1 }))
+	const pendingStat = enqueueStatForModel(model, { failures: 1 })
 		.catch(() => {})
 	if (ctx.consoleLog !== false) {
 		proxyConsoleLog(ctx.method, ctx.path, ctx.status, {
@@ -307,8 +320,7 @@ export function createForwardStatsHooks(ctx: InferenceStatsContext): ForwardHook
 			if (ctx.resultRecorded) ctx.resultRecorded.value = true
 			const delta = resultStatDelta(o)
 			if (Object.keys(delta).length > 0) {
-				statsBucket(o.requestedModel || ctx.requestedModel)
-					.then((bucket) => statsSink.enqueue(bucket, delta))
+				enqueueStatForModel(o.requestedModel || ctx.requestedModel, delta)
 					.catch((err) => log.warn("stat record (result) failed", { error: String(err) }))
 			}
 			const dur = Date.now() - ctx.started

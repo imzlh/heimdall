@@ -3,7 +3,7 @@
 .env
 .env.*
 !.env.example
-/data/
+/data*
 /heimdall/data/
 *.sqlite3
 *.sqlite3-shm
@@ -28,3 +28,12 @@
 /.codex/
 /.open-design.json
 /.claude-plan-count.md
+
+# Coding Agents
+/.zcode/
+/.opencode/
+/.codex/
+/.claude/.tmp-live/
+
+# Next
+/heimdall-next

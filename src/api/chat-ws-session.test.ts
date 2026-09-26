@@ -28,7 +28,10 @@ Deno.test("validateChatWsClientEvent rejects non-objects and unknown types", () 
 		conversationId: undefined,
 	})
 	// deno-lint-ignore no-explicit-any
-	assertEquals((validateChatWsClientEvent({ type: "send", model: "gpt-4" }) as any).model, "gpt-4")
+	assertEquals(
+		(validateChatWsClientEvent({ type: "send", model: "gpt-4" }) as any).model,
+		"gpt-4",
+	)
 	assertThrows(() => validateChatWsClientEvent(null))
 	assertThrows(() => validateChatWsClientEvent([]))
 	assertThrows(() => validateChatWsClientEvent({ type: "bogus" }))
@@ -70,7 +73,9 @@ Deno.test("web search is an explicit boolean on send and regenerate frames", () 
 	assert(regenerate.type === "regenerate")
 	assertEquals(regenerate.webSearch, false)
 
-	assertThrows(() => validateChatWsClientEvent({ type: "send", model: "gpt-4", webSearch: "yes" }))
+	assertThrows(() =>
+		validateChatWsClientEvent({ type: "send", model: "gpt-4", webSearch: "yes" })
+	)
 })
 
 Deno.test("continue frames carry the failed assistant message through the session", async () => {

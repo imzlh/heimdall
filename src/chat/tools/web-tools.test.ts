@@ -1,4 +1,8 @@
 import { assert, assertEquals, assertStringIncludes } from "@std/assert"
+import {
+	registerBusinessCapability,
+	unregisterBusinessCapability,
+} from "../../plugins/business/index.ts"
 import { currentTimeTool, fetchUrlTool, webSearchTool } from "./web-tools.ts"
 import { UNTRUSTED_FENCE_FOR_TESTING } from "./untrusted.ts"
 import type { ToolCall } from "./registry.ts"
@@ -177,7 +181,9 @@ Deno.test("a fetched page reaches the model wrapped as untrusted content", async
 		deps: {
 			fetch: () =>
 				Promise.resolve(
-					htmlResponse("<title>Docs</title><body><p>The timeout is 30 seconds.</p></body>"),
+					htmlResponse(
+						"<title>Docs</title><body><p>The timeout is 30 seconds.</p></body>",
+					),
 				),
 		},
 	})
@@ -287,7 +293,11 @@ Deno.test("web_search wraps results and reports the backend that answered", asyn
 						JSON.stringify({
 							answer: "It is 30 seconds.",
 							results: [
-								{ title: "Docs", url: "https://example.com/a", content: "The timeout is 30s." },
+								{
+									title: "Docs",
+									url: "https://example.com/a",
+									content: "The timeout is 30s.",
+								},
 							],
 						}),
 						{ headers: { "content-type": "application/json" } },
@@ -447,7 +457,9 @@ Deno.test("an oversized result block is truncated and says so", async () => {
 			fetch: () =>
 				Promise.resolve(
 					new Response(
-						new TextEncoder().encode(`<html><body><ol id="b_results">${rows}</ol></body></html>`),
+						new TextEncoder().encode(
+							`<html><body><ol id="b_results">${rows}</ol></body></html>`,
+						),
 						{ headers: { "content-type": "text/html; charset=utf-8" } },
 					),
 				),
@@ -520,4 +532,96 @@ Deno.test("an empty query is refused without a request", async () => {
 Deno.test("web_search is always offered, with or without a key", () => {
 	assertEquals(webSearchTool({ tavilyApiKey: "k" }).schema()?.function.name, "web_search")
 	assertEquals(webSearchTool({}).schema()?.function.name, "web_search")
+})
+
+Deno.test("web_search uses the registered business capability active path", async () => {
+	const deadline = Date.now() + 10_000
+	const controller = new AbortController()
+	let fallbackRequests = 0
+	let receivedContext: { signal?: AbortSignal; deadline?: number } | undefined
+
+	registerBusinessCapability({
+		id: "operation.web.search",
+		role: "operation",
+		invoke: (input: { query: string; recentOnly: boolean; maxResults: number }, context) => {
+			receivedContext = context
+			assertEquals(input.query, "plugin query")
+			assertEquals(input.recentOnly, true)
+			return Promise.resolve({
+				provider: "tavily" as const,
+				results: [{
+					title: "Plugin result",
+					url: "https://plugin.example/result",
+					snippet: "Returned by the search plugin.",
+				}],
+			})
+		},
+	})
+
+	try {
+		const tool = webSearchTool({
+			signal: controller.signal,
+			deadline,
+			deps: {
+				fetch: () => {
+					fallbackRequests++
+					return Promise.reject(new Error("legacy search fallback must not run"))
+				},
+			},
+		})
+		const result = await run(tool, { query: "plugin query", recent: true })
+		assertStringIncludes(String(result.results), "Plugin result")
+		assertEquals(fallbackRequests, 0)
+		assertEquals(receivedContext?.signal, controller.signal)
+		assertEquals(receivedContext?.deadline, deadline)
+	} finally {
+		unregisterBusinessCapability("operation.web.search")
+	}
+})
+
+Deno.test("fetch_url uses the registered business capability active path", async () => {
+	const deadline = Date.now() + 10_000
+	const controller = new AbortController()
+	let fallbackRequests = 0
+	let receivedContext: { signal?: AbortSignal; deadline?: number } | undefined
+
+	registerBusinessCapability({
+		id: "operation.page.fetch",
+		role: "operation",
+		invoke: (input: { url: string; maxChars: number }, context) => {
+			receivedContext = context
+			assertEquals(input.url, "https://plugin.example/page")
+			assert(input.maxChars > 0)
+			return Promise.resolve({
+				finalUrl: input.url,
+				title: "Plugin page",
+				text: "Returned by the page-fetch plugin.",
+				truncated: false,
+				contentType: "text/html",
+			})
+		},
+	})
+
+	try {
+		const tool = fetchUrlTool({
+			signal: controller.signal,
+			deadline,
+			isKnownUrl: () => true,
+			hasAnyUrl: () => true,
+			deps: {
+				fetch: () => {
+					fallbackRequests++
+					return Promise.reject(new Error("legacy page fallback must not run"))
+				},
+			},
+		})
+		const result = await run(tool, { url: "https://plugin.example/page" })
+		assertEquals(result.title, "Plugin page")
+		assertStringIncludes(String(result.content), "Returned by the page-fetch plugin.")
+		assertEquals(fallbackRequests, 0)
+		assertEquals(receivedContext?.signal, controller.signal)
+		assertEquals(receivedContext?.deadline, deadline)
+	} finally {
+		unregisterBusinessCapability("operation.page.fetch")
+	}
 })

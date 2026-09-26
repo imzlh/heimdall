@@ -141,6 +141,7 @@ export interface SerializedChannel {
 	priority: number
 	hasApiKey: boolean
 	apiKeyMasked?: string
+	proxyId?: string
 	compat: Channel["compat"]
 	modelMap?: Record<string, string>
 	cooldownMs?: number
@@ -148,6 +149,7 @@ export interface SerializedChannel {
 	pluginId?: string
 	pluginExtra?: Record<string, unknown>
 	checkinEnabled?: boolean
+	bindings?: Channel["bindings"]
 	createdAt: string
 	updatedAt: string
 	health?: ChannelHealth
@@ -179,6 +181,7 @@ export function serializeChannel(
 		priority: channel.priority,
 		hasApiKey: channel.apiKey.length > 0,
 		apiKeyMasked: channel.apiKey ? SECRET_MASK : undefined,
+		proxyId: channel.proxyId,
 		compat: channel.compat,
 		modelMap: channel.modelMap,
 		cooldownMs: channel.cooldownMs,
@@ -186,11 +189,14 @@ export function serializeChannel(
 		pluginId: channel.pluginId,
 		pluginExtra,
 		checkinEnabled: channel.checkinEnabled,
+		bindings: channel.bindings,
 		createdAt: channel.createdAt,
 		updatedAt: channel.updatedAt,
 		health: extras.health,
 		capabilities: extras.capabilities,
 		lastCheckinAt: extras.lastCheckinAt,
-		balance: extras.balance?.channelUpdatedAt === channel.updatedAt ? extras.balance : undefined,
+		balance: extras.balance?.channelUpdatedAt === channel.updatedAt
+			? extras.balance
+			: undefined,
 	}
 }

@@ -97,7 +97,9 @@ function main(): void {
 		}
 		if (toolless > 0) {
 			console.log(
-				`\n${toolless} repl${toolless === 1 ? "y" : "ies"} ended with reasoning and no tool ` +
+				`\n${toolless} repl${
+					toolless === 1 ? "y" : "ies"
+				} ended with reasoning and no tool ` +
 					`call.\nThat is model behaviour, not a dropped call: compare against a reply ` +
 					`showing\n"TOOL <name> -> success", which is the same path working.`,
 			)

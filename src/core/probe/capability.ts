@@ -19,6 +19,8 @@ import { modelIdLooksLikeImageGenerator } from "../models/discovery.ts"
 import { discoverChannelModels, probeChannelHealth } from "../../plugins/registry.ts"
 import { resolvePluginBaseUrl } from "../../plugins/context.ts"
 import { buildUpstreamTarget, transportConfiguredModels } from "../upstream-transport.ts"
+import { getSourceContributionForChannel } from "../../plugins/source/registry.ts"
+import { getChannelHttpClient } from "../outbound-proxy.ts"
 
 /**
  * Probe-on-save capability detection.
@@ -61,6 +63,8 @@ const MAX_NAMED_PROBE_MODELS = 3
 export interface ProbeChannelOptions {
 	signal?: AbortSignal
 	timeoutMs?: number
+	/** Reuse a channel-bound native client across every branch of this probe. */
+	httpClient?: Deno.HttpClient
 	/**
 	 * The channel's last capability snapshot, when one exists.
 	 *
@@ -76,7 +80,8 @@ function linkedProbeController(parent?: AbortSignal): {
 	dispose: () => void
 } {
 	const controller = new AbortController()
-	const relay = () => controller.abort(parent?.reason ?? new DOMException("Aborted", "AbortError"))
+	const relay = () =>
+		controller.abort(parent?.reason ?? new DOMException("Aborted", "AbortError"))
 	if (parent?.aborted) relay()
 	else parent?.addEventListener("abort", relay, { once: true })
 	return {
@@ -231,14 +236,16 @@ async function classifyPost(
 		body?: string
 		/** Channel credential, masked out of any message this captures. */
 		secret?: string
+		client?: Deno.HttpClient
 	} = {},
 ): Promise<{ existence: Existence; message?: string; modelRejected?: boolean }> {
-	const { azure = false, signal, endpoint = "", body = "{}", secret } = opts
+	const { azure = false, signal, endpoint = "", body = "{}", secret, client } = opts
 	try {
 		const res = await fetchWithTimeout(
 			url,
 			{ method: "POST", headers, body, redirect: "error", signal },
 			PROBE_TIMEOUT_MS,
+			{ client },
 		)
 		// Read on every status, not just the ones that are acted on. A rejection
 		// body is the only place an upstream explains itself, and the probe is the
@@ -258,7 +265,9 @@ async function classifyPost(
 		} catch (err) {
 			// A cancelled probe has no verdict to give; only a body-shaped failure
 			// falls through to status-based classification.
-			if (signal?.aborted || (err instanceof DOMException && err.name === "AbortError")) throw err
+			if (signal?.aborted || (err instanceof DOMException && err.name === "AbortError")) {
+				throw err
+			}
 			errorBody = undefined
 		}
 		const message = upstreamProbeMessage(errorBody, secret)
@@ -293,7 +302,9 @@ async function classifyPost(
 			// A declared quota problem is not a credential problem: the endpoint is
 			// there and the key is accepted, the pool is simply empty for now.
 			return {
-				existence: errorBody && declaresProbeRateLimit(errorBody) ? "exhausted" : "unauthorized",
+				existence: errorBody && declaresProbeRateLimit(errorBody)
+					? "exhausted"
+					: "unauthorized",
 				message,
 				modelRejected,
 			}
@@ -357,14 +368,17 @@ function declaresModelRejection(body: Uint8Array | undefined): boolean {
 		if (typeof candidate !== "string" || !candidate.trim()) continue
 		if (
 			// "…is only supported on /v1/images/generations and /v1/images/edits"
-			/only\s+(?:be\s+)?(?:supported|available|used)\s+(?:on|via|with|through)/i.test(candidate) ||
+			/only\s+(?:be\s+)?(?:supported|available|used)\s+(?:on|via|with|through)/i.test(
+				candidate,
+			) ||
 			// "unknown provider for model", "model not found", "unsupported model"
 			/\b(?:unknown|unsupported|invalid|unavailable)\s+(?:provider\s+for\s+)?model\b/i.test(
 				candidate,
 			) ||
-			/\bmodel\b[^.]{0,40}\b(?:not\s+(?:found|supported|available)|does\s+not\s+exist)\b/i.test(
-				candidate,
-			)
+			/\bmodel\b[^.]{0,40}\b(?:not\s+(?:found|supported|available)|does\s+not\s+exist)\b/i
+				.test(
+					candidate,
+				)
 		) return true
 	}
 	return false
@@ -550,7 +564,9 @@ function extractModelListing(data: unknown): {
 	const modalities: Record<string, ModelModality> = {}
 	const limits: Record<string, ModelLimits> = {}
 	for (const entry of arr) {
-		const id = normalizeModelId(typeof entry === "string" ? entry : (entry as { id?: unknown })?.id)
+		const id = normalizeModelId(
+			typeof entry === "string" ? entry : (entry as { id?: unknown })?.id,
+		)
 		// An id dropped by normalization, or one past the per-channel cap, has no
 		// place in `models`, so carrying modality data for it would describe a
 		// model this snapshot does not claim to serve.
@@ -592,12 +608,14 @@ async function fetchModels(
 	url: string,
 	headers: HeadersInit,
 	signal?: AbortSignal,
+	client?: Deno.HttpClient,
 ): Promise<ModelsProbe> {
 	try {
 		const res = await fetchWithTimeout(
 			url,
 			{ method: "GET", headers, redirect: "error", signal },
 			PROBE_TIMEOUT_MS,
+			{ client },
 		)
 		if (res.status === 404) {
 			await drain(res)
@@ -651,12 +669,14 @@ async function classifyGet(
 	url: string,
 	headers: HeadersInit,
 	signal?: AbortSignal,
+	client?: Deno.HttpClient,
 ): Promise<Existence> {
 	try {
 		const res = await fetchWithTimeout(
 			url,
 			{ method: "GET", headers, redirect: "error", signal },
 			PROBE_TIMEOUT_MS,
+			{ client },
 		)
 		await drain(res)
 		if (res.status === 404 || res.status === 405) return "missing"
@@ -672,6 +692,7 @@ async function probeOpenAI(
 	channel: Channel,
 	base: string,
 	signal: AbortSignal,
+	client?: Deno.HttpClient,
 ): Promise<ProbedProtocol> {
 	const target = (endpointPath: string, requestedModel?: string) =>
 		buildUpstreamTarget(channel, "openai", {
@@ -696,14 +717,14 @@ async function probeOpenAI(
 			})
 			: (() => {
 				const modelsTarget = target("models")
-				return fetchModels(modelsTarget.url, modelsTarget.headers, signal)
+				return fetchModels(modelsTarget.url, modelsTarget.headers, signal, client)
 			})(),
 		// Probed with a GET of the listing rather than a POST of an upload: it is the
 		// only shape that answers "does this route exist" without writing anything
 		// upstream. Every other endpoint here is probed with an empty POST because
 		// there is no read-only form of a completion, but a file upload has one, and a
 		// probe that left a stray file behind on every sweep would be its own problem.
-		classifyGet(filesTarget.url, filesTarget.headers, signal),
+		classifyGet(filesTarget.url, filesTarget.headers, signal, client),
 		mapWithConcurrency<string | undefined, DeploymentProbe>(
 			deployments,
 			MAX_CONCURRENT_DEPLOYMENT_PROBES,
@@ -729,30 +750,34 @@ async function probeOpenAI(
 				// edit them, and treating one as evidence for the other made the
 				// gateway offer editing it could not perform.
 				const imageEditsTarget = target("images/edits", requestedModel)
-				const probeOpts = { azure, signal, secret: channel.apiKey }
-				const [chat, completions, responses, embeddings, images, imageEdits] = await Promise.all([
-					classifyPost(chatTarget.url, chatTarget.headers, { ...probeOpts, endpoint: "chat" }),
-					classifyPost(completionsTarget.url, completionsTarget.headers, {
-						...probeOpts,
-						endpoint: "completions",
-					}),
-					classifyPost(responsesTarget.url, responsesTarget.headers, {
-						...probeOpts,
-						endpoint: "responses",
-					}),
-					classifyPost(embeddingsTarget.url, embeddingsTarget.headers, {
-						...probeOpts,
-						endpoint: "embeddings",
-					}),
-					classifyPost(imagesTarget.url, imagesTarget.headers, {
-						...probeOpts,
-						endpoint: "images",
-					}),
-					classifyPost(imageEditsTarget.url, imageEditsTarget.headers, {
-						...probeOpts,
-						endpoint: "imageEdits",
-					}),
-				])
+				const probeOpts = { azure, signal, secret: channel.apiKey, client }
+				const [chat, completions, responses, embeddings, images, imageEdits] = await Promise
+					.all([
+						classifyPost(chatTarget.url, chatTarget.headers, {
+							...probeOpts,
+							endpoint: "chat",
+						}),
+						classifyPost(completionsTarget.url, completionsTarget.headers, {
+							...probeOpts,
+							endpoint: "completions",
+						}),
+						classifyPost(responsesTarget.url, responsesTarget.headers, {
+							...probeOpts,
+							endpoint: "responses",
+						}),
+						classifyPost(embeddingsTarget.url, embeddingsTarget.headers, {
+							...probeOpts,
+							endpoint: "embeddings",
+						}),
+						classifyPost(imagesTarget.url, imagesTarget.headers, {
+							...probeOpts,
+							endpoint: "images",
+						}),
+						classifyPost(imageEditsTarget.url, imageEditsTarget.headers, {
+							...probeOpts,
+							endpoint: "imageEdits",
+						}),
+					])
 				return {
 					chat: chat.existence,
 					completions: completions.existence,
@@ -858,7 +883,11 @@ async function probeOpenAI(
 		}
 	}
 	if (chatProbeModels.length > 0 && worthNaming("chat")) {
-		retries.push({ name: "chat", endpointPath: "chat/completions", probeModels: chatProbeModels })
+		retries.push({
+			name: "chat",
+			endpointPath: "chat/completions",
+			probeModels: chatProbeModels,
+		})
 	}
 	for (const { name, endpointPath, probeModels } of retries) {
 		for (const probeModel of probeModels) {
@@ -870,10 +899,13 @@ async function probeOpenAI(
 				endpoint: name,
 				body: JSON.stringify({ model: probeModel }),
 				secret: channel.apiKey,
+				client,
 			})
 			if (retry.message) {
 				for (const result of deploymentResults) {
-					if (!result.messages.includes(retry.message)) result.messages.push(retry.message)
+					if (!result.messages.includes(retry.message)) {
+						result.messages.push(retry.message)
+					}
 				}
 			}
 			if (retry.existence === "exists") {
@@ -948,6 +980,7 @@ async function probeAnthropic(
 	channel: Channel,
 	base: string,
 	signal: AbortSignal,
+	client?: Deno.HttpClient,
 ): Promise<ProbedProtocol> {
 	const initialHeaders: HeadersInit = {
 		"anthropic-version": "2023-06-01",
@@ -978,8 +1011,9 @@ async function probeAnthropic(
 			signal,
 			endpoint: "messages",
 			secret: channel.apiKey,
+			client,
 		}),
-		fetchModels(modelsTarget.url, modelsTarget.headers, signal),
+		fetchModels(modelsTarget.url, modelsTarget.headers, signal, client),
 	])
 	const endpoints: EndpointSupport = {
 		messages: messages.existence === "exists",
@@ -1126,8 +1160,17 @@ export async function probeChannel(
 	if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
 		throw new RangeError("channel capability probe timeout must be positive")
 	}
+	// A source plugin can replace the HTTP probe entirely for its channels —
+	// a non-HTTP transport (WebSocket, private wire) has no `/v1/*` surface to
+	// check. The kernel never names the plugin; the contribution does.
+	const contribution = getSourceContributionForChannel(channel)
+	if (contribution?.probeCapabilities) {
+		const synthesized = contribution.probeCapabilities(channel)
+		if (synthesized) return synthesized
+	}
 
 	const probedAt = Date.now()
+	const httpClient = options.httpClient ?? await getChannelHttpClient(channel)
 	const { controller, dispose } = linkedProbeController(options.signal)
 	const timeoutError = new Error(`channel capability probe timed out after ${timeoutMs}ms`)
 	let timedOut = false
@@ -1146,7 +1189,7 @@ export async function probeChannel(
 	// Start optional hooks alongside protocol probes so custom control-plane IO
 	// does not serially extend channel-save or recovery latency.
 	tasks.push(
-		discoverChannelModels(channel, { signal: controller.signal }).then(
+		discoverChannelModels(channel, { signal: controller.signal, httpClient }).then(
 			(result) => {
 				pluginModelsResult = result
 				pluginModelsSettled = true
@@ -1155,7 +1198,7 @@ export async function probeChannel(
 				pluginModelsSettled = true
 			},
 		),
-		probeChannelHealth(channel, { signal: controller.signal }).then(
+		probeChannelHealth(channel, { signal: controller.signal, httpClient }).then(
 			(result) => {
 				pluginHealthResult = result
 				pluginHealthSettled = true
@@ -1169,7 +1212,7 @@ export async function probeChannel(
 	const oa = channel.compat.openai
 	if (isServable(oa)) {
 		tasks.push(
-			probeOpenAI(channel, normalizeBaseUrl(oa.baseUrl)!, controller.signal)
+			probeOpenAI(channel, normalizeBaseUrl(oa.baseUrl)!, controller.signal, httpClient)
 				.then((p) => {
 					openaiResult = p
 				})
@@ -1182,7 +1225,7 @@ export async function probeChannel(
 	const an = channel.compat.anthropic
 	if (isServable(an)) {
 		tasks.push(
-			probeAnthropic(channel, normalizeBaseUrl(an.baseUrl)!, controller.signal)
+			probeAnthropic(channel, normalizeBaseUrl(an.baseUrl)!, controller.signal, httpClient)
 				.then((p) => {
 					anthropicResult = p
 				})

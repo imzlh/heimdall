@@ -454,7 +454,9 @@ async function updateProtocolHealth(
 		}
 		const [aggregateEntry, ...protocolEntries] = await Promise.all([
 			kv.get<ChannelHealth>(KV_KEYS.health(channel.id)),
-			...protocols.map((item) => kv.get<ChannelHealth>(KV_KEYS.protocolHealth(channel.id, item))),
+			...protocols.map((item) =>
+				kv.get<ChannelHealth>(KV_KEYS.protocolHealth(channel.id, item))
+			),
 		])
 		const states = protocolEntries.map((entry, index) => {
 			const item = protocols[index]
@@ -532,7 +534,8 @@ export async function redeemHealth(channel: Channel): Promise<ChannelHealth> {
 		const states = protocolEntries.map((entry) =>
 			healthAfterRedemption(
 				channel.id,
-				entry.value ?? (protocols.length === 1 ? aggregatePrior : initialHealth(channel.id)),
+				entry.value ??
+					(protocols.length === 1 ? aggregatePrior : initialHealth(channel.id)),
 			)
 		)
 		const aggregate = protocols.length === 0

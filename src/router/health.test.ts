@@ -602,7 +602,10 @@ Deno.test({
 			}
 			let rows = await listRoutingHealth()
 			assertEquals(rows.get(routingHealthKey(channel.id, "openai"))?.consecutiveFailures, 5)
-			assertEquals(rows.get(routingHealthKey(channel.id, "anthropic"))?.consecutiveFailures, 0)
+			assertEquals(
+				rows.get(routingHealthKey(channel.id, "anthropic"))?.consecutiveFailures,
+				0,
+			)
 
 			// anthropic's own first failure is still #1.
 			const anthropicFirst = await recordFailure(
@@ -616,7 +619,10 @@ Deno.test({
 			await recordSuccess(channel, { protocol: "anthropic" })
 			rows = await listRoutingHealth()
 			assertEquals(rows.get(routingHealthKey(channel.id, "openai"))?.consecutiveFailures, 5)
-			assertEquals(rows.get(routingHealthKey(channel.id, "anthropic"))?.consecutiveFailures, 0)
+			assertEquals(
+				rows.get(routingHealthKey(channel.id, "anthropic"))?.consecutiveFailures,
+				0,
+			)
 			assertEquals(rows.get(routingHealthKey(channel.id, "anthropic"))?.status, "available")
 		} finally {
 			kv.close()

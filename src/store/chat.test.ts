@@ -128,7 +128,11 @@ Deno.test({
 			assertEquals(summaries[0].imageModel, "img")
 			assertEquals(summaries[0].reasoningEffort, "high")
 
-			updateChatConversation(conv.id, { mode: "text", imageModel: "", reasoningEffort: "low" })
+			updateChatConversation(conv.id, {
+				mode: "text",
+				imageModel: "",
+				reasoningEffort: "low",
+			})
 			const updated = getChatConversationDetail(conv.id)
 			assertEquals(updated?.mode, "text")
 			assertEquals(updated?.imageModel, "")
@@ -240,7 +244,16 @@ Deno.test({
 		legacy.prepare(
 			"insert into assets (id,kind,mime,name,size,sha256,path,created_at)" +
 				" values (?,?,?,?,?,?,?,?)",
-		).run("asset_legacy01", "generated_image", "image/png", "old.png", 4, "abcd", "ab/old.png", now)
+		).run(
+			"asset_legacy01",
+			"generated_image",
+			"image/png",
+			"old.png",
+			4,
+			"abcd",
+			"ab/old.png",
+			now,
+		)
 		legacy.prepare("insert into message_assets (message_id,asset_id,position) values (?,?,?)")
 			.run("msg_legacy", "asset_legacy01", 0)
 		legacy.close()
@@ -531,9 +544,12 @@ Deno.test({
 				status: "streaming",
 				content: [{ type: "text", text: "x" }],
 			})
-			assertEquals(finalizeStaleStreamingMessages(conv.id, { force: true }).map((m) => m.id), [
-				again.id,
-			])
+			assertEquals(
+				finalizeStaleStreamingMessages(conv.id, { force: true }).map((m) => m.id),
+				[
+					again.id,
+				],
+			)
 		} finally {
 			resetChatStoreForTesting()
 			await Deno.remove(dir, { recursive: true })
@@ -976,7 +992,9 @@ Deno.test({
 	name: "chat store: asset extensions cannot smuggle path separators",
 	permissions: { env: true, ffi: true, read: true, write: true },
 	fn: async () => {
-		const { createChatAsset, readChatAsset, resetChatStoreForTesting } = await import("./chat.ts")
+		const { createChatAsset, readChatAsset, resetChatStoreForTesting } = await import(
+			"./chat.ts"
+		)
 		const dir = await freshStore()
 		const filesDir = `${dir}/files`
 		try {
@@ -1015,7 +1033,11 @@ Deno.test({
 				assertEquals(entry.isDirectory, true, `unexpected entry ${entry.name}`)
 				assertEquals(/^[0-9a-f]{2}$/.test(entry.name), true, `unexpected dir ${entry.name}`)
 				for await (const child of Deno.readDir(`${filesDir}/${entry.name}`)) {
-					assertEquals(child.isFile, true, `unexpected nested dir ${entry.name}/${child.name}`)
+					assertEquals(
+						child.isFile,
+						true,
+						`unexpected nested dir ${entry.name}/${child.name}`,
+					)
 				}
 			}
 
@@ -1372,7 +1394,9 @@ Deno.test({
 			const side = new Database(dbPath)
 			try {
 				assertEquals(
-					side.prepare("select status from runs").all<{ status: string }>().map((r) => r.status),
+					side.prepare("select status from runs").all<{ status: string }>().map((r) =>
+						r.status
+					),
 					["running"],
 				)
 			} finally {
@@ -1660,17 +1684,26 @@ Deno.test({
 				return bytes
 			}
 
-			const first = await createChatAsset({ bytes: png(12), mime: "image/png", kind: "image" })
+			const first = await createChatAsset({
+				bytes: png(12),
+				mime: "image/png",
+				kind: "image",
+			})
 			assertEquals(first.size, 12)
 			// Fits exactly: the ceiling is a limit, not a threshold to stay under.
-			const second = await createChatAsset({ bytes: png(8), mime: "image/png", kind: "image" })
+			const second = await createChatAsset({
+				bytes: png(8),
+				mime: "image/png",
+				kind: "image",
+			})
 			assertEquals(second.size, 8)
 
 			// One more byte has nowhere to go. Refusing is the only safe answer —
 			// evicting an existing attachment to make room would silently destroy
 			// conversation content.
 			await assertRejects(
-				async () => await createChatAsset({ bytes: png(1), mime: "image/png", kind: "image" }),
+				async () =>
+					await createChatAsset({ bytes: png(1), mime: "image/png", kind: "image" }),
 				ChatStoreFullError,
 			)
 

@@ -7,6 +7,10 @@ import {
 } from "@std/assert"
 import { deleteChannel, getCheckinState, upsertChannel } from "../store/channels.ts"
 import { closeKv, setKvForTesting } from "../store/kv.ts"
+import {
+	registerBusinessCapability,
+	unregisterBusinessCapability,
+} from "../plugins/business/index.ts"
 import type { Channel } from "../types/channel.ts"
 import {
 	CHECKIN_CONCURRENCY,
@@ -405,6 +409,62 @@ function notificationHarness(bodies: () => string) {
 }
 
 Deno.test({
+	name: "check-in notifications use the registered business capability active path",
+	permissions: { env: true, read: true, write: true },
+	fn: async () => {
+		const kv = await Deno.openKv(":memory:")
+		setKvForTesting(kv)
+		const channel = checkinChannel("checkin-notification-plugin")
+		await upsertChannel(channel)
+		const { calls, notify, restore } = notificationHarness(() => "success")
+		let resolveInvocation!: () => void
+		const invoked = new Promise<void>((resolve) => resolveInvocation = resolve)
+		let receivedInput: {
+			channelName: string
+			success: boolean
+			message: string
+			secrets: ReadonlyArray<string>
+		} | undefined
+		let receivedDeadline: number | undefined
+
+		registerBusinessCapability({
+			id: "notification.checkin",
+			role: "operation",
+			invoke: (input: {
+				channelName: string
+				success: boolean
+				message: string
+				secrets: ReadonlyArray<string>
+			}, context) => {
+				receivedInput = input
+				receivedDeadline = context.deadline
+				resolveInvocation()
+				return Promise.resolve(true)
+			},
+		})
+
+		try {
+			const result = await runCheckinForChannel(channel.id, { notify })
+			await invoked
+
+			assertEquals(result.success, true)
+			assertEquals(calls.length, 0, "legacy notification fallback must not run")
+			assertEquals(receivedInput?.channelName, channel.name)
+			assertEquals(receivedInput?.success, true)
+			assertEquals(receivedInput?.message, "success")
+			assertEquals(receivedInput?.secrets.includes("session=test"), true)
+			assertEquals(receivedInput?.secrets.includes("sk-test"), true)
+			assertEquals(typeof receivedDeadline, "number")
+			assertEquals((receivedDeadline ?? 0) > Date.now(), true)
+		} finally {
+			unregisterBusinessCapability("notification.checkin")
+			restore()
+			closeKv()
+		}
+	},
+})
+
+Deno.test({
 	name: "a check-in notification carries the channel's configured credentials for masking",
 	permissions: { env: true, read: true, write: true },
 	fn: async () => {
@@ -566,7 +626,8 @@ Deno.test({
 })
 
 Deno.test({
-	name: "runMaintenance reclaims expired stats, finalizes stale streams, and removes orphan files",
+	name:
+		"runMaintenance reclaims expired stats, finalizes stale streams, and removes orphan files",
 	permissions: { env: true, ffi: true, read: true, write: true },
 	fn: async () => {
 		const {
@@ -654,7 +715,8 @@ Deno.test({
 		const count = (table: string): number => {
 			const side = new Database(dbPath)
 			try {
-				return side.prepare(`select count(*) as n from ${table}`).get<{ n: number }>()?.n ?? -1
+				return side.prepare(`select count(*) as n from ${table}`).get<{ n: number }>()?.n ??
+					-1
 			} finally {
 				side.close()
 			}

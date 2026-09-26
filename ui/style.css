@@ -1,5 +1,5 @@
 @import url("variables.css?v=20260804-8");
-@import url("components.css?v=20260804-8");
+@import url("components.css?v=20260919-3");
 
 /* ── General Layout ──────────────────────────────────────────────────────── */
 
@@ -42,7 +42,7 @@ body {
 	min-width: 0;
 }
 
-.channel-manual-panel {
+.channel-source-panel {
 	display: grid;
 	grid-template-columns: repeat(2, minmax(0, 1fr));
 	gap: 20px 24px;
@@ -52,52 +52,340 @@ body {
 
 .channel-modal > *,
 .channel-modal .form,
-.channel-manual-panel > * {
+.channel-source-panel > * {
 	min-width: 0;
 	max-width: 100%;
 }
 
-.channel-manual-panel > .form-row {
+.channel-source-panel > .form-row {
 	min-width: 0;
 	margin: 0;
 }
 
 /* A field already owns one grid cell. The legacy horizontal label/control
    split made controls narrow while leaving visible dead space beside them. */
-.channel-manual-panel > .form-row.inline {
+.channel-source-panel > .form-row.inline {
 	flex-direction: column;
 	align-items: stretch;
 	justify-content: flex-start;
 }
 
-.channel-manual-panel > .form-row.inline > .switch {
+.channel-source-panel > .form-row.inline > .switch {
 	align-self: flex-start;
 }
 
-.channel-manual-panel > .form-row-block,
-.channel-manual-panel > .form-row-hint,
-.channel-manual-panel > .channel-connection-field,
-.channel-manual-panel > .plugin-fields,
-.channel-manual-panel > .modal-actions {
+.channel-source-panel > .form-row-block,
+.channel-source-panel > .form-row-hint,
+.channel-source-panel > .channel-connection-field,
+.channel-source-panel > .plugin-fields,
+.channel-source-panel > .modal-actions {
 	grid-column: 1 / -1;
 }
 
-.channel-manual-panel > .form-row.inline > input,
-.channel-manual-panel > .form-row.inline > select {
+.channel-source-panel > .form-row.inline > input,
+.channel-source-panel > .form-row.inline > select {
 	width: 100%;
 	max-width: none;
 }
 
-.channel-manual-panel .mapping-editor,
-.channel-manual-panel .plugin-fields,
-.channel-manual-panel .manual-models-editor {
+.channel-source-panel .mapping-editor,
+.channel-source-panel .plugin-fields,
+.channel-source-panel .manual-models-editor {
 	box-sizing: border-box;
 	width: 100%;
 	min-width: 0;
 }
 
-.channel-manual-panel .mapping-toolbar > .flex-box {
+.channel-source-panel .mapping-toolbar > .flex-box {
 	align-items: flex-start;
+}
+
+/* ── Channel modal: source + per-protocol tabs ─────────────────────────── */
+
+/* Standalone "create from template" modal: scrollable radio-card list. */
+.template-picker {
+	display: flex;
+	flex-direction: column;
+	gap: 8px;
+	width: 100%;
+	max-height: 320px;
+	overflow-y: auto;
+	padding: 2px;
+}
+
+.template-option {
+	display: flex;
+	align-items: flex-start;
+	gap: 10px;
+	padding: 10px 14px;
+	border: 1px solid var(--border);
+	border-radius: var(--radius-sm);
+	background: var(--bg);
+	cursor: pointer;
+	transition: all 0.2s ease;
+}
+
+.template-option:hover {
+	border-color: var(--accent);
+}
+
+.template-option:has(input:checked) {
+	border-color: var(--accent);
+	box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.18);
+	background: var(--surface);
+}
+
+.template-option input {
+	margin-top: 4px;
+}
+
+.template-option-copy {
+	display: flex;
+	flex-direction: column;
+	gap: 2px;
+	min-width: 0;
+}
+
+.template-option-copy strong {
+	font-size: 14px;
+	color: var(--text);
+}
+
+.template-option-copy span {
+	font-size: 12px;
+	color: var(--text-secondary);
+}
+
+.template-option-copy code {
+	font-size: 12px;
+	color: var(--text-muted);
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+/* Import validation errors, shared by the dialogs that parse pasted data. */
+.import-error {
+	color: var(--danger);
+	font-size: 13px;
+	margin: 0;
+}
+
+.channel-protocol-panel {
+	display: grid;
+	grid-template-columns: repeat(2, minmax(0, 1fr));
+	gap: 20px 24px;
+	min-width: 0;
+	width: 100%;
+}
+
+.channel-protocol-panel > * {
+	min-width: 0;
+	max-width: 100%;
+}
+
+.channel-protocol-panel > .form-row {
+	min-width: 0;
+	margin: 0;
+}
+
+.channel-protocol-panel > .form-row.inline {
+	flex-direction: column;
+	align-items: stretch;
+	justify-content: flex-start;
+}
+
+.channel-protocol-panel > .form-row.inline > .switch {
+	align-self: flex-start;
+}
+
+.channel-protocol-panel > .form-row.channel-connection-field,
+.channel-protocol-panel > .protocol-ui-frame,
+.channel-protocol-panel > .protocol-form-fields,
+.channel-protocol-panel > .protocol-disabled-hint {
+	grid-column: 1 / -1;
+}
+
+.channel-protocol-panel > .protocol-form-fields {
+	display: grid;
+	grid-template-columns: repeat(2, minmax(0, 1fr));
+	gap: 20px 24px;
+	min-width: 0;
+	width: 100%;
+}
+
+.channel-protocol-panel > .protocol-form-fields > .form-row,
+.channel-protocol-panel > .protocol-form-fields > .plugin-fields {
+	grid-column: 1 / -1;
+	min-width: 0;
+	margin: 0;
+}
+
+.protocol-disabled-hint {
+	margin: 0;
+	color: var(--text-secondary);
+	font-size: 0.85rem;
+}
+
+/* Plugin-shipped config page, loaded by the iframe straight from the plugin's
+   admin asset path. The frame height starts from the manifest and is resized
+   through the postMessage bridge. */
+.protocol-ui-frame {
+	display: flex;
+	flex-direction: column;
+	gap: 10px;
+}
+
+.protocol-ui-iframe {
+	width: 100%;
+	min-height: 240px;
+	border: none;
+	/* Surface, not bg: the embedded page paints itself with the modal's
+	   surface token, so the pre-load frame must not flash darker. */
+	background: var(--surface);
+}
+
+/* Enabled-protocol marker inside the generated tab strip. Green reads as
+   "enabled" status; the active tab underline owns the accent color. */
+.modal-tab .modal-tab-dot {
+	width: 6px;
+	height: 6px;
+	border-radius: 50%;
+	background: var(--ok);
+	flex: none;
+}
+
+/* ── Plugin page cards ─────────────────────────────────────────────────── */
+
+.section-hint {
+	margin: -4px 0 18px;
+	color: var(--text-secondary);
+	font-size: 12px;
+}
+
+.plugin-cards {
+	display: grid;
+	grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
+	gap: 14px;
+}
+
+.plugin-card {
+	display: flex;
+	flex-direction: column;
+	gap: 10px;
+	padding: 16px;
+	border: 1px solid var(--border);
+	border-radius: var(--radius);
+	background: var(--bg);
+	min-width: 0;
+}
+
+/* A disabled package is still installed, so it stays listed and legible
+   rather than vanishing — muted is the signal, not absence. */
+.plugin-card.disabled {
+	opacity: 0.6;
+}
+
+.plugin-card-head {
+	display: flex;
+	align-items: flex-start;
+	justify-content: space-between;
+	gap: 10px;
+	flex-wrap: wrap;
+}
+
+.plugin-card-title {
+	display: flex;
+	flex-direction: column;
+	gap: 3px;
+	min-width: 0;
+}
+
+.plugin-card-title strong {
+	font-size: 14px;
+}
+
+.plugin-card-title code {
+	font-size: 11px;
+	color: var(--text-secondary);
+	overflow-wrap: anywhere;
+}
+
+.plugin-card-badges {
+	display: flex;
+	gap: 5px;
+	flex-wrap: wrap;
+}
+
+.plugin-card-desc {
+	margin: 0;
+	font-size: 12px;
+	color: var(--text-secondary);
+	line-height: 1.6;
+}
+
+.plugin-card-meta {
+	display: flex;
+	flex-direction: column;
+	gap: 7px;
+}
+
+.plugin-meta-group {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+	flex-wrap: wrap;
+}
+
+.plugin-meta-label {
+	font-size: 11px;
+	color: var(--text-secondary);
+	min-width: 38px;
+}
+
+.plugin-chip {
+	padding: 2px 8px;
+	border-radius: 6px;
+	border: 1px solid var(--border);
+	font-size: 11px;
+	white-space: nowrap;
+}
+
+.plugin-chip.accent {
+	border-color: transparent;
+	background: rgba(59, 130, 246, 0.12);
+	color: var(--accent);
+}
+
+.plugin-card-error {
+	margin: 0;
+	padding: 8px 10px;
+	border-radius: 8px;
+	background: rgba(239, 68, 68, 0.1);
+	color: var(--danger);
+	font-size: 11px;
+	overflow-wrap: anywhere;
+}
+
+.plugin-card-actions {
+	display: flex;
+	gap: 8px;
+	margin-top: auto;
+	padding-top: 4px;
+}
+
+.plugin-card-actions .btn {
+	flex: 1;
+	justify-content: center;
+}
+
+.btn.outline.danger {
+	color: var(--danger);
+	border-color: rgba(239, 68, 68, 0.35);
+}
+
+.btn.outline.danger:hover:not(:disabled) {
+	background: rgba(239, 68, 68, 0.1);
 }
 
 /* Preserve the compact switch itself while making its label a 40px touch target. */
@@ -108,6 +396,230 @@ body {
 .settings-switch .slider {
 	top: 7px;
 	bottom: 7px;
+}
+
+/* ── Outbound proxy pool ─────────────────────────────────────────────── */
+
+.proxy-pool-head,
+.proxy-pool-head > div,
+.proxy-pool-toolbar,
+.proxy-pool-editor-head,
+.proxy-pool-editor-actions,
+.proxy-pool-title,
+.proxy-pool-meta,
+.proxy-pool-actions {
+	display: flex;
+	align-items: center;
+}
+
+.proxy-pool-head {
+	justify-content: space-between;
+	gap: 16px;
+}
+
+.proxy-pool-head > div {
+	gap: 9px;
+	min-width: 0;
+}
+
+.proxy-pool-head strong {
+	font-size: 14px;
+}
+
+.proxy-pool-head span,
+.proxy-pool-meta,
+.proxy-pool-empty {
+	color: var(--text-muted);
+	font-size: 12px;
+}
+
+.proxy-pool-head .proxy-pool-stale {
+	color: var(--warn);
+}
+
+.proxy-pool-toolbar,
+.proxy-pool-editor-actions,
+.proxy-pool-actions {
+	gap: 8px;
+}
+
+.proxy-pool-editor,
+.proxy-pool-import {
+	margin: 0 -22px;
+	padding: 18px 22px;
+	border-top: 1px solid var(--border);
+	border-bottom: 1px solid var(--border);
+	background: color-mix(in srgb, var(--bg) 58%, transparent);
+}
+
+.proxy-pool-editor-head {
+	justify-content: space-between;
+	gap: 12px;
+	margin-bottom: 16px;
+}
+
+.proxy-pool-editor-head h3 {
+	margin: 0;
+	font-size: 14px;
+}
+
+.proxy-pool-editor-grid {
+	display: grid;
+	grid-template-columns: repeat(2, minmax(0, 1fr));
+	gap: 14px 18px;
+}
+
+.proxy-pool-editor-grid > * {
+	min-width: 0;
+}
+
+.proxy-pool-url-field {
+	grid-column: 1 / -1;
+}
+
+.proxy-pool-enabled-field {
+	justify-content: flex-start;
+	gap: 14px;
+}
+
+.proxy-clear-password {
+	display: flex;
+	align-items: center;
+	align-self: center;
+	gap: 8px;
+	min-height: 40px;
+	color: var(--text-secondary);
+	font-size: 13px;
+	cursor: pointer;
+}
+
+.proxy-clear-password input {
+	width: auto;
+	margin: 0;
+}
+
+.proxy-pool-editor-actions {
+	justify-content: flex-end;
+	margin-top: 16px;
+}
+
+.proxy-pool-list {
+	width: 100%;
+	border-top: 1px solid var(--border);
+}
+
+.proxy-pool-list[aria-busy="true"] {
+	opacity: 0.65;
+}
+
+.proxy-pool-row {
+	display: grid;
+	grid-template-columns: minmax(0, 1fr) auto;
+	align-items: center;
+	gap: 18px;
+	padding: 14px 0;
+	border-bottom: 1px solid var(--border);
+}
+
+.proxy-pool-row.disabled .proxy-pool-copy {
+	opacity: 0.68;
+}
+
+.proxy-pool-copy {
+	min-width: 0;
+}
+
+.proxy-pool-title {
+	gap: 8px;
+	min-width: 0;
+	margin-bottom: 5px;
+}
+
+.proxy-pool-title strong {
+	min-width: 0;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+	font-size: 13px;
+}
+
+.proxy-status {
+	flex: none;
+	padding: 2px 7px;
+	border-radius: 6px;
+	font-size: 10px;
+	font-weight: 700;
+}
+
+.proxy-status.enabled {
+	color: var(--ok);
+	background: rgba(16, 185, 129, 0.11);
+}
+
+.proxy-status.disabled {
+	color: var(--text-muted);
+	background: var(--surface-2);
+}
+
+.proxy-pool-copy > code {
+	display: block;
+	max-width: 100%;
+	color: var(--text-secondary);
+	font-size: 12px;
+	overflow-wrap: anywhere;
+}
+
+.proxy-pool-meta {
+	gap: 6px 12px;
+	flex-wrap: wrap;
+	margin-top: 6px;
+}
+
+.proxy-pool-actions {
+	flex: none;
+}
+
+.proxy-pool-actions .switch {
+	margin-right: 4px;
+}
+
+.proxy-pool-empty {
+	margin: 0;
+	padding: 12px 0 4px;
+}
+
+@media (max-width: 720px) {
+	.proxy-pool-head {
+		align-items: flex-start;
+		flex-direction: column;
+	}
+
+	.proxy-pool-toolbar {
+		width: 100%;
+		flex-wrap: wrap;
+	}
+
+	.proxy-pool-toolbar .btn {
+		flex: 1 1 auto;
+		justify-content: center;
+	}
+
+	.proxy-pool-editor-grid {
+		grid-template-columns: minmax(0, 1fr);
+	}
+
+	.proxy-pool-url-field {
+		grid-column: auto;
+	}
+
+	.proxy-pool-row {
+		grid-template-columns: minmax(0, 1fr);
+		gap: 12px;
+	}
+
+	.proxy-pool-actions {
+		justify-content: flex-end;
+	}
 }
 
 /* Long-term memory is operational data, not another settings card. Keep it as
@@ -204,7 +716,8 @@ body {
 .memory-skeleton span {
 	height: 51px;
 	border-top: 1px solid var(--border);
-	background: linear-gradient(90deg, transparent, color-mix(in srgb, var(--text) 5%, transparent), transparent);
+	background: linear-gradient(90deg, transparent, color-mix(in srgb, var(--text) 5%, transparent),
+		transparent);
 	background-size: 200% 100%;
 	animation: memory-loading 1.2s ease-in-out infinite;
 }
@@ -1217,17 +1730,17 @@ a.nav-btn {
 /* ── Responsive Mobile Overrides ────────────────────────────────────────── */
 
 @media (max-width: 900px) {
-	.channel-manual-panel {
+	.channel-source-panel {
 		grid-template-columns: 1fr;
 	}
-	.channel-manual-panel > * {
+	.channel-source-panel > * {
 		grid-column: 1;
 	}
-	.channel-manual-panel .mapping-toolbar > .flex-box {
+	.channel-source-panel .mapping-toolbar > .flex-box {
 		align-items: stretch;
 		flex-direction: column;
 	}
-	.channel-manual-panel .mapping-toolbar-actions {
+	.channel-source-panel .mapping-toolbar-actions {
 		justify-content: flex-start;
 	}
 
@@ -1305,31 +1818,34 @@ a.nav-btn {
 }
 
 @media (max-width: 720px) {
+	.plugin-cards {
+		grid-template-columns: 1fr;
+	}
 	.modal-overlay .channel-modal {
 		width: 100%;
 	}
-	.channel-manual-panel {
+	.channel-source-panel {
 		gap: 18px;
 	}
-	.channel-manual-panel .mapping-editor {
+	.channel-source-panel .mapping-editor {
 		padding: 14px;
 	}
-	.channel-manual-panel .mapping-toolbar-actions {
+	.channel-source-panel .mapping-toolbar-actions {
 		display: grid;
 		grid-template-columns: repeat(2, minmax(0, 1fr));
 		width: 100%;
 	}
-	.channel-manual-panel .mapping-toolbar-actions .btn {
+	.channel-source-panel .mapping-toolbar-actions .btn {
 		min-width: 0;
 		width: 100%;
 	}
-	.channel-manual-panel .manual-models-input-row {
+	.channel-source-panel .manual-models-input-row {
 		gap: 8px;
 	}
 	/* The generic sheet action bar bleeds 18px into the modal padding. Inside
 	   this grid that negative margin increases the form's scroll width and
 	   subtly squeezes every field, even though the modal clips the overflow. */
-	.channel-modal .channel-manual-panel > .modal-actions {
+	.channel-modal .channel-source-panel > .modal-actions {
 		margin-left: 0;
 		margin-right: 0;
 		padding-left: 0;

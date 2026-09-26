@@ -239,10 +239,10 @@ deadline，失败按 5min backoff 重试，只有所有 due channel 成功才写
 
 任何失败转换产生的 cooldown 都不低于 `MIN_COOLDOWN_MS`：写下即已过期的 cooldown 会被
 `promoteExpired` 立刻提升，刚失败的渠道在下一次选择就回到轮转，把硬失败上游变成热重试循环。
-`Retry-After: 0` 按「未设置」处理并回落到计算出的 backoff；管理员显式配置的
-`cooldownMs: 0` 则表示**完全不 bench**：失败渠道立即以较低优先级的 `uncertain` 状态回到路由池，
-且**不会**因连续失败升级为 `dead`——否则「不冷却」会在第 8 次 503 后变成 30 分钟空候选
-（`tried=[]` / `no available upstream`），与旋钮语义相反。
+`Retry-After: 0` 按「未设置」处理并回落到计算出的 backoff；管理员显式配置的 `cooldownMs: 0`
+则表示**完全不 bench**：失败渠道立即以较低优先级的 `uncertain` 状态回到路由池，
+且**不会**因连续失败升级为 `dead`——否则「不冷却」会在第 8 次 503 后变成 30 分钟空候选 （`tried=[]` /
+`no available upstream`），与旋钮语义相反。
 
 **限流维度**是**真实传输层 peer IP**，见 §3.7。
 
@@ -1463,3 +1463,58 @@ fire-and-forget 写入（stats/health sink）在测试里通过 `drainStatsSinkF
 - 支持停止生成、重试、编辑后分叉、复制、删除消息。重试/分叉/删除会写入 SQLite， 不做只改 DOM
   的假状态。
 - Markdown 渲染后再 sanitize；代码复制使用事件委托，不使用 inline `onclick`。
+
+# Dynamic plugin lifecycle and static assets
+
+Managed plugin packages are controlled through the authenticated admin plugin API. Lifecycle
+metadata is stored in Deno KV under `["plugins", "lifecycle", pluginId]`; enabled packages are
+restored after KV initialization during startup. Restoration is isolated per plugin, so a missing,
+invalid, or unloadable package records a bounded `lastError` without preventing other plugins or the
+server from starting.
+
+Installation accepts only a local `file:` package URL containing `manifest.json`. The manifest,
+plugin identifier, API version, roles, trust mode, limits, network origins, credential names, entry
+path, UI path, and declared asset paths are validated before registration. Entry modules are
+restricted to `.ts`, `.mts`, `.js`, and `.mjs`. Registration and KV persistence use compensating
+cleanup so a persistence failure does not leave an untracked active plugin.
+
+The admin API contract is:
+
+- `GET /api/admin/plugins/managed` lists persisted lifecycle records.
+- `POST /api/admin/plugins/install` accepts `{ "packagePath": "file:///.../", "enabled": true }`.
+- `POST /api/admin/plugins/:id/enable` loads and registers an installed plugin.
+- `POST /api/admin/plugins/:id/disable` disposes instances and unregisters the plugin.
+- `DELETE /api/admin/plugins/:id` disables and removes the lifecycle record.
+- `GET /api/admin/plugins/:id/assets/*` serves only enabled, explicitly permitted static assets.
+
+Static assets are fail-closed: URL decoding happens before traversal checks; absolute paths, empty
+or dot segments, backslashes, NUL bytes, unsupported extensions, undeclared resources, directories,
+and symbolic links are rejected. Responses use an allowlisted content type,
+`X-Content-Type-Options: nosniff`, and `Cache-Control: no-store`.
+
+### Plugin UI and business-capability extensions
+
+Plugin registrations may declare `businessCapabilities` in addition to protocol adapters.
+Capabilities are role-bound (`tool`, `operation`, `ui`, and so on) and are registered and removed
+atomically with the owning plugin during install, upgrade, rollback, and unload. A `tool` capability
+is offered to chat runs; an `operation` capability can replace an optional core implementation; a
+`ui` capability contributes browser modules to the admin console:
+
+```ts
+businessCapabilities: ;
+;[businessCapability({
+	id: "ui.my-plugin",
+	role: "ui",
+	run: () => [{
+		id: "my-plugin-panel",
+		title: "My Plugin",
+		href: "/ui/plugins/my-plugin.js",
+	}],
+})]
+```
+
+The admin API aggregates and de-duplicates all UI contributions. The dashboard loads each module
+with `init({ api, dashboard, extension })`; a module can return a cleanup function or
+`{ destroy() }`, and failures are isolated per extension. Dynamic packages may instead declare
+`ui.entry` plus `permissions.assets` in `manifest.json`; the host publishes an authenticated
+same-origin asset URL and creates the corresponding UI capability automatically.

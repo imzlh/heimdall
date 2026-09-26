@@ -154,7 +154,10 @@ Deno.test({
 		assertStringIncludes(loadError({ HOST: "127.0.0.1/api" }), "looks like a URL")
 		assertStringIncludes(loadError({ HOST: "user@host" }), "looks like a URL")
 		assertStringIncludes(loadError({ HOST: "127.0.0.1 8088" }), "whitespace")
-		assertStringIncludes(loadError({ HOST: "host_name!" }), "not a valid IP address or hostname")
+		assertStringIncludes(
+			loadError({ HOST: "host_name!" }),
+			"not a valid IP address or hostname",
+		)
 		assertStringIncludes(loadError({ HOST: "[]" }), "empty brackets")
 	},
 })

@@ -53,7 +53,10 @@ Deno.test("probeChannels bounds concurrency and isolates failed upstreams", asyn
 Deno.test("probeChannels defaults to a bounded worker pool", async () => {
 	let maxActive = 0
 	let active = 0
-	const channels = Array.from({ length: PROBE_CONCURRENCY + 2 }, (_, i) => channel(`default-${i}`))
+	const channels = Array.from(
+		{ length: PROBE_CONCURRENCY + 2 },
+		(_, i) => channel(`default-${i}`),
+	)
 	await probeChannels(channels, async () => {
 		active++
 		maxActive = Math.max(maxActive, active)

@@ -532,7 +532,9 @@ function extractTitle(source: string): string | undefined {
 			const inner = decodeEntities(source.slice(end, span.innerEnd))
 			const title = normalizeText(inner).replace(/\n/g, " ").trim()
 			if (!title) return undefined
-			return title.length > MAX_TITLE_CHARS ? title.slice(0, MAX_TITLE_CHARS).trimEnd() : title
+			return title.length > MAX_TITLE_CHARS
+				? title.slice(0, MAX_TITLE_CHARS).trimEnd()
+				: title
 		}
 		i = lt + 1
 	}
@@ -601,7 +603,9 @@ function innerHtmlOf(source: string, name: string): string | undefined {
 		const head = readTagHead(source, lt)
 		if (head && !head.closing && head.name === name) {
 			const end = scanTagEnd(source, head.nameEnd)
-			if (source.charCodeAt(end - 1) === 0x3E && source.charCodeAt(end - 2) === 0x2F) return ""
+			if (source.charCodeAt(end - 1) === 0x3E && source.charCodeAt(end - 2) === 0x2F) {
+				return ""
+			}
 			return source.slice(end, scanNestedElement(source, name, end).innerEnd)
 		}
 		i = lt + 1

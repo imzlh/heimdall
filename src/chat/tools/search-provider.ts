@@ -865,7 +865,10 @@ async function fetchSearchPage(url: string, deps: SearchDeps): Promise<Response>
 		try {
 			next = new URL(location, current).href
 		} catch {
-			throw new SearchError("bing redirected to an address that cannot be read", "server_error")
+			throw new SearchError(
+				"bing redirected to an address that cannot be read",
+				"server_error",
+			)
 		}
 		if (!isSameSearchService(url, next)) {
 			// Off the search service entirely, which is a consent or challenge flow

@@ -12,13 +12,14 @@
 	"tasks": {
 		"start": "deno run --env-file=.env --unstable-kv --unstable-worker-options -A main.ts",
 		"dev": "deno run --env-file=.env --unstable-kv --unstable-worker-options -A --watch main.ts",
-		"check": "deno check --frozen main.ts",
-		"lint": "deno lint main.ts main.test.ts src scripts tests",
-		"fmt:check": "deno fmt --check main.ts main.test.ts src scripts tests deno.json",
-		"test": "deno test --frozen --unstable-kv --unstable-worker-options -A main.test.ts src scripts",
+		"check": "deno check --frozen main.ts plugins",
+		"lint": "deno lint main.ts src plugins scripts tests",
+		"fmt:check": "deno fmt --check main.ts src plugins scripts tests deno.json",
+		"test": "deno test --frozen --unstable-kv --unstable-worker-options -A tests/main.test.ts src plugins scripts",
 		"e2e": "deno test --frozen --unstable-kv --unstable-worker-options -A tests/e2e",
 		"verify": "deno task fmt:check && deno task lint && deno task check && deno task test",
 		"verify:all": "deno task verify && deno task e2e",
+		"plugin:validate": "deno run --allow-read scripts/validate-plugins.ts",
 		"migrate": "deno run --unstable-kv -A scripts/migrate.ts"
 	},
 	"compilerOptions": {
@@ -28,7 +29,8 @@
 	"fmt": {
 		"useTabs": true,
 		"lineWidth": 100,
-		"semiColons": false
+		"semiColons": false,
+		"indentWidth": 4
 	},
 	"lint": {
 		"rules": {

@@ -37,22 +37,32 @@ export function adminAuth(
 		try {
 			requestUrl = new URL(c.req.url)
 		} catch {
-			return c.json({ error: { message: "invalid admin request URL", type: "auth_error" } }, 403)
+			return c.json(
+				{ error: { message: "invalid admin request URL", type: "auth_error" } },
+				403,
+			)
 		}
 		const hostHeader = c.req.header("host")
 		if (hostHeader) {
 			try {
 				const hostUrl = new URL(`${requestUrl.protocol}//${hostHeader}`)
 				if (
-					hostUrl.username || hostUrl.password || hostUrl.pathname !== "/" || hostUrl.search ||
+					hostUrl.username || hostUrl.password || hostUrl.pathname !== "/" ||
+					hostUrl.search ||
 					hostUrl.hash || hostUrl.host !== requestUrl.host
 				) {
 					return c.json({
-						error: { message: "request host does not match its URL", type: "auth_error" },
+						error: {
+							message: "request host does not match its URL",
+							type: "auth_error",
+						},
 					}, 403)
 				}
 			} catch {
-				return c.json({ error: { message: "invalid request host", type: "auth_error" } }, 403)
+				return c.json(
+					{ error: { message: "invalid request host", type: "auth_error" } },
+					403,
+				)
 			}
 		}
 		const origin = c.req.header("origin")
@@ -93,6 +103,17 @@ export function adminAuth(
 				presented = null
 			}
 		}
+		// Plugin config pages are loaded by an <iframe src=...>, and iframe
+		// navigation cannot attach an Authorization header. For GET requests of
+		// plugin assets only, accept the token as a query parameter instead. The
+		// scope stays narrow because a URL credential can end up in proxy and
+		// access logs in a way a header cannot.
+		if (
+			!presented && c.req.method === "GET" &&
+			/^\/api\/admin\/plugins\/[^/]+\/assets\//.test(new URL(c.req.url).pathname)
+		) {
+			presented = c.req.query("token") || null
+		}
 		if (!presented || !timingSafeEqual(presented, token)) {
 			// Meter the rejection. An unmetered 401 costs a caller nothing, so the only
 			// thing between an exposed admin plane and every channel credential it
@@ -100,7 +121,9 @@ export function adminAuth(
 			// is its own, so guessing cannot deny service to an operator working from
 			// the same address.
 			if (!checkRateLimit(adminAuthFailureKey(peerScope(peerAddress(c))), failuresPerMin)) {
-				log.warn("admin auth failure rate limit reached", { peer: peerScope(peerAddress(c)) })
+				log.warn("admin auth failure rate limit reached", {
+					peer: peerScope(peerAddress(c)),
+				})
 				return c.json({
 					error: { message: "too many failed attempts", type: "rate_limit_error" },
 				}, 429)

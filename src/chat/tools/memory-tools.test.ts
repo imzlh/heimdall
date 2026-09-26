@@ -43,7 +43,10 @@ Deno.test("memory tools are withdrawn when memory is disabled", () => {
 
 Deno.test("forget is withdrawn with no notes and offered with one", () => {
 	assertEquals(forgetTool({ enabled: true, notes: [] }).schema(), undefined)
-	assertEquals(forgetTool({ enabled: true, notes: [note("a")] }).schema()?.function.name, "forget")
+	assertEquals(
+		forgetTool({ enabled: true, notes: [note("a")] }).schema()?.function.name,
+		"forget",
+	)
 })
 
 // A model that saves until a write is refused spends the reader's turn on a
@@ -102,7 +105,9 @@ Deno.test("remember rejects malformed and empty arguments without touching the s
 Deno.test("remember reports a full store with the limit and a way out", async () => {
 	const tool = rememberTool({
 		enabled: true,
-		deps: { add: () => Promise.reject(new MemoryFullError(MAX_MEMORY_NOTES, MAX_MEMORY_NOTES)) },
+		deps: {
+			add: () => Promise.reject(new MemoryFullError(MAX_MEMORY_NOTES, MAX_MEMORY_NOTES)),
+		},
 	})
 	const result = await run(tool, { content: "one more" })
 	assertEquals(result.ok, false)
@@ -218,7 +223,10 @@ Deno.test("formatMemoryForPrompt numbers notes and states no stored ids", () => 
 // The common case must not pay for the rare one: an age on every note spends a
 // permanent charge to say most notes are recent.
 Deno.test("formatMemoryForPrompt states an age only once staleness matters", () => {
-	assertStringIncludes(formatMemoryForPrompt([note("old preference", 400)]), "(saved 400 days ago)")
+	assertStringIncludes(
+		formatMemoryForPrompt([note("old preference", 400)]),
+		"(saved 400 days ago)",
+	)
 	// Checked on the note's own line: the preamble mentions saving too.
 	const line = formatMemoryForPrompt([note("recent preference", 3)])
 		.split("\n")

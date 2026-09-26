@@ -1,6 +1,6 @@
 import { assert, assertEquals, assertLess } from "@std/assert"
-import type { Channel } from "../types/channel.ts"
-import type { Plugin } from "../types/plugin.ts"
+import type { Channel } from "../../src/types/channel.ts"
+import type { Plugin } from "../../src/types/plugin.ts"
 import { runPluginHealthProbe } from "./registry.ts"
 
 function channel(partial: Partial<Channel> = {}): Channel {

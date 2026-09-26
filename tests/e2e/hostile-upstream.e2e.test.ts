@@ -322,10 +322,17 @@ function startHostileUpstream(initial: HostileMode = "good"): HostileUpstream {
 			case "html-503":
 				return await write(
 					conn,
-					fixedResponse(503, "<html><body>Service Unavailable</body></html>", "text/html"),
+					fixedResponse(
+						503,
+						"<html><body>Service Unavailable</body></html>",
+						"text/html",
+					),
 				)
 			case "msg-400":
-				return await write(conn, fixedResponse(400, '{"msg":"invalid api key","code":40001}'))
+				return await write(
+					conn,
+					fixedResponse(400, '{"msg":"invalid api key","code":40001}'),
+				)
 			case "reasoning-only":
 				// Real reasoning models emit this: the visible answer lands in
 				// `reasoning_content` and `content` is null.
@@ -493,7 +500,10 @@ Deno.test("hostile: HTTP 200 status envelope without choices becomes a 502", asy
 			assertCleanErrorBody(body)
 			// Classified as a shape failure, not a transport or parse failure: the
 			// body was valid JSON, it just was not a completion.
-			assertEquals(JSON.parse(body).error.message, "upstream returned an incompatible response")
+			assertEquals(
+				JSON.parse(body).error.message,
+				"upstream returned an incompatible response",
+			)
 
 			// The upstream's envelope is not the gateway's error contract. Relaying
 			// `code`/`msg`/`data` verbatim would make clients parse a foreign schema.
@@ -529,7 +539,10 @@ Deno.test("hostile: 200 with a non-array choices field is rejected", async () =>
 				const body = await res.text()
 				assertEquals(res.status, 502, `${mode}: expected 502, got ${res.status}: ${body}`)
 				assertCleanErrorBody(body)
-				assertEquals(JSON.parse(body).error.message, "upstream returned an incompatible response")
+				assertEquals(
+					JSON.parse(body).error.message,
+					"upstream returned an incompatible response",
+				)
 			}
 			await assertNoSuccesses(gw)
 			await assertStillHealthy(gw)
@@ -558,7 +571,10 @@ Deno.test("hostile: 200 carrying a bare JSON scalar is rejected", async () => {
 				assertCleanErrorBody(body)
 				// A non-object JSON document cannot be a completion, so it is rejected
 				// as an invalid JSON response rather than a shape mismatch.
-				assertEquals(JSON.parse(body).error.message, "upstream returned an invalid JSON response")
+				assertEquals(
+					JSON.parse(body).error.message,
+					"upstream returned an invalid JSON response",
+				)
 				assert(!body.includes("just a string"), `${mode}: upstream scalar leaked: ${body}`)
 			}
 			await assertNoSuccesses(gw)
@@ -579,7 +595,10 @@ Deno.test("hostile: 200 with an HTML page or truncated JSON is rejected", async 
 				const body = await res.text()
 				assertEquals(res.status, 502, `${mode}: expected 502, got ${res.status}: ${body}`)
 				assertCleanErrorBody(body)
-				assertEquals(JSON.parse(body).error.message, "upstream returned an invalid JSON response")
+				assertEquals(
+					JSON.parse(body).error.message,
+					"upstream returned an invalid JSON response",
+				)
 				assert(!body.includes("<html"), `${mode}: HTML relayed to client: ${body}`)
 				assert(
 					!body.includes("no available upstream"),
@@ -710,7 +729,10 @@ Deno.test("hostile: SSE frames mislabelled as application/json are not relayed a
 			// wrapping raw SSE text that no client will decode.
 			assertEquals(res.status, 502, `expected 502, got ${res.status}: ${body.slice(0, 200)}`)
 			assertCleanErrorBody(body)
-			assertEquals(JSON.parse(body).error.message, "upstream returned an invalid JSON response")
+			assertEquals(
+				JSON.parse(body).error.message,
+				"upstream returned an invalid JSON response",
+			)
 			assert(!body.includes("data: "), `raw SSE frames leaked into the reply: ${body}`)
 			assert(!body.includes("mislabelled"), `SSE content leaked into the reply: ${body}`)
 			await assertNoSuccesses(gw)
@@ -826,7 +848,10 @@ Deno.test("hostile: non-standard 4xx/5xx bodies are converted to the gateway env
 						Array.isArray(parsed.tried) && parsed.tried.length > 0,
 						`${mode}: the upstream must have been contacted, not skipped: ${body}`,
 					)
-					assertStringIncludes(String(parsed.tried[0]), mode === "text-500" ? ":500" : ":503")
+					assertStringIncludes(
+						String(parsed.tried[0]),
+						mode === "text-500" ? ":500" : ":503",
+					)
 					if (mode === "html-503") {
 						assertEquals(Array.isArray(parsed.excluded) && parsed.excluded.length, 1)
 						assertStringIncludes(String(parsed.excluded[0]), ":openai:cooldown")

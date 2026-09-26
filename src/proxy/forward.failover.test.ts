@@ -57,7 +57,11 @@ function completion(text: string): Response {
 		id: "chatcmpl-ok",
 		object: "chat.completion",
 		model: "m",
-		choices: [{ index: 0, message: { role: "assistant", content: text }, finish_reason: "stop" }],
+		choices: [{
+			index: 0,
+			message: { role: "assistant", content: text },
+			finish_reason: "stop",
+		}],
 		usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
 	})
 }
@@ -204,7 +208,10 @@ Deno.test({
 		globalThis.fetch = ((input: RequestInfo | URL) =>
 			Promise.resolve(
 				new URL(String(input)).origin === "https://mixed-404.example.com"
-					? new Response("{}", { status: 404, headers: { "content-type": "application/json" } })
+					? new Response("{}", {
+						status: 404,
+						headers: { "content-type": "application/json" },
+					})
 					: new Response("busy", { status: 503 }),
 			)) as typeof fetch
 		try {
@@ -284,7 +291,10 @@ Deno.test({
 			calls++
 			seen.add(new URL(String(input)).origin)
 			return Promise.resolve(
-				new Response("{}", { status: 404, headers: { "content-type": "application/json" } }),
+				new Response("{}", {
+					status: 404,
+					headers: { "content-type": "application/json" },
+				}),
 			)
 		}) as typeof fetch
 		try {
@@ -318,7 +328,10 @@ Deno.test({
 			calls.push(origin)
 			if (origin === "https://replay-404.example.com") {
 				return Promise.resolve(
-					new Response("{}", { status: 404, headers: { "content-type": "application/json" } }),
+					new Response("{}", {
+						status: 404,
+						headers: { "content-type": "application/json" },
+					}),
 				)
 			}
 			return Promise.resolve(completion("billed exactly once"))
@@ -361,7 +374,10 @@ Deno.test({
 		globalThis.fetch = ((input: RequestInfo | URL) =>
 			Promise.resolve(
 				new URL(String(input)).origin === "https://skipped-404.example.com"
-					? new Response("{}", { status: 404, headers: { "content-type": "application/json" } })
+					? new Response("{}", {
+						status: 404,
+						headers: { "content-type": "application/json" },
+					})
 					: completion("ok"),
 			)) as typeof fetch
 		try {
@@ -581,7 +597,10 @@ Deno.test({
 			try {
 				const response = await forwardInference(inbound("selection-outage-model"))
 				assertEquals(response.status, 503)
-				assertEquals((await response.json()).error.message, "upstream selection unavailable")
+				assertEquals(
+					(await response.json()).error.message,
+					"upstream selection unavailable",
+				)
 				assertEquals(response.headers.get("retry-after"), "1")
 			} finally {
 				kv.close()

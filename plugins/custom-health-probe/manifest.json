@@ -1,0 +1,58 @@
+{
+	"id": "custom-health-probe",
+	"name": "Custom Health Probe",
+	"version": "2.0.0",
+	"apiVersion": "1",
+	"roles": [
+		"health"
+	],
+	"config": {
+		"fields": [
+			{
+				"key": "health_url",
+				"label": "Health URL",
+				"type": "text",
+				"required": true,
+				"placeholder": "https://provider.example/healthz",
+				"hint": "必须与渠道 base URL 同源；也可填写同源绝对 URL"
+			},
+			{
+				"key": "health_method",
+				"label": "HTTP Method",
+				"type": "select",
+				"options": [
+					{ "value": "GET", "label": "GET" },
+					{ "value": "HEAD", "label": "HEAD" }
+				]
+			},
+			{
+				"key": "auth_mode",
+				"label": "Authentication",
+				"type": "select",
+				"options": [
+					{ "value": "bearer", "label": "Channel key as Bearer" },
+					{ "value": "x-api-key", "label": "Channel key as x-api-key" },
+					{ "value": "custom", "label": "Custom header" },
+					{ "value": "none", "label": "No authentication" }
+				]
+			},
+			{ "key": "header_name", "label": "Custom Header Name", "type": "text" },
+			{ "key": "header_value", "label": "Custom Header Value", "type": "password" },
+			{
+				"key": "expected_status",
+				"label": "Expected Status (optional)",
+				"type": "number",
+				"placeholder": "200",
+				"hint": "留空接受任意 2xx；填写后只接受该状态码"
+			},
+			{
+				"key": "response_keyword",
+				"label": "Response Keyword (optional)",
+				"type": "text",
+				"hint": "仅 GET 读取最多 64 KiB 响应并检查关键词；不记录响应正文"
+			}
+		]
+	},
+	"trust": "in-process",
+	"entry": "./mod.ts"
+}
